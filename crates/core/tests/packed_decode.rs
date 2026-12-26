@@ -17,6 +17,7 @@ fn decode_logits(path: &str, repack: RepackMode, prompt: &[u32]) -> (Vec<f32>, u
         threads: 2,
         prefill_batch: 16,
         rope_layout_override: None,
+        moe_cache_bytes: 0,
     };
     let mut engine = Engine::new(&model, cfg).expect("create engine");
     let mut logits = vec![0.0f32; model.config().n_vocab];
@@ -104,6 +105,7 @@ fn sidecar_pack_file_maps_and_loads() {
         threads: 2,
         prefill_batch: 16,
         rope_layout_override: None,
+        moe_cache_bytes: 0,
     };
     let mut engine = Engine::new(&model, cfg).unwrap();
     let mut logits = vec![0.0f32; model.config().n_vocab];

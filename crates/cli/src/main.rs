@@ -6,6 +6,7 @@ use rustllm_core::{
     budget::{BudgetConfig, GpuLayersMode, MemoryPlan, PlannedRepack},
     plan_model_path, sample_token_with_history, default_threads, AlignmentPolicy, Engine,
     EngineConfig, GgufFile, KvCacheDtype, Model, RepackMode, Rng, SampleParams, SamplingScratch,
+    DEFAULT_MOE_CACHE_BYTES,
 };
 use rustllm_kernels::{KernelBackend, RopeLayout};
 use rustllm_tokenizer::Tokenizer;
@@ -40,6 +41,7 @@ COMMON OPTIONS:
       --max-ram MB        Cap usable CPU memory budget (MiB); run/plan auto-layout
       --max-vram MB       Cap/assume usable GPU VRAM budget (MiB; planning or GPU backend)
       --gpu-layers MODE   auto (default), off, or N leading layers to pin on GPU
+      --moe-cache-mb MB   MoE hot-expert cache budget (default 64 MiB; 0 = stream)
       --chat              Wrap prompt in the model's chat template (ChatML/Llama-3)
       --system TEXT       System prompt for --chat
       --no-special        Do not parse special tokens in the prompt
@@ -121,6 +123,7 @@ struct Args {
     gpu_layers: GpuLayersMode,
     auto_memory: bool,
     rope_layout: Option<RopeLayout>,
+    moe_cache_mb: Option<u64>,
 }
 
 impl Default for Args {
@@ -162,6 +165,7 @@ impl Default for Args {
             gpu_layers: GpuLayersMode::Auto,
             auto_memory: false,
             rope_layout: None,
+            moe_cache_mb: None,
         }
     }
 }
@@ -375,6 +379,12 @@ fn parse_args() -> Result<Option<Args>, String> {
                 a.gpu_layers = next(&raw, &mut i, &cur)?.parse()?;
                 a.auto_memory = true;
             }
+            "--moe-cache-mb" => {
+                let mb: u64 = next(&raw, &mut i, &cur)?
+                    .parse()
+                    .map_err(|_| "invalid --moe-cache-mb value (MiB)".to_string())?;
+                a.moe_cache_mb = Some(mb);
+            }
             "--rope-layout" => {
                 a.rope_layout = match next(&raw, &mut i, &cur)?.as_str() {
                     "auto" => None,
@@ -434,6 +444,10 @@ impl Args {
             threads: self.threads,
             prefill_batch: self.prefill_batch,
             rope_layout_override: self.rope_layout,
+            moe_cache_bytes: self
+                .moe_cache_mb
+                .map(|m| usize::try_from(m.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX))
+                .unwrap_or(DEFAULT_MOE_CACHE_BYTES),
         }
     }
 
@@ -693,6 +707,11 @@ fn cmd_run(a: &Args) -> Result<(), String> {
     if let Some(p) = &plan {
         engine_cfg.max_seq = p.planned_ctx.max(1);
         engine_cfg.kv_dtype = p.kv_dtype;
+        if a.moe_cache_mb.is_none() {
+            if let Some(m) = &p.moe {
+                engine_cfg.moe_cache_bytes = usize::try_from(m.hot_cache_bytes).unwrap_or(usize::MAX);
+            }
+        }
     }
     let mut engine = Engine::new(&model, engine_cfg).map_err(|e| e.to_string())?;
     let vocab = tok.vocab_size();
@@ -825,6 +844,17 @@ fn cmd_run(a: &Args) -> Result<(), String> {
             generated,
             rss_kb().map(|k| format!("{:.1} MiB", k as f64 / 1024.0)).unwrap_or_else(|| "n/a".into())
         );
+        if let Some(st) = engine.moe_cache_stats() {
+            eprintln!(
+                "moe cache: capacity {} experts ({:.1} MiB) | hits {} misses {} evictions {} prefetches {}",
+                st.capacity,
+                engine.moe_cache_bytes() as f64 / (1024.0 * 1024.0),
+                st.hits,
+                st.misses,
+                st.evictions,
+                st.prefetches
+            );
+        }
     }
     Ok(())
 }

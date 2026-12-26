@@ -8,6 +8,10 @@ use rustllm_kernels::RopeLayout;
 pub enum Architecture {
     Llama,
     Qwen2,
+    Qwen2Moe,
+    Qwen3,
+    Qwen3Moe,
+    Mixtral,
 }
 
 impl Architecture {
@@ -15,8 +19,23 @@ impl Architecture {
         match self {
             Self::Llama => "llama",
             Self::Qwen2 => "qwen2",
+            Self::Qwen2Moe => "qwen2moe",
+            Self::Qwen3 => "qwen3",
+            Self::Qwen3Moe => "qwen3moe",
+            Self::Mixtral => "mixtral",
         }
     }
+
+    fn is_qwen_rope(self) -> bool {
+        matches!(self, Self::Qwen2 | Self::Qwen2Moe | Self::Qwen3 | Self::Qwen3Moe)
+    }
+}
+
+/// Expert router activation function (`<arch>.expert_gating_func`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoeGating {
+    Softmax,
+    Sigmoid,
 }
 
 /// YaRN RoPE scaling parameters extracted from GGUF metadata.
@@ -68,6 +87,24 @@ pub struct ModelConfig {
     /// llama3 RoPE scaling here; inverse frequencies are divided by these
     /// factors at runtime.
     pub rope_freqs: Option<Vec<f32>>,
+    /// Number of routed experts per MoE layer (0 for dense models).
+    pub n_expert: usize,
+    /// Top-k experts activated per token (0 for dense models).
+    pub n_expert_used: usize,
+    /// Number of dense shared experts per layer (0 or 1 supported).
+    pub n_expert_shared: usize,
+    /// Per-expert FFN intermediate width (`expert_feed_forward_length`,
+    /// defaults to `n_ffn`).
+    pub n_ff_exp: usize,
+    /// Shared-expert FFN intermediate width (`expert_shared_feed_forward_length`,
+    /// defaults to `n_ffn`).
+    pub n_ff_shexp: usize,
+    /// Renormalize selected top-k router weights to sum to 1.
+    pub moe_norm_topk: bool,
+    /// Router gating activation function.
+    pub moe_gating: MoeGating,
+    /// Router weight multiplier (`expert_weights_scale`; 0.0/1.0 = no scale).
+    pub moe_weights_scale: f32,
 }
 
 impl ModelConfig {
@@ -78,9 +115,13 @@ impl ModelConfig {
         let arch = match arch_str {
             "llama" => Architecture::Llama,
             "qwen2" => Architecture::Qwen2,
+            "qwen2moe" => Architecture::Qwen2Moe,
+            "qwen3" => Architecture::Qwen3,
+            "qwen3moe" => Architecture::Qwen3Moe,
+            "mixtral" => Architecture::Mixtral,
             other => {
                 return Err(CoreError::Unsupported(format!(
-                    "architecture `{other}` (supported: llama, qwen2)"
+                    "architecture `{other}` (supported: llama, qwen2, qwen2moe, qwen3, qwen3moe, mixtral)"
                 )))
             }
         };
@@ -303,11 +344,12 @@ impl ModelConfig {
             }
         }
 
-        let rope_layout = match arch {
-            // GGUF Llama/SmolLM Q/K weights are permuted by the converter for
-            // consecutive-pair (NORM) RoPE; Qwen2 GGUFs keep split-half (NeoX).
-            Architecture::Llama => RopeLayout::Adjacent,
-            Architecture::Qwen2 => RopeLayout::NeoX,
+        let rope_layout = if arch.is_qwen_rope() {
+            // Qwen2/Qwen2-MoE/Qwen3/Qwen3-MoE keep split-half (NeoX) RoPE.
+            RopeLayout::NeoX
+        } else {
+            // Llama/SmolLM/Mixtral Q/K weights are permuted for adjacent RoPE.
+            RopeLayout::Adjacent
         };
 
         let n_vocab = match gguf.tensor("token_embd.weight") {
@@ -352,6 +394,139 @@ impl ModelConfig {
             ));
         }
 
+        // ---- Mixture-of-Experts hyper-parameters ---------------------------
+        // Some MoE exporters store per-layer uniform arrays for expert routing
+        // widths/counts; accept them when every layer agrees.
+        let opt_uniform_usize = |suffix: &str| -> Result<Option<usize>, CoreError> {
+            let k = key(suffix);
+            match gguf.value_type(&k) {
+                None => Ok(None),
+                Some(crate::gguf::ValueType::Array) => {
+                    let arr = gguf
+                        .get_i64_array(&k)
+                        .map_err(|e| CoreError::Config(format!("metadata key `{k}`: {e}")))?;
+                    if arr.is_empty() {
+                        return Ok(None);
+                    }
+                    let first = arr[0];
+                    if arr.iter().any(|&v| v != first) {
+                        return Err(CoreError::Unsupported(format!(
+                            "per-layer varying `{k}` arrays are not supported"
+                        )));
+                    }
+                    if first < 0 {
+                        return Err(CoreError::Config(format!(
+                            "metadata key `{k}` has negative value {first}"
+                        )));
+                    }
+                    Ok(Some(first as usize))
+                }
+                Some(_) => {
+                    let v = gguf
+                        .get_u64(&k)
+                        .map_err(|e| CoreError::Config(format!("metadata key `{k}`: {e}")))?;
+                    Ok(Some(v as usize))
+                }
+            }
+        };
+        let n_expert = opt_u64("expert_count")?.unwrap_or(0) as usize;
+        let n_expert_used = opt_uniform_usize("expert_used_count")?.unwrap_or(0);
+        if n_expert > 0 {
+            if n_expert_used == 0 || n_expert_used > n_expert {
+                return Err(CoreError::Config(format!(
+                    "invalid expert routing: expert_count={n_expert}, expert_used_count={n_expert_used}"
+                )));
+            }
+        } else if n_expert_used != 0 {
+            return Err(CoreError::Config(
+                "expert_used_count present without expert_count".into(),
+            ));
+        }
+        let has_shexp_tensor = gguf.tensor("blk.0.ffn_gate_shexp.weight").is_some();
+        let n_expert_shared = opt_u64("expert_shared_count")?
+            .map(|v| v as usize)
+            .unwrap_or(if n_expert > 0 && has_shexp_tensor { 1 } else { 0 });
+        if n_expert_shared > 1 {
+            return Err(CoreError::Unsupported(format!(
+                "expert_shared_count={n_expert_shared} > 1 is not supported"
+            )));
+        }
+        if n_expert_shared > 0 && n_expert == 0 {
+            return Err(CoreError::Config(
+                "shared experts require expert_count > 0".into(),
+            ));
+        }
+        let fallback_ff_exp = if n_expert > 0 && n_expert_used > 0 {
+            (n_ffn / n_expert_used).max(1)
+        } else {
+            n_ffn
+        };
+        let n_ff_exp = opt_uniform_usize("expert_feed_forward_length")?
+            .unwrap_or(fallback_ff_exp);
+        let n_ff_shexp = opt_uniform_usize("expert_shared_feed_forward_length")?
+            .unwrap_or(n_ffn);
+        if n_expert > 0
+            && (n_ff_exp == 0 || (n_expert_shared > 0 && n_ff_shexp == 0))
+        {
+            return Err(CoreError::Config(
+                "MoE expert feed-forward length must be non-zero".into(),
+            ));
+        }
+        let default_norm = matches!(
+            arch,
+            Architecture::Llama | Architecture::Mixtral | Architecture::Qwen3Moe
+        );
+        let norm_key = key("expert_weights_norm");
+        let moe_norm_topk = if gguf.contains_key(&norm_key) {
+            gguf.get_bool(&norm_key)
+                .map_err(|e| CoreError::Config(format!("metadata key `{norm_key}`: {e}")))?
+        } else {
+            default_norm
+        };
+        let moe_weights_scale = {
+            let k = key("expert_weights_scale");
+            if gguf.contains_key(&k) {
+                let v = gguf.get_f32(&k)
+                    .map_err(|e| CoreError::Config(format!("metadata key `{k}`: {e}")))?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err(CoreError::Config(format!("invalid expert_weights_scale {v}")));
+                }
+                if v == 0.0 { 1.0 } else { v }
+            } else {
+                1.0
+            }
+        };
+        let moe_gating = {
+            let k = key("expert_gating_func");
+            if gguf.contains_key(&k) {
+                if let Some(s) = gguf.get_str_opt(&k) {
+                    match s {
+                        "softmax" => MoeGating::Softmax,
+                        "sigmoid" => MoeGating::Sigmoid,
+                        other => {
+                            return Err(CoreError::Unsupported(format!(
+                                "expert_gating_func=`{other}` (supported: softmax, sigmoid)"
+                            )))
+                        }
+                    }
+                } else {
+                    match gguf.get_u64(&k)
+                        .map_err(|e| CoreError::Config(format!("metadata key `{k}`: {e}")))?
+                    {
+                        0 | 1 => MoeGating::Softmax,
+                        2 => MoeGating::Sigmoid,
+                        v => {
+                            return Err(CoreError::Unsupported(format!(
+                                "expert_gating_func={v} (supported: 1=softmax, 2=sigmoid)"
+                            )))
+                        }
+                    }
+                }
+            } else {
+                MoeGating::Softmax
+            }
+        };
+
         Ok(Self {
             arch,
             n_vocab,
@@ -373,6 +548,14 @@ impl ModelConfig {
             rms_eps,
             has_qkv_bias,
             rope_freqs,
+            n_expert,
+            n_expert_used,
+            n_expert_shared,
+            n_ff_exp,
+            n_ff_shexp,
+            moe_norm_topk,
+            moe_gating,
+            moe_weights_scale,
         })
     }
 

@@ -7,7 +7,102 @@ use rustllm_kernels::MatWeight;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// All routed experts of one MoE layer, stored as three stacked 3D tensors.
+///
+/// GGUF layout per expert is contiguous along the second dimension:
+/// * gate/up: `[n_embd, n_ff_exp, n_expert]` -> each expert has `n_ff_exp`
+///   rows of `n_embd` columns;
+/// * down: `[n_ff_exp, n_embd, n_expert]` -> each expert has `n_embd` rows of
+///   `n_ff_exp` columns.
+#[derive(Clone, Copy)]
+pub struct StackedExperts<'m> {
+    pub gate: MatWeight<'m>,
+    pub up: MatWeight<'m>,
+    pub down: MatWeight<'m>,
+    pub n_expert: usize,
+    pub n_ff_exp: usize,
+    pub n_embd: usize,
+    /// Absolute file offsets of the stacked tensor starts (for mmap prefetch).
+    pub gate_file_offset: usize,
+    pub up_file_offset: usize,
+    pub down_file_offset: usize,
+    /// Byte size of one expert's gate/up/down matrix.
+    pub gate_expert_bytes: usize,
+    pub up_expert_bytes: usize,
+    pub down_expert_bytes: usize,
+}
+
+impl<'m> StackedExperts<'m> {
+    #[inline]
+    pub fn gate_expert_slice(&self, expert: usize) -> &'m [u8] {
+        let start = expert * self.gate_expert_bytes;
+        let data: &'m [u8] = self.gate.data;
+        &data[start..start + self.gate_expert_bytes]
+    }
+
+    #[inline]
+    pub fn up_expert_slice(&self, expert: usize) -> &'m [u8] {
+        let start = expert * self.up_expert_bytes;
+        let data: &'m [u8] = self.up.data;
+        &data[start..start + self.up_expert_bytes]
+    }
+
+    #[inline]
+    pub fn down_expert_slice(&self, expert: usize) -> &'m [u8] {
+        let start = expert * self.down_expert_bytes;
+        let data: &'m [u8] = self.down.data;
+        &data[start..start + self.down_expert_bytes]
+    }
+
+    #[inline]
+    pub fn expert_total_bytes(&self) -> usize {
+        self.gate_expert_bytes
+            .saturating_add(self.up_expert_bytes)
+            .saturating_add(self.down_expert_bytes)
+    }
+}
+
+/// Borrowed weight handles for one MoE layer (router + routed experts +
+/// optional shared expert), all pointing into the mmap.
+#[derive(Clone, Copy)]
+pub struct MoeWeights<'m> {
+    /// Router matrix `ffn_gate_inp.weight` (`n_expert` rows x `n_embd` cols).
+    pub router: MatWeight<'m>,
+    pub experts: StackedExperts<'m>,
+    /// Shared-expert scalar gate input (`ffn_gate_inp_shexp.weight`, F32).
+    pub shared_gate_inp: Option<&'m [f32]>,
+    pub shared_gate: Option<MatWeight<'m>>,
+    pub shared_up: Option<MatWeight<'m>>,
+    pub shared_down: Option<MatWeight<'m>>,
+}
+
+impl<'m> MoeWeights<'m> {
+    #[inline]
+    pub fn has_shared(&self) -> bool {
+        self.shared_gate.is_some()
+    }
+}
+
+impl<'m> LayerWeights<'m> {
+    #[inline]
+    pub fn ffn_is_moe(&self) -> bool {
+        matches!(self.ffn, FfnWeights::Moe(_))
+    }
+}
+
+/// Feed-forward weights of a layer: either a dense SwiGLU MLP or an MoE block.
+#[derive(Clone, Copy)]
+pub enum FfnWeights<'m> {
+    Dense {
+        gate: MatWeight<'m>,
+        up: MatWeight<'m>,
+        down: MatWeight<'m>,
+    },
+    Moe(MoeWeights<'m>),
+}
+
 /// Borrowed references to all weights of one transformer block.
+#[derive(Clone, Copy)]
 pub struct LayerWeights<'m> {
     pub attn_norm: &'m [f32],
     pub ffn_norm: &'m [f32],
@@ -15,9 +110,12 @@ pub struct LayerWeights<'m> {
     pub attn_k: MatWeight<'m>,
     pub attn_v: MatWeight<'m>,
     pub attn_output: MatWeight<'m>,
-    pub ffn_gate: MatWeight<'m>,
-    pub ffn_up: MatWeight<'m>,
-    pub ffn_down: MatWeight<'m>,
+    /// Optional per-head RMSNorm weights applied to Q/K before RoPE
+    /// (Qwen3 / Qwen3-MoE: `attn_q_norm.weight`, `attn_k_norm.weight`).
+    pub q_norm: Option<&'m [f32]>,
+    pub k_norm: Option<&'m [f32]>,
+    /// Dense SwiGLU projections or an MoE router/expert block.
+    pub ffn: FfnWeights<'m>,
 }
 
 /// Borrowed, validated weight handles for the whole model. Building this
@@ -218,16 +316,29 @@ impl Model {
             let attn_k_name = p("attn_k.weight");
             let attn_v_name = p("attn_v.weight");
             let attn_o_name = p("attn_output.weight");
-            let gate_name = p("ffn_gate.weight");
-            let up_name = p("ffn_up.weight");
-            let down_name = p("ffn_down.weight");
             let attn_q = projection(gguf, &attn_q_name, cfg.q_dim, cfg.n_embd, &p("attn_q.bias"), self.packed_bytes(&attn_q_name))?;
             let attn_k = projection(gguf, &attn_k_name, cfg.kv_dim, cfg.n_embd, &p("attn_k.bias"), self.packed_bytes(&attn_k_name))?;
             let attn_v = projection(gguf, &attn_v_name, cfg.kv_dim, cfg.n_embd, &p("attn_v.bias"), self.packed_bytes(&attn_v_name))?;
             let attn_output = projection(gguf, &attn_o_name, cfg.n_embd, cfg.q_dim, &p("attn_output.bias"), self.packed_bytes(&attn_o_name))?;
-            let ffn_gate = projection(gguf, &gate_name, cfg.n_ffn, cfg.n_embd, &p("ffn_gate.bias"), self.packed_bytes(&gate_name))?;
-            let ffn_up = projection(gguf, &up_name, cfg.n_ffn, cfg.n_embd, &p("ffn_up.bias"), self.packed_bytes(&up_name))?;
-            let ffn_down = projection(gguf, &down_name, cfg.n_embd, cfg.n_ffn, &p("ffn_down.bias"), self.packed_bytes(&down_name))?;
+            let q_norm = optional_head_norm(gguf, &p("attn_q_norm.weight"), cfg.head_dim)?;
+            let k_norm = optional_head_norm(gguf, &p("attn_k_norm.weight"), cfg.head_dim)?;
+            if q_norm.is_some() != k_norm.is_some() {
+                return Err(CoreError::Config(format!(
+                    "layer {i}: attn_q_norm.weight and attn_k_norm.weight must both be present"
+                )));
+            }
+            let ffn = if cfg.n_expert > 0 {
+                FfnWeights::Moe(moe_weights(gguf, cfg, &p, |name| self.packed_bytes(name))?)
+            } else {
+                let gate_name = p("ffn_gate.weight");
+                let up_name = p("ffn_up.weight");
+                let down_name = p("ffn_down.weight");
+                FfnWeights::Dense {
+                    gate: projection(gguf, &gate_name, cfg.n_ffn, cfg.n_embd, &p("ffn_gate.bias"), self.packed_bytes(&gate_name))?,
+                    up: projection(gguf, &up_name, cfg.n_ffn, cfg.n_embd, &p("ffn_up.bias"), self.packed_bytes(&up_name))?,
+                    down: projection(gguf, &down_name, cfg.n_embd, cfg.n_ffn, &p("ffn_down.bias"), self.packed_bytes(&down_name))?,
+                }
+            };
             layers.push(LayerWeights {
                 attn_norm,
                 ffn_norm,
@@ -235,9 +346,9 @@ impl Model {
                 attn_k,
                 attn_v,
                 attn_output,
-                ffn_gate,
-                ffn_up,
-                ffn_down,
+                q_norm,
+                k_norm,
+                ffn,
             });
         }
 
@@ -250,6 +361,170 @@ impl Model {
             layers,
         })
     }
+}
+
+fn optional_head_norm<'a>(
+    gguf: &'a GgufFile,
+    name: &str,
+    head_dim: usize,
+) -> Result<Option<&'a [f32]>, CoreError> {
+    match gguf.tensor(name) {
+        None => Ok(None),
+        Some(view) => {
+            if view.dims() != [head_dim as u64] {
+                return Err(CoreError::Config(format!(
+                    "tensor `{name}` has dims {:?}, expected [{head_dim}]",
+                    view.dims()
+                )));
+            }
+            if view.ty() != rustllm_kernels::TensorType::F32 {
+                return Err(CoreError::Unsupported(format!(
+                    "norm tensor `{name}` has type {}, expected F32",
+                    view.ty().name()
+                )));
+            }
+            Ok(Some(view.as_f32()?))
+        }
+    }
+}
+
+fn stacked_expert_info<'a>(
+    gguf: &'a GgufFile,
+    name: &str,
+    n_expert: usize,
+    rows_per_expert: usize,
+    cols: usize,
+) -> Result<(MatWeight<'a>, usize, usize), CoreError> {
+    let view = required_tensor(gguf, name)?;
+    let dims = view.dims();
+    if dims.len() != 3
+        || dims[0] as usize != cols
+        || dims[1] as usize != rows_per_expert
+        || dims[2] as usize != n_expert
+    {
+        return Err(CoreError::Config(format!(
+            "tensor `{name}` has dims {:?}, expected [{cols}, {rows_per_expert}, {n_expert}]",
+            dims
+        )));
+    }
+    let ty = view.ty();
+    if !ty.supports_matvec() {
+        return Err(CoreError::Unsupported(format!(
+            "tensor `{name}` uses {}, which has no matvec kernel",
+            ty.name()
+        )));
+    }
+    let total_rows = n_expert
+        .checked_mul(rows_per_expert)
+        .ok_or_else(|| CoreError::Config(format!("tensor `{name}` row count overflow")))?;
+    let rb = ty
+        .row_bytes(cols)
+        .ok_or_else(|| CoreError::Config(format!("unsupported shape {cols} cols for {}", ty.name())))?;
+    let expert_bytes = rows_per_expert
+        .checked_mul(rb)
+        .ok_or_else(|| CoreError::Config(format!("tensor `{name}` expert size overflow")))?;
+    let mat = MatWeight::new(ty, view.data(), total_rows, cols).map_err(CoreError::Kernel)?;
+    Ok((mat, view.file_offset(), expert_bytes))
+}
+
+fn moe_weights<'a, P>(
+    gguf: &'a GgufFile,
+    cfg: &ModelConfig,
+    p: &P,
+    packed_bytes: impl Fn(&str) -> Option<&'a [u8]>,
+) -> Result<MoeWeights<'a>, CoreError>
+where
+    P: Fn(&str) -> String,
+{
+    let router_name = p("ffn_gate_inp.weight");
+    let router = make_mat(
+        required_tensor(gguf, &router_name)?,
+        cfg.n_expert,
+        cfg.n_embd,
+        &router_name,
+        packed_bytes(&router_name),
+    )?;
+    let gate_name = p("ffn_gate_exps.weight");
+    let up_name = p("ffn_up_exps.weight");
+    let down_name = p("ffn_down_exps.weight");
+    let (gate, gate_file_offset, gate_expert_bytes) =
+        stacked_expert_info(gguf, &gate_name, cfg.n_expert, cfg.n_ff_exp, cfg.n_embd)?;
+    let (up, up_file_offset, up_expert_bytes) =
+        stacked_expert_info(gguf, &up_name, cfg.n_expert, cfg.n_ff_exp, cfg.n_embd)?;
+    let (down, down_file_offset, down_expert_bytes) =
+        stacked_expert_info(gguf, &down_name, cfg.n_expert, cfg.n_embd, cfg.n_ff_exp)?;
+    let experts = StackedExperts {
+        gate,
+        up,
+        down,
+        n_expert: cfg.n_expert,
+        n_ff_exp: cfg.n_ff_exp,
+        n_embd: cfg.n_embd,
+        gate_file_offset,
+        up_file_offset,
+        down_file_offset,
+        gate_expert_bytes,
+        up_expert_bytes,
+        down_expert_bytes,
+    };
+
+    let (shared_gate_inp, shared_gate, shared_up, shared_down) = if cfg.n_expert_shared > 0 {
+        let sg_name = p("ffn_gate_inp_shexp.weight");
+        let sg_view = required_tensor(gguf, &sg_name)?;
+        let dims = sg_view.dims();
+        if !(dims == [cfg.n_embd as u64] || dims == [cfg.n_embd as u64, 1]) {
+            return Err(CoreError::Config(format!(
+                "tensor `{sg_name}` has dims {:?}, expected [{}] or [{}, 1]",
+                dims, cfg.n_embd, cfg.n_embd
+            )));
+        }
+        if sg_view.ty() != rustllm_kernels::TensorType::F32 {
+            return Err(CoreError::Unsupported(format!(
+                "shared-expert router `{sg_name}` has type {}, expected F32",
+                sg_view.ty().name()
+            )));
+        }
+        let sg = Some(sg_view.as_f32()?);
+        let gate_name = p("ffn_gate_shexp.weight");
+        let up_name = p("ffn_up_shexp.weight");
+        let down_name = p("ffn_down_shexp.weight");
+        let sgate = Some(projection(
+            gguf,
+            &gate_name,
+            cfg.n_ff_shexp,
+            cfg.n_embd,
+            &p("ffn_gate_shexp.bias"),
+            packed_bytes(&gate_name),
+        )?);
+        let sup = Some(projection(
+            gguf,
+            &up_name,
+            cfg.n_ff_shexp,
+            cfg.n_embd,
+            &p("ffn_up_shexp.bias"),
+            packed_bytes(&up_name),
+        )?);
+        let sdown = Some(projection(
+            gguf,
+            &down_name,
+            cfg.n_embd,
+            cfg.n_ff_shexp,
+            &p("ffn_down_shexp.bias"),
+            packed_bytes(&down_name),
+        )?);
+        (sg, sgate, sup, sdown)
+    } else {
+        (None, None, None, None)
+    };
+
+    Ok(MoeWeights {
+        router,
+        experts,
+        shared_gate_inp,
+        shared_gate,
+        shared_up,
+        shared_down,
+    })
 }
 
 fn required_tensor<'a>(gguf: &'a GgufFile, name: &str) -> Result<TensorView<'a>, CoreError> {

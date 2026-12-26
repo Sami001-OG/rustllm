@@ -191,6 +191,7 @@ fn run_logits(bytes: &[u8], backend: rustllm_kernels::KernelBackend) -> Vec<f32>
         threads: 1,
         prefill_batch: 8,
         rope_layout_override: None,
+        moe_cache_bytes: 0,
     };
     let mut engine = Engine::new(&model, cfg).unwrap();
     let mut logits = vec![0.0f32; model.config().n_vocab];
@@ -352,6 +353,7 @@ fn ternary_sidecar_loads_and_runs() {
             threads: 1,
             prefill_batch: 8,
             rope_layout_override: None,
+            moe_cache_bytes: 0,
         };
         let mut engine = Engine::new(&model, cfg).unwrap();
         let mut logits = vec![0.0f32; model.config().n_vocab];

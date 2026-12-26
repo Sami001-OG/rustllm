@@ -19,6 +19,8 @@ pub mod error;
 pub mod gguf;
 pub mod kv_cache;
 pub mod model;
+pub mod moe;
+pub mod moe_cache;
 pub mod packfile;
 pub mod sampler;
 pub mod scratch;
@@ -29,15 +31,16 @@ pub use budget::{
     query_system_memory, BudgetConfig, GpuLayersMode, GpuMemoryInfo, MemoryPlan, MoePlan,
     PlannedRepack, SystemMemory,
 };
-pub use config::{Architecture, ModelConfig, RopeYarn};
-pub use engine::{default_threads, Engine, EngineConfig};
+pub use config::{Architecture, ModelConfig, MoeGating, RopeYarn};
+pub use engine::{default_threads, Engine, EngineConfig, DEFAULT_MOE_CACHE_BYTES};
 pub use error::{CoreError, GgufError, TensorError};
 pub use gguf::{
     AlignmentPolicy, GgufFile, TensorInfo, TensorView, ValueType, CACHE_LINE, DEFAULT_ALIGNMENT,
     GGUF_MAGIC, GGUF_VERSION,
 };
 pub use kv_cache::{KvCache, KvCacheDtype};
-pub use model::{LayerWeights, Model, ModelWeights, RepackMode};
+pub use model::{LayerWeights, Model, ModelWeights, MoeWeights, RepackMode, StackedExperts};
+pub use moe_cache::{MoeCacheStats, MoeHotCache};
 pub use packfile::{default_pack_path, write_pack_file, PackFileStats};
 pub use sampler::{sample_token, sample_token_with_history, Rng, SampleParams, SamplingScratch};
 pub use scratch::Scratch;

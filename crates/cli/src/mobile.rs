@@ -169,6 +169,7 @@ impl MobileLlm {
             threads: if threads == 0 { rustllm_core::default_threads() } else { threads as usize },
             prefill_batch: (max_seq as usize).clamp(1, 32),
             rope_layout_override: None,
+            moe_cache_bytes: 0,
         };
         let engine = match Engine::new(model_ref, cfg) {
             Ok(e) => e,

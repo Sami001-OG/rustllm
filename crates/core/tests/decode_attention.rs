@@ -37,6 +37,7 @@ fn run_case(model: &Model, kv_dtype: KvCacheDtype) {
         threads: 2,
         prefill_batch: 16,
         rope_layout_override: None,
+        moe_cache_bytes: 0,
     };
     let vocab = model.config().n_vocab;
     let prompt: [u32; 5] = [785, 6722, 315, 9625, 374];

@@ -53,8 +53,11 @@ fn decode_and_sampling_are_zero_allocation() {
 
     let model = Model::load(&path, rustllm_core::AlignmentPolicy::Gguf).expect("load model");
     let prompt: &[u32] = match model.config().arch {
-        Architecture::Llama => &[504, 3575, 282, 4649, 314],
-        Architecture::Qwen2 => &[785, 6722, 315, 9625, 374],
+        Architecture::Llama | Architecture::Mixtral => &[504, 3575, 282, 4649, 314],
+        Architecture::Qwen2
+        | Architecture::Qwen2Moe
+        | Architecture::Qwen3
+        | Architecture::Qwen3Moe => &[785, 6722, 315, 9625, 374],
     };
     let cfg = EngineConfig {
         max_seq: 128,
@@ -63,6 +66,7 @@ fn decode_and_sampling_are_zero_allocation() {
         threads: 2,
         prefill_batch: 16,
         rope_layout_override: None,
+        moe_cache_bytes: 0,
     };
     let mut engine = Engine::new(&model, cfg).expect("create engine");
     let vocab = model.config().n_vocab;

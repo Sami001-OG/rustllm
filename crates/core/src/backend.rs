@@ -76,6 +76,12 @@ pub trait Backend {
     /// Residual add: `dst += src`.
     fn add_residual(&self, dst: &mut [f32], src: &[f32]);
 
+    /// Scaled vector accumulation: `dst += alpha * src` (MoE expert mixing).
+    fn axpy(&self, dst: &mut [f32], src: &[f32], alpha: f32);
+
+    /// Dot product of two equal-length F32 vectors (shared-expert gate).
+    fn dot(&self, a: &[f32], b: &[f32]) -> f32;
+
     /// Append `n_tokens` of K and V vectors for one layer into the KV cache.
     #[allow(clippy::too_many_arguments)]
     fn copy_kv(
@@ -217,6 +223,27 @@ impl Backend for CpuBackend {
     #[inline]
     fn add_residual(&self, dst: &mut [f32], src: &[f32]) {
         kernels::vec_add_inplace(&self.ctx, dst, src);
+    }
+
+    #[inline]
+    fn axpy(&self, dst: &mut [f32], src: &[f32], alpha: f32) {
+        debug_assert_eq!(dst.len(), src.len());
+        if alpha == 1.0 {
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d += s;
+            }
+        } else if alpha == 0.0 {
+            // no-op
+        } else {
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d += alpha * s;
+            }
+        }
+    }
+
+    #[inline]
+    fn dot(&self, a: &[f32], b: &[f32]) -> f32 {
+        kernels::dot_f32(&self.ctx, a, b)
     }
 
     fn copy_kv(

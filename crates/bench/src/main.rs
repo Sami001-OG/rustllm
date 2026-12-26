@@ -326,6 +326,7 @@ fn run(args: Args) -> Result<(), String> {
             threads: args.threads.max(1),
             prefill_batch: args.prefill_batch,
             rope_layout_override: None,
+            moe_cache_bytes: 0,
         },
     )
     .map_err(|e| e.to_string())?;

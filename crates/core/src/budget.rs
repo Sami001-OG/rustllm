@@ -1067,6 +1067,14 @@ mod tests {
             rms_eps: 1e-5,
             has_qkv_bias: false,
             rope_freqs: None,
+            n_expert: 0,
+            n_expert_used: 0,
+            n_expert_shared: 0,
+            n_ff_exp: 32,
+            n_ff_shexp: 32,
+            moe_norm_topk: false,
+            moe_gating: crate::config::MoeGating::Softmax,
+            moe_weights_scale: 1.0,
         }
     }
 

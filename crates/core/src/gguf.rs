@@ -635,6 +635,29 @@ impl GgufFile {
         .map_err(GgufError::Io)
     }
 
+    /// Advise the OS that an absolute byte range of the mapping will be read
+    /// soon (`MADV_WILLNEED` on Unix), triggering background readahead for
+    /// mmap-resident MoE expert weights without copying them into user space.
+    #[cfg(unix)]
+    pub fn advise_range_willneed(&self, offset: usize, len: usize) -> Result<(), GgufError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = match offset.checked_add(len) {
+            Some(e) if e <= self.mmap.len() => e,
+            _ => return Ok(()),
+        };
+        let _ = end;
+        self.mmap
+            .advise_range(memmap2::Advice::WillNeed, offset, len)
+            .map_err(GgufError::Io)
+    }
+
+    #[cfg(not(unix))]
+    pub fn advise_range_willneed(&self, _offset: usize, _len: usize) -> Result<(), GgufError> {
+        Ok(())
+    }
+
     #[cfg(not(unix))]
     pub fn advise_tensor_dontneed(&self, _name: &str) -> Result<(), GgufError> {
         Ok(())

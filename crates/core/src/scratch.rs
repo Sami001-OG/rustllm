@@ -51,6 +51,22 @@ pub struct Scratch {
 
     /// Quantized activation blocks reused by every matmul.
     pub quant: QuantScratch,
+
+    /// Per-head temporary for optional Q/K RMSNorm (Qwen3 family).
+    pub qk_norm_tmp: Vec<f32>,
+
+    /// MoE router logits `[max_batch, n_expert]` (empty for dense models).
+    pub moe_logits: Vec<f32>,
+    /// Selected expert ids `[max_batch, n_expert_used]`.
+    pub moe_selected: Vec<u32>,
+    /// Selected expert weights `[max_batch, n_expert_used]`.
+    pub moe_weights: Vec<f32>,
+    /// MoE hidden gate / SwiGLU buffer `[max_batch, max(n_ff_exp, n_ff_shexp)]`.
+    pub moe_hidden: Vec<f32>,
+    /// MoE hidden up buffer.
+    pub moe_up: Vec<f32>,
+    /// MoE down-projection output / per-expert scratch `[max_batch, n_embd]`.
+    pub moe_down: Vec<f32>,
 }
 
 /// YaRN correction dimension for `n_rot` rotations (ggml `rope_yarn_corr_dim`).
@@ -84,7 +100,13 @@ impl Scratch {
         let hd = cfg.head_dim;
         let rope_half = cfg.rope_dim / 2;
         let proj_cols = n_embd.max(q_dim).max(n_ffn);
-        let quant_cols = n_embd.max(n_ffn).max(q_dim).max(kv_dim);
+        let moe_width = if cfg.n_expert > 0 {
+            cfg.n_ff_exp
+                .max(if cfg.n_expert_shared > 0 { cfg.n_ff_shexp } else { 0 })
+        } else {
+            0
+        };
+        let quant_cols = n_embd.max(n_ffn).max(q_dim).max(kv_dim).max(moe_width);
         let yarn_corr = cfg.rope_yarn.as_ref().map(|y| {
             yarn_corr_dims(cfg.rope_dim, y.orig_ctx, cfg.rope_theta, y.beta_fast, y.beta_slow)
         });
@@ -139,6 +161,19 @@ impl Scratch {
             rope_cos: alloc_f32(rope_half, "rope_cos")?,
             rope_sin: alloc_f32(rope_half, "rope_sin")?,
             quant,
+            qk_norm_tmp: alloc_f32(hd, "qk_norm_tmp")?,
+            moe_logits: alloc_f32(max_batch * cfg.n_expert, "moe_logits")?,
+            moe_selected: crate::error::zeroed_vec(
+                max_batch * cfg.n_expert_used,
+                &format!("scratch buffer `moe_selected` ({} u32)", max_batch * cfg.n_expert_used),
+            )?,
+            moe_weights: alloc_f32(max_batch * cfg.n_expert_used, "moe_weights")?,
+            moe_hidden: alloc_f32(max_batch * moe_width, "moe_hidden")?,
+            moe_up: alloc_f32(max_batch * moe_width, "moe_up")?,
+            moe_down: alloc_f32(
+                if cfg.n_expert > 0 { max_batch * n_embd } else { 0 },
+                "moe_down",
+            )?,
         })
     }
 
@@ -154,9 +189,23 @@ impl Scratch {
         let hd = cfg.head_dim;
         let rope_half = cfg.rope_dim / 2;
         let proj_cols = n_embd.max(q_dim).max(n_ffn);
-        let quant_cols = n_embd.max(n_ffn).max(q_dim).max(kv_dim);
+        let moe_width = if cfg.n_expert > 0 {
+            cfg.n_ff_exp
+                .max(if cfg.n_expert_shared > 0 { cfg.n_ff_shexp } else { 0 })
+        } else {
+            0
+        };
+        let quant_cols = n_embd.max(n_ffn).max(q_dim).max(kv_dim).max(moe_width);
         let f32_count = max_batch
-            * (2 * n_embd + proj_cols + 2 * q_dim + 2 * kv_dim + 2 * n_ffn)
+            * (2 * n_embd
+                + proj_cols
+                + 2 * q_dim
+                + 2 * kv_dim
+                + 2 * n_ffn
+                + 2 * cfg.n_expert_used
+                + 2 * moe_width
+                + if cfg.n_expert > 0 { cfg.n_expert + n_embd } else { 0 })
+            + hd
             + 2 * max_seq * hd
             + max_seq
             + 3 * rope_half;
@@ -183,7 +232,14 @@ impl Scratch {
             + v(&self.attn_scores)
             + v(&self.rope_inv_freq)
             + v(&self.rope_cos)
-            + v(&self.rope_sin))
+            + v(&self.rope_sin)
+            + v(&self.qk_norm_tmp)
+            + v(&self.moe_logits)
+            + v(&self.moe_weights)
+            + v(&self.moe_hidden)
+            + v(&self.moe_up)
+            + v(&self.moe_down)
+            + self.moe_selected.len() * core::mem::size_of::<u32>())
             + self.quant.bytes()
     }
 }
@@ -217,6 +273,14 @@ mod tests {
             rms_eps: 1e-5,
             has_qkv_bias: false,
             rope_freqs: Some(vec![4.0, 1.0]),
+            n_expert: 0,
+            n_expert_used: 0,
+            n_expert_shared: 0,
+            n_ff_exp: 32,
+            n_ff_shexp: 32,
+            moe_norm_topk: false,
+            moe_gating: crate::config::MoeGating::Softmax,
+            moe_weights_scale: 1.0,
         };
         let sc = Scratch::new(&cfg, 16, 1).unwrap();
         assert_eq!(sc.rope_inv_freq.len(), 2);
@@ -258,6 +322,14 @@ mod tests {
             rms_eps: 1e-5,
             has_qkv_bias: false,
             rope_freqs: None,
+            n_expert: 0,
+            n_expert_used: 0,
+            n_expert_shared: 0,
+            n_ff_exp: 32,
+            n_ff_shexp: 32,
+            moe_norm_topk: false,
+            moe_gating: crate::config::MoeGating::Softmax,
+            moe_weights_scale: 1.0,
         };
         for (seq, batch) in [(16usize, 1usize), (64, 7), (2048, 32)] {
             let sc = Scratch::new(&cfg, seq, batch).unwrap();
@@ -295,6 +367,14 @@ mod tests {
             rms_eps: 1e-5,
             has_qkv_bias: false,
             rope_freqs: None,
+            n_expert: 0,
+            n_expert_used: 0,
+            n_expert_shared: 0,
+            n_ff_exp: 32,
+            n_ff_shexp: 32,
+            moe_norm_topk: false,
+            moe_gating: crate::config::MoeGating::Softmax,
+            moe_weights_scale: 1.0,
         };
         // n_dims=8, n_ctx_orig=128, base=10000, betas 32/1:
         // corr_dim(32) = -0.196 -> floor -1 -> clamped 0;

@@ -1,10 +1,16 @@
 use crate::backend::{Backend, CpuBackend};
 use crate::config::ModelConfig;
 use crate::error::CoreError;
+use crate::gguf::GgufFile;
 use crate::kv_cache::{KvCache, KvCacheDtype};
-use crate::model::{Model, ModelWeights};
+use crate::model::{FfnWeights, Model, ModelWeights, MoeWeights};
+use crate::moe;
+use crate::moe_cache::{MoeCacheStats, MoeHotCache};
 use crate::scratch::Scratch;
-use rustllm_kernels::{self as kernels, KernelBackend, Resolved};
+use rustllm_kernels::{self as kernels, KernelBackend, MatWeight, Resolved};
+
+/// Default byte budget for the adaptive MoE hot-expert cache.
+pub const DEFAULT_MOE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Runtime configuration for an inference [`Engine`].
 #[derive(Clone, Debug)]
@@ -21,6 +27,11 @@ pub struct EngineConfig {
     /// Optional override of the RoPE pair layout (normally derived from the
     /// architecture: Llama/SmolLM -> Adjacent, Qwen2 -> NeoX).
     pub rope_layout_override: Option<rustllm_kernels::RopeLayout>,
+    /// Byte budget for the pre-allocated MoE hot-expert cache. Experts are
+    /// pinned on first use and evicted by weighted LFU/LRU. Set to 0 to stream
+    /// every expert directly from the mmap (prefetch still active). Ignored
+    /// for dense models.
+    pub moe_cache_bytes: usize,
 }
 
 impl Default for EngineConfig {
@@ -32,6 +43,7 @@ impl Default for EngineConfig {
             threads: default_threads(),
             prefill_batch: 32,
             rope_layout_override: None,
+            moe_cache_bytes: DEFAULT_MOE_CACHE_BYTES,
         }
     }
 }
@@ -90,6 +102,7 @@ pub struct Engine<'m, B: Backend = CpuBackend> {
     backend: B,
     kv: KvCache,
     scratch: Scratch,
+    moe_cache: MoeHotCache,
     max_seq: usize,
     prefill_batch: usize,
     pos: usize,
@@ -123,6 +136,24 @@ impl<'m, B: Backend> Engine<'m, B> {
         let weights = model.weights()?;
         let kv = KvCache::for_config(&cfg, max_seq, config.kv_dtype)?;
         let scratch = Scratch::new(&cfg, max_seq, prefill_batch)?;
+        // Pre-allocate the MoE hot-expert cache once. Capacity is derived
+        // from the largest per-expert gate+up+down footprint across layers.
+        let mut slot_stride = 0usize;
+        let mut expert_instances = 0usize;
+        if cfg.n_expert > 0 {
+            for lw in &weights.layers {
+                if let FfnWeights::Moe(m) = &lw.ffn {
+                    slot_stride = slot_stride.max(m.experts.expert_total_bytes());
+                    expert_instances = expert_instances.saturating_add(m.experts.n_expert);
+                }
+            }
+        }
+        let cache_capacity = if cfg.n_expert > 0 && slot_stride > 0 && config.moe_cache_bytes > 0 {
+            (config.moe_cache_bytes / slot_stride).min(expert_instances)
+        } else {
+            0
+        };
+        let moe_cache = MoeHotCache::try_new(cache_capacity, slot_stride.max(1))?;
         Ok(Self {
             model,
             cfg,
@@ -130,6 +161,7 @@ impl<'m, B: Backend> Engine<'m, B> {
             backend,
             kv,
             scratch,
+            moe_cache,
             max_seq,
             prefill_batch,
             pos: 0,
@@ -196,6 +228,21 @@ impl<'m, B: Backend> Engine<'m, B> {
         self.scratch.bytes()
     }
 
+    /// MoE hot-expert cache statistics (None for dense models).
+    pub fn moe_cache_stats(&self) -> Option<MoeCacheStats> {
+        if self.cfg.n_expert > 0 {
+            Some(self.moe_cache.stats())
+        } else {
+            None
+        }
+    }
+
+    /// Bytes allocated for the MoE hot-expert cache (0 for dense models or
+    /// when streaming with `moe_cache_bytes = 0`).
+    pub fn moe_cache_bytes(&self) -> usize {
+        self.moe_cache.bytes()
+    }
+
     /// Reset the sequence position (KV cache contents are logically discarded;
     /// new appends overwrite old entries).
     pub fn reset(&mut self) {
@@ -249,6 +296,7 @@ impl<'m, B: Backend> Engine<'m, B> {
             let is_last = off + n == total;
             let chunk = &tokens[off..off + n];
             // For intermediate chunks the logits buffer is not touched.
+            let gguf = self.model.gguf();
             if is_last {
                 forward_chunk(
                     &self.cfg,
@@ -256,6 +304,8 @@ impl<'m, B: Backend> Engine<'m, B> {
                     &self.backend,
                     &mut self.kv,
                     &mut self.scratch,
+                    &mut self.moe_cache,
+                    gguf,
                     start + off,
                     chunk,
                     true,
@@ -268,6 +318,8 @@ impl<'m, B: Backend> Engine<'m, B> {
                     &self.backend,
                     &mut self.kv,
                     &mut self.scratch,
+                    &mut self.moe_cache,
+                    gguf,
                     start + off,
                     chunk,
                     false,
@@ -309,6 +361,8 @@ impl<'m, B: Backend> Engine<'m, B> {
             &self.backend,
             &mut self.kv,
             &mut self.scratch,
+            &mut self.moe_cache,
+            self.model.gguf(),
             self.pos,
             &[token],
             true,
@@ -345,6 +399,8 @@ fn forward_chunk<B: Backend>(
     backend: &B,
     kv: &mut KvCache,
     sc: &mut Scratch,
+    moe_cache: &mut MoeHotCache,
+    gguf: &GgufFile,
     start_pos: usize,
     tokens: &[u32],
     want_logits: bool,
@@ -407,6 +463,24 @@ fn forward_chunk<B: Backend>(
             ];
             let ws = [lw.attn_q, lw.attn_k, lw.attn_v];
             backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant)?;
+        }
+
+        // ---- Optional per-head Q/K RMSNorm (Qwen3 family) ----
+        if let (Some(qn), Some(kn)) = (lw.q_norm, lw.k_norm) {
+            for t in 0..n {
+                for h in 0..n_head {
+                    let off = t * qd + h * hd;
+                    let xq = &sc.q[off..off + hd];
+                    backend.rmsnorm(xq, qn, &mut sc.qk_norm_tmp[..hd], cfg.rms_eps);
+                    sc.q[off..off + hd].copy_from_slice(&sc.qk_norm_tmp[..hd]);
+                }
+                for h in 0..n_kv {
+                    let off = t * kvd + h * hd;
+                    let xk = &sc.k[off..off + hd];
+                    backend.rmsnorm(xk, kn, &mut sc.qk_norm_tmp[..hd], cfg.rms_eps);
+                    sc.k[off..off + hd].copy_from_slice(&sc.qk_norm_tmp[..hd]);
+                }
+            }
         }
 
         // ---- RoPE for Q and K at each token's absolute position ----
@@ -486,24 +560,35 @@ fn forward_chunk<B: Backend>(
             backend.rmsnorm(x_t, lw.ffn_norm, &mut xb_after[..ne], cfg.rms_eps);
         }
 
-        // ---- Fused SwiGLU gate + up projections ----
-        {
-            let xs: &[f32] = &sc.xb[..n * ne];
-            let mut ys: [&mut [f32]; 2] = [&mut sc.gate[..n * ffn], &mut sc.up[..n * ffn]];
-            let ws = [lw.ffn_gate, lw.ffn_up];
-            backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant)?;
-        }
-        for t in 0..n {
-            let (_, gate_after) = sc.gate.split_at_mut(t * ffn);
-            backend.swiglu(&mut gate_after[..ffn], &sc.up[t * ffn..(t + 1) * ffn]);
-        }
+        // ---- Feed-forward block (dense SwiGLU or MoE) ----
+        match &lw.ffn {
+            FfnWeights::Dense { gate, up, down } => {
+                // Fused SwiGLU gate + up projections.
+                {
+                    let xs: &[f32] = &sc.xb[..n * ne];
+                    let mut ys: [&mut [f32]; 2] =
+                        [&mut sc.gate[..n * ffn], &mut sc.up[..n * ffn]];
+                    let ws = [*gate, *up];
+                    backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant)?;
+                }
+                for t in 0..n {
+                    let (_, gate_after) = sc.gate.split_at_mut(t * ffn);
+                    backend.swiglu(&mut gate_after[..ffn], &sc.up[t * ffn..(t + 1) * ffn]);
+                }
 
-        // ---- Down projection + residual ----
-        {
-            let xs: &[f32] = &sc.gate[..n * ffn];
-            let mut ys: [&mut [f32]; 1] = [&mut sc.proj[..n * ne]];
-            let ws = [lw.ffn_down];
-            backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant)?;
+                // Down projection into `proj`.
+                {
+                    let xs: &[f32] = &sc.gate[..n * ffn];
+                    let mut ys: [&mut [f32]; 1] = [&mut sc.proj[..n * ne]];
+                    let ws = [*down];
+                    backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant)?;
+                }
+            }
+            FfnWeights::Moe(m) => {
+                forward_moe_into_proj(
+                    cfg, m, backend, sc, moe_cache, gguf, l as u32, n,
+                )?;
+            }
         }
         for t in 0..n {
             let (_, x_after) = sc.x.split_at_mut(t * ne);
@@ -521,6 +606,208 @@ fn forward_chunk<B: Backend>(
         let mut ys: [&mut [f32]; 1] = [logits_out];
         let ws = [w.output];
         backend.matmul_quant(&ws, &sc.xb[..ne], 1, &mut ys, &mut sc.quant)?;
+    }
+
+    Ok(())
+}
+
+/// Run one MoE layer's router, optional mmap prefetch, hot-expert cache
+/// insertion/lookup and expert SwiGLU blocks, accumulating the weighted sum
+/// plus optional shared-expert branch into `sc.proj[..n * n_embd]`.
+/// Zero heap allocations: all state lives in `sc` and the pre-allocated cache.
+#[allow(clippy::too_many_arguments)]
+fn forward_moe_into_proj<B: Backend>(
+    cfg: &ModelConfig,
+    moe: &MoeWeights<'_>,
+    backend: &B,
+    sc: &mut Scratch,
+    cache: &mut MoeHotCache,
+    gguf: &GgufFile,
+    layer: u32,
+    n: usize,
+) -> Result<(), CoreError> {
+    let ne = cfg.n_embd;
+    let n_exp = cfg.n_expert;
+    let k = cfg.n_expert_used;
+    let width = moe.experts.n_ff_exp;
+    debug_assert!(n * n_exp <= sc.moe_logits.len());
+    debug_assert!(n * k <= sc.moe_selected.len());
+    debug_assert!(width <= sc.moe_hidden.len());
+
+    // 1. Batched router logits for all tokens in the chunk.
+    {
+        let xs: &[f32] = &sc.xb[..n * ne];
+        let mut ys: [&mut [f32]; 1] = [&mut sc.moe_logits[..n * n_exp]];
+        let ws = [moe.router];
+        backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant)?;
+    }
+
+    // 2. Gating + deterministic top-k selection per token.
+    for t in 0..n {
+        let logits = &mut sc.moe_logits[t * n_exp..(t + 1) * n_exp];
+        let sel_off = t * k;
+        let selected = &mut sc.moe_selected[sel_off..sel_off + k];
+        let weights = &mut sc.moe_weights[sel_off..sel_off + k];
+        moe::route_token(logits, cfg, selected, weights);
+    }
+
+    // Zero the residual destination; routed and shared experts accumulate here.
+    for v in sc.proj[..n * ne].iter_mut() {
+        *v = 0.0;
+    }
+
+    // 3. Advise the OS to prefetch selected experts that are not already
+    //    resident in the hot cache. Deduplicate within the current chunk so
+    //    each (layer, expert) gets one readahead request per chunk.
+    for t in 0..n {
+        for j in 0..k {
+            let e = sc.moe_selected[t * k + j] as usize;
+            if cache.contains(layer, e as u32) {
+                continue;
+            }
+            let mut seen = false;
+            'earlier: for pt in 0..t {
+                for pj in 0..k {
+                    if sc.moe_selected[pt * k + pj] as usize == e {
+                        seen = true;
+                        break 'earlier;
+                    }
+                }
+            }
+            if !seen {
+                for pj in 0..j {
+                    if sc.moe_selected[t * k + pj] as usize == e {
+                        seen = true;
+                        break;
+                    }
+                }
+            }
+            if seen {
+                continue;
+            }
+            let ex = &moe.experts;
+            let _ = gguf.advise_range_willneed(
+                ex.gate_file_offset + e * ex.gate_expert_bytes,
+                ex.gate_expert_bytes,
+            );
+            let _ = gguf.advise_range_willneed(
+                ex.up_file_offset + e * ex.up_expert_bytes,
+                ex.up_expert_bytes,
+            );
+            let _ = gguf.advise_range_willneed(
+                ex.down_file_offset + e * ex.down_expert_bytes,
+                ex.down_expert_bytes,
+            );
+            cache.note_prefetch();
+        }
+    }
+
+    // 4. Routed experts: weighted sum of each selected expert's SwiGLU MLP.
+    for t in 0..n {
+        let cell = t * ne;
+        for j in 0..k {
+            let e = sc.moe_selected[t * k + j] as usize;
+            let w = sc.moe_weights[t * k + j];
+            if w == 0.0 {
+                continue;
+            }
+            let ex = &moe.experts;
+            let gate_src = ex.gate_expert_slice(e);
+            let up_src = ex.up_expert_slice(e);
+            let down_src = ex.down_expert_slice(e);
+            let slot = cache.get_or_insert(layer, e as u32, gate_src, up_src, down_src);
+            let (gate_bytes, up_bytes, down_bytes) = match slot {
+                Some(s) => {
+                    let g = ex.gate_expert_bytes;
+                    let u = ex.up_expert_bytes;
+                    let d = ex.down_expert_bytes;
+                    (
+                        cache.slot_slice(s, 0, g),
+                        cache.slot_slice(s, g, u),
+                        cache.slot_slice(s, g + u, d),
+                    )
+                }
+                None => (gate_src, up_src, down_src),
+            };
+            let gate_mw = MatWeight::new(ex.gate.ty, gate_bytes, width, ne)
+                .map_err(CoreError::Kernel)?;
+            let up_mw =
+                MatWeight::new(ex.up.ty, up_bytes, width, ne).map_err(CoreError::Kernel)?;
+            let down_mw =
+                MatWeight::new(ex.down.ty, down_bytes, ne, width).map_err(CoreError::Kernel)?;
+
+            {
+                let x_t = &sc.xb[cell..cell + ne];
+                let mut ys: [&mut [f32]; 2] = [
+                    &mut sc.moe_hidden[..width],
+                    &mut sc.moe_up[..width],
+                ];
+                backend.matmul_quant(&[gate_mw, up_mw], x_t, 1, &mut ys, &mut sc.quant)?;
+            }
+            backend.swiglu(&mut sc.moe_hidden[..width], &sc.moe_up[..width]);
+            {
+                let mut ys: [&mut [f32]; 1] = [&mut sc.moe_down[..ne]];
+                backend.matmul_quant(
+                    &[down_mw],
+                    &sc.moe_hidden[..width],
+                    1,
+                    &mut ys,
+                    &mut sc.quant,
+                )?;
+            }
+            backend.axpy(
+                &mut sc.proj[cell..cell + ne],
+                &sc.moe_down[..ne],
+                w,
+            );
+        }
+    }
+
+    // 5. Optional dense shared expert (Qwen2-MoE): sigmoid-gated SwiGLU
+    //    branch added to the routed output.
+    if let (Some(g_inp), Some(sgate), Some(sup), Some(sdown)) = (
+        moe.shared_gate_inp,
+        moe.shared_gate,
+        moe.shared_up,
+        moe.shared_down,
+    ) {
+        let sw = cfg.n_ff_shexp;
+        debug_assert!(n * sw <= sc.moe_hidden.len());
+        {
+            let xs: &[f32] = &sc.xb[..n * ne];
+            let mut ys: [&mut [f32]; 2] = [
+                &mut sc.moe_hidden[..n * sw],
+                &mut sc.moe_up[..n * sw],
+            ];
+            backend.matmul_quant(&[sgate, sup], xs, n, &mut ys, &mut sc.quant)?;
+        }
+        for t in 0..n {
+            let off = t * sw;
+            backend.swiglu(
+                &mut sc.moe_hidden[off..off + sw],
+                &sc.moe_up[off..off + sw],
+            );
+        }
+        {
+            let mut ys: [&mut [f32]; 1] = [&mut sc.moe_down[..n * ne]];
+            backend.matmul_quant(
+                &[sdown],
+                &sc.moe_hidden[..n * sw],
+                n,
+                &mut ys,
+                &mut sc.quant,
+            )?;
+        }
+        for t in 0..n {
+            let cell = t * ne;
+            let gate_logit = backend.dot(&sc.xb[cell..cell + ne], g_inp);
+            let alpha = moe::sigmoid(gate_logit);
+            backend.axpy(
+                &mut sc.proj[cell..cell + ne],
+                &sc.moe_down[cell..cell + ne],
+                alpha,
+            );
+        }
     }
 
     Ok(())
