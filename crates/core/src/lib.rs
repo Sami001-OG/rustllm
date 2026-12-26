@@ -22,6 +22,7 @@ pub mod model;
 pub mod moe;
 pub mod moe_cache;
 pub mod packfile;
+pub mod prefetch;
 pub mod sampler;
 pub mod scratch;
 
@@ -40,7 +41,8 @@ pub use gguf::{
 };
 pub use kv_cache::{KvCache, KvCacheDtype};
 pub use model::{LayerWeights, Model, ModelWeights, MoeWeights, RepackMode, StackedExperts};
-pub use moe_cache::{MoeCacheStats, MoeHotCache};
+pub use moe_cache::{CacheAccess, MoeCacheStats, MoeHotCache};
+pub use prefetch::MmapPrefetcher;
 pub use packfile::{default_pack_path, write_pack_file, PackFileStats};
 pub use sampler::{sample_token, sample_token_with_history, Rng, SampleParams, SamplingScratch};
 pub use scratch::Scratch;

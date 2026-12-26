@@ -8,8 +8,9 @@ optionally repacks decode weights into cache-optimal 4-row interleaved blocks
 at load time (Q4_K/Q6_K/Q5_0 on AArch64; Q4_K with AVX2/AVX-512 kernels on
 x86_64), keeps all decode-time scratch in pre-allocated
 buffers, supports Mixture-of-Experts models with a pre-allocated hot-expert
-cache and mmap expert prefetch, and ships as a single ~0.85 MB stripped binary
-(strictly <1 MB CPU-only default; all GPU backends are feature-gated).
+cache and background mmap expert prefetch, and ships as a single ~0.86 MB
+stripped binary (strictly <1 MB CPU-only default; all GPU backends are
+feature-gated).
 
 > **Status snapshot (honest):** on the development device (2× Cortex-A76 +
 > 6× Cortex-A55, Termux/Android), the latest alternating-order benchmark run
@@ -77,6 +78,12 @@ cargo build --release
 ./target/release/rustllm run -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --max-ram 600 -p "..." -n 32
 # MoE models: hot-expert cache budget (default 64 MiB; 0 = pure mmap streaming):
 ./target/release/rustllm run -m models/moe-model.gguf --moe-cache-mb 64 -p "..." --stats
+# Real OLMoE validation/benchmark (requires transient 4.21 GB model in models/):
+#   curl -L -o models/OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf \
+#     https://huggingface.co/allenai/OLMoE-1B-7B-0924-Instruct-GGUF/resolve/main/olmoe-1b-7b-0924-instruct-q4_k_m.gguf
+#   python3 bench/verify_olmoe.py ; python3 bench/bench_olmoe.py
+# On x86_64 hardware run the MoE suite natively:
+#   cargo test -p rustllm-core --release --test moe
 # Stop handling: --stop "User:" --stop-token 151645 --kv-cache q8_0 -c 2048
 
 # Tools
@@ -146,39 +153,66 @@ Release profile: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
 ### Upgrade Phase 3 — Mixture-of-Experts runtime + hot-expert cache + mmap prefetch
 - **MoE GGUF loading and forward pass**: supports `qwen2moe` (routed experts +
   sigmoid-gated shared expert), `qwen3moe` and `qwen3` (per-head QK RMSNorm
-  before RoPE), and `mixtral`/`llama`-architecture MoE checkpoints (routed
-  experts, top-k renormalization). Router metadata supports `expert_count`,
-  `expert_used_count` (scalar or uniform per-layer array), `expert_shared_count`,
+  before RoPE), `olmoe` (full-projection Q/K RMSNorm before RoPE, expert width
+  from `feed_forward_length`), and `mixtral`/`llama`-architecture MoE
+  checkpoints. Router metadata supports `expert_count`, `expert_used_count`
+  (scalar or uniform per-layer array), `expert_shared_count`,
   `expert_feed_forward_length`, `expert_shared_feed_forward_length`,
-  `expert_weights_norm`, `expert_weights_scale`, and `expert_gating_func`
-  (softmax/sigmoid, integer or string form). Stacked 3D `ffn_gate_exps` /
-  `ffn_up_exps` / `ffn_down_exps` tensors are used zero-copy from the mmap;
-  optional `ffn_*_shexp` shared-expert weights use the same quantized kernels.
-  Routing is deterministic top-k (highest weight, lowest expert id on ties),
-  with optional top-k renormalization clamped like ggml (`6.103515625e-5`).
+  `expert_weights_norm`, `expert_weights_scale`, `expert_gating_func`
+  (softmax/sigmoid, integer or string form), and DeepSeek-V3-style
+  group-limited routing (`expert_group_count`, `expert_group_used_count`).
+  Stacked 3D `ffn_gate_exps` / `ffn_up_exps` / `ffn_down_exps` tensors are used
+  zero-copy from the mmap; optional `ffn_*_shexp` shared-expert weights use the
+  same quantized kernels. Routing is deterministic top-k (highest weight,
+  lowest expert id on ties), with optional top-k renormalization clamped like
+  ggml (`6.103515625e-5`).
+- **Grouped expert prefill**: for multi-token chunks, tokens selecting the same
+  expert are gathered and computed as one batched gate/up/down matmul group
+  (reusing K-quant weight rows across tokens), with weighted scatter into the
+  residual accumulator. Decode (batch 1) shares the same path with a single
+  token per expert. A per-chunk unique-expert list deduplicates cache lookups
+  and prefetch requests.
 - **Hot-expert cache** (`core::moe_cache::MoeHotCache`): pre-allocated pinned
   slots holding gate+up+down bytes per `(layer, expert)`, ranked by weighted
-  LFU with LRU tie-breaking. Capacity is derived from `EngineConfig::moe_cache_bytes`
-  (default 64 MiB; `--moe-cache-mb MB` on the CLI; auto-memory `plan` uses the
-  planned MoE headroom) and capped at total expert instances; `0` streams
-  directly from the mmap. Hits avoid mmap page faults and copies; evictions are
-  counted and exposed via `Engine::moe_cache_stats()` / `rustllm run --stats`.
-- **mmap prefetch**: after top-k routing per chunk, missed experts are
-  deduplicated and prefetched with `MADV_WILLNEED` over their contiguous
-  gate/up/down file ranges (no user-space copy); no-op on non-Unix targets.
+  LFU with LRU tie-breaking. Free slots fill eagerly; once full, a fixed-size
+  direct-mapped second-touch admission filter promotes only experts that miss
+  at least twice, avoiding copying cold one-off experts during large-MoE
+  decode. Capacity is derived from `EngineConfig::moe_cache_bytes` (default
+  64 MiB; `--moe-cache-mb MB` on the CLI; auto-memory `plan` uses the planned
+  MoE headroom) and capped at total expert instances; `0` streams directly from
+  the mmap. Hits/misses/evictions/prefetches are exposed via
+  `Engine::moe_cache_stats()` / `rustllm run --stats` / `rustllm-bench --json`.
+- **Background mmap prefetch** (`core::prefetch::MmapPrefetcher`): a dedicated
+  worker thread with a pre-allocated 256-entry ring buffer issues
+  `MADV_WILLNEED` for unique missed expert gate/up/down ranges while the main
+  thread routes/computes. Enqueueing uses only mutex-protected pre-allocated
+  storage (zero heap allocations during decode); when the queue is full or on
+  non-Unix targets it falls back to the synchronous advice path.
 - **Zero-allocation MoE decode**: router/gating buffers, expert hidden buffers,
-  selected ids/weights and the cache are all allocated in `Engine`/`Scratch`
-  construction. A counting-allocator test (`moe_zero_alloc.rs`) proves **0 heap
-  allocations** across MoE prefill, 8 decode steps and sampling in both cached
-  and pure-streaming modes.
-- **Verification**: synthetic Qwen2-MoE and Qwen3-MoE GGUFs (TQ2_0 weights)
-  show Auto vs Scalar prefill/decode parity **max_abs_err < 1e-4, cosine >=
-  0.9999, identical argmax**, and vs an independent FP32-dequantized reference
-  **cosine >= 0.999** with matching argmax; router-zero fixtures verify exact
-  cache statistics (capacity 2: 2 misses / 6 hits / 2 prefetches on a 4-token
-  prefill; capacity 1: 8 misses / 7 evictions; capacity 0: 8 misses / 2
-  prefetches). Real multi-GB MoE checkpoints were not benchmarked locally
-  (storage budget); see `GAPS.md`.
+  grouped-prefill gather buffers, selected ids/weights and the cache are all
+  allocated in `Engine`/`Scratch` construction. A counting-allocator test
+  (`moe_zero_alloc.rs`) proves **0 heap allocations** across MoE prefill, 8
+  decode steps and sampling in both cached and pure-streaming modes.
+- **Real OLMoE-1B-7B validation** (`bench/verify_olmoe.py`,
+  `bench/results/olmoe_parity.*`): transient 4.21 GB OLMoE Q4_K_M GGUF
+  (16 layers, 64 experts top-8, Q4_K/Q6_K/F32) removed after testing to honour
+  the <400 MB local-model budget. Tokenizer **5/5** exact matches vs
+  `llama-tokenize`; full-vocab canonical logits cosine **0.999793 / 0.996743 /
+  0.999831** with **3/3 argmax matches and 5/5 top-5 overlap**; Q8_0 KV cosine
+  **0.999902 / 0.997359 / 0.999317** (argmax matches all).
+  Single-run `rustllm-bench` on the shared 5.6 GiB phone is saved in
+  `bench/results/olmoe_rustllm_single.json` (cache 64 MiB: cap 16 experts,
+  92 hits / 2592 misses / 57 evictions / 2591 prefetches; one observed run
+  0.843 prefill / 0.852 decode tok/s, second thermal-throttled run 0.360 /
+  0.529 tok/s, peak RSS ~1.7–1.9 GiB). Full head-to-head llama.cpp benchmark
+  (`bench/bench_olmoe.py`) is ready but `llama-bench` exceeded this phone's
+  memory and restarted the session; run it on a machine with ≥8 GB free RAM.
+- **Synthetic verification**: Qwen2-MoE, Qwen3-MoE, OLMoE fixtures show Auto
+  vs Scalar prefill/decode parity **max_abs_err < 1e-4, cosine >= 0.9999,
+  identical argmax**, and vs independent FP32-dequantized reference **cosine >=
+  0.999** with matching argmax; router-zero fixtures verify exact cache
+  statistics and grouped-prefill behavior; metadata array/gating/group-routing
+  parsing is covered.
 
 ### Phase 1 — Zero-copy GGUF v3 loader (`core::gguf`, `core::config`, `core::model`)
 - Bounds-checked GGUF v3 parser over `memmap2`; metadata KVs are validated and
@@ -209,11 +243,13 @@ Release profile: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
   `TQ1_0`, `TQ2_0`, `Q2_K`, `Q3_K`, `IQ4_XS`.
 - Q4_K_M GGUFs from Bartowski use `Q4_K`, `Q5_0`, `Q6_K`, `Q8_0` and `F32`; all
   are implemented. `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`,
-  `Q6_K`, `TQ1_0`, `TQ2_0`, `F16` and `F32` are runnable; Q4_0/Q5_0/Q8_0 have
-  dedicated NEON GEMV/GEMM kernels, Q4_1/Q5_1 have NEON dotprod affine dot
-  kernels, TQ1_0/TQ2_0 have multiplication-free NEON/AVX2/AVX-512 ternary
-  kernels. `Q2_K`/`Q3_K`/`IQ4_XS` support GGUF parsing, typed views and exact
-  reference/SIMD dequantization (dequant-only, not yet matvec-executable).
+  `Q6_K`, `TQ1_0`, `TQ2_0`, `Q2_K`, `Q3_K`, `IQ4_XS`, `BF16`, `Q8_K`, `F16`
+  and `F32` are runnable; Q4_0/Q5_0/Q8_0 have dedicated NEON GEMV/GEMM kernels,
+  Q4_1/Q5_1 have NEON dotprod affine dot kernels, TQ1_0/TQ2_0 have
+  multiplication-free NEON/AVX2/AVX-512 ternary kernels. `Q2_K`/`Q3_K`/
+  `IQ4_XS`/`BF16`/`Q8_K` execute matvec/matmul through a zero-allocation
+  dequantize-row + FP32-dot fallback (correct, sequential/slower; no native
+  integer dot kernel yet).
 - **Pre-allocated KV cache** in F16 or Q8_0, layout `[layer][kv_head][pos][dim]`
   with GQA: each KV head is dequantized once per layer/head and shared across
   its query-head group. The Q8_0 option uses **symmetric per-channel int8 K
@@ -475,8 +511,9 @@ cargo test --workspace --release
 
 Covers: GGUF parsing/alignment/bounds/overlap/header-count/zero-copy views
 (9 synthetic tests), quant dequant + SIMD-vs-scalar dot/matvec parity across
-Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K (including 4-row GEMV, 2×4-token
-batch GEMM for batches 1–12 and multi-threaded matmul), cache-optimal packed
+Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K plus dequant-fallback matvec for
+Q2_K/Q3_K/IQ4_XS (including 4-row GEMV, 2×4-token batch GEMM for batches
+1–12 and multi-threaded matmul), cache-optimal packed
 Q4_K/Q5_0/Q6_K matvec parity across backends and full-model packed-vs-unpacked
 decode logits, operator SIMD-vs-scalar parity (RMSNorm, SiLU/SwiGLU, RoPE
 layouts, Softmax, weighted sum), ternary packing and NEON-vs-scalar GEMV,
@@ -490,12 +527,14 @@ prefill-vs-decode attention parity, offline pack-sidecar round-trip/fallback
 (all five packable types incl. TQ1_0/TQ2_0), synthetic low-bit GGUF fixtures
 (TQ1_0/TQ2_0/Q2_K/Q3_K/IQ4_XS views + scalar/SIMD dequant parity), tiny
 ternary forward-pass parity (Auto/Scalar/F32 reference), synthetic MoE GGUF
-forward parity for Qwen2-MoE shared experts and Qwen3-MoE QK-norm/top-k
-renormalization (Auto/Scalar/F32 reference), deterministic router-hot-cache
-hit/miss/eviction/streaming/prefetch statistics, zero-allocation MoE
-prefill/decode/sampling in cached and streaming modes, metadata array/gating
-parsing, memory-planner budget/layout/GPU-projection/MoE-capacity tests, and
-CLI stop-stream tests.
+forward parity for Qwen2-MoE shared experts, Qwen3-MoE QK-norm/top-k
+renormalization and OLMoE full-projection QK-norm (Auto/Scalar/F32 reference),
+group-limited routing, deterministic router-hot-cache hit/miss/eviction/
+streaming/prefetch statistics, zero-allocation MoE prefill/decode/sampling in
+cached and streaming modes, metadata array/gating/group-routing parsing,
+memory-planner budget/layout/GPU-projection/MoE-capacity tests, and CLI
+stop-stream tests. `bench/verify_olmoe.py` + `bench/bench_olmoe.py` provide the
+real-model OLMoE parity/benchmark scripts for a larger machine.
 
 ## Supported models / limitations
 
@@ -503,20 +542,22 @@ See [`GAPS.md`](GAPS.md) for the complete audit register (fixed items, evidence,
 and open gaps with next steps). Highlights:
 
 - Architectures: `llama` (Llama, Llama-3.x, SmolLM2, Mistral/Mixtral GGUF via
-  `llama` prefix), `mixtral`, `qwen2` (Qwen2/2.5), `qwen3`, `qwen2moe`, and
-  `qwen3moe`. MoE support covers standard top-k routed experts, one sigmoid-
-  gated shared expert (Qwen2-MoE), softmax/sigmoid gating, top-k renorm/scale
-  metadata, and per-head QK RMSNorm (Qwen3 family). Not supported: multiple
-  shared experts, expert-group routing, DeepSeek/Qwen3-Next/Llama-4 variants,
-  Gemma/SmolLM3, and architecture-specific attention variants beyond GQA + RoPE.
-  RoPE scaling: none, linear, YaRN (factor/orig-ctx/beta/ext/attn factors), and
-  Llama-3 smooth scaling via `rope_freqs.weight`.
+  `llama` prefix), `mixtral`, `qwen2` (Qwen2/2.5), `qwen3`, `qwen2moe`,
+  `qwen3moe`, and `olmoe`. MoE support covers standard top-k routed experts,
+  one sigmoid-gated shared expert (Qwen2-MoE), softmax/sigmoid gating, top-k
+  renorm/scale metadata, DeepSeek-V3-style group-limited routing, grouped
+  batched expert prefill, and QK RMSNorm (per-head for Qwen3, full-projection
+  for OLMoE). Not supported: multiple shared experts (`expert_shared_count >
+  1`), DeepSeek/Qwen3-Next/Llama-4 variants, Gemma/SmolLM3, and architecture-
+  specific attention variants beyond GQA + RoPE. RoPE scaling: none, linear,
+  YaRN (factor/orig-ctx/beta/ext/attn factors), and Llama-3 smooth scaling via
+  `rope_freqs.weight`.
 - GGUF v3 only. Runnable weight types: F32, F16, Q4_0, Q4_1, Q5_0, Q5_1,
-  Q8_0, Q4_K, Q5_K, Q6_K, TQ1_0, TQ2_0. Q2_K/Q3_K/IQ4_XS support parsing,
-  typed views and exact scalar/NEON dequantization but not matvec execution;
-  BF16/Q8_K are dequant-only; IQ2/IQ3/IQ4_NL/IQ1/IQ2_S/IQ3_S are not
-  supported. Q4_1/Q5_1 have NEON dotprod dots (scalar fallback) but no 4-row
-  GEMV/packed layout.
+  Q8_0, Q4_K, Q5_K, Q6_K, TQ1_0, TQ2_0, Q2_K, Q3_K, IQ4_XS, BF16, Q8_K.
+  Q2_K/Q3_K/IQ4_XS/BF16/Q8_K execute through a sequential dequantize-row +
+  FP32-dot fallback (correct, slower than native integer dot kernels).
+  IQ2/IQ3/IQ4_NL/IQ1/IQ2_S/IQ3_S are not supported. Q4_1/Q5_1 have NEON
+  dotprod dots (scalar fallback) but no 4-row GEMV/packed layout.
 - Q8_0 KV cache requires `head_dim % 32 == 0` for the per-token V blocks; F16
   KV has no such restriction. With per-channel K groups + per-token V, Q8_0 KV
   logits on Qwen2.5-0.5B are 0.9993 / 0.9992 cosine vs canonical llama.cpp
@@ -531,11 +572,16 @@ and open gaps with next steps). Highlights:
   prefills. x86_64 AVX2/AVX-512 packed Q4_K kernels are compile-checked
   (`x86_64-linux-android`) but not runtime-tested on this AArch64 device;
   Q5_0/Q6_K packed kernels are AArch64-only (they stay zero-copy on x86_64).
-- MoE hot-expert cache / prefetch is validated on synthetic TQ2_0 MoE fixtures
-  (CPU-only); no real multi-GB MoE checkpoint was run here under the <400 MB
-  model budget. Prefetch uses `MADV_WILLNEED` on Unix (deduplicated per chunk),
-  not a background reader thread; non-Unix targets compile the prefetch path as
-  a no-op. Qwen2-MoE shared experts >1 are rejected explicitly.
+- MoE is validated on synthetic Qwen2-MoE/Qwen3-MoE/OLMoE fixtures and a real
+  transient 4.21 GB OLMoE-1B-7B Q4_K_M GGUF (canonical logit parity in
+  `bench/results/olmoe_parity.*`); the full head-to-head llama.cpp benchmark
+  script (`bench/bench_olmoe.py`) must be run on a machine with ≥8 GB free RAM
+  because `llama-bench` triggered an OOM/session restart on this 5.6 GiB phone.
+  Prefetch uses a background worker thread issuing `MADV_WILLNEED` on Unix
+  (deduplicated per chunk), with synchronous fallback when the queue is full or
+  on non-Unix targets. x86_64 MoE/wrapper code is compile-checked and
+  cross-compiles to x86_64-unknown-linux-musl; runtime execution is pending on
+  x86 hardware. Qwen2-MoE shared experts >1 are rejected explicitly.
 - Big.LITTLE pinning is Linux/Android-specific and disabled on homogeneous
   CPUs, other OSes, and unit tests. Default threads = performance-core count
   (2 on the test device); `-t` overrides.

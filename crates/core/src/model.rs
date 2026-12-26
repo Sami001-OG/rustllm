@@ -320,8 +320,16 @@ impl Model {
             let attn_k = projection(gguf, &attn_k_name, cfg.kv_dim, cfg.n_embd, &p("attn_k.bias"), self.packed_bytes(&attn_k_name))?;
             let attn_v = projection(gguf, &attn_v_name, cfg.kv_dim, cfg.n_embd, &p("attn_v.bias"), self.packed_bytes(&attn_v_name))?;
             let attn_output = projection(gguf, &attn_o_name, cfg.n_embd, cfg.q_dim, &p("attn_output.bias"), self.packed_bytes(&attn_o_name))?;
-            let q_norm = optional_head_norm(gguf, &p("attn_q_norm.weight"), cfg.head_dim)?;
-            let k_norm = optional_head_norm(gguf, &p("attn_k_norm.weight"), cfg.head_dim)?;
+            let q_norm = optional_norm_weight(
+                gguf,
+                &p("attn_q_norm.weight"),
+                &[cfg.head_dim, cfg.q_dim],
+            )?;
+            let k_norm = optional_norm_weight(
+                gguf,
+                &p("attn_k_norm.weight"),
+                &[cfg.head_dim, cfg.kv_dim],
+            )?;
             if q_norm.is_some() != k_norm.is_some() {
                 return Err(CoreError::Config(format!(
                     "layer {i}: attn_q_norm.weight and attn_k_norm.weight must both be present"
@@ -363,18 +371,21 @@ impl Model {
     }
 }
 
-fn optional_head_norm<'a>(
+fn optional_norm_weight<'a>(
     gguf: &'a GgufFile,
     name: &str,
-    head_dim: usize,
+    allowed_dims: &[usize],
 ) -> Result<Option<&'a [f32]>, CoreError> {
     match gguf.tensor(name) {
         None => Ok(None),
         Some(view) => {
-            if view.dims() != [head_dim as u64] {
+            let dims = view.dims();
+            let ok = dims.len() == 1
+                && allowed_dims.iter().any(|&d| d as u64 == dims[0]);
+            if !ok {
                 return Err(CoreError::Config(format!(
-                    "tensor `{name}` has dims {:?}, expected [{head_dim}]",
-                    view.dims()
+                    "tensor `{name}` has dims {:?}, expected one of {allowed_dims:?}",
+                    dims
                 )));
             }
             if view.ty() != rustllm_kernels::TensorType::F32 {

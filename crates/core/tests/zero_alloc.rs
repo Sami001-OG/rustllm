@@ -54,6 +54,7 @@ fn decode_and_sampling_are_zero_allocation() {
     let model = Model::load(&path, rustllm_core::AlignmentPolicy::Gguf).expect("load model");
     let prompt: &[u32] = match model.config().arch {
         Architecture::Llama | Architecture::Mixtral => &[504, 3575, 282, 4649, 314],
+        Architecture::Olmoe => &[504, 3575, 282, 4649, 314],
         Architecture::Qwen2
         | Architecture::Qwen2Moe
         | Architecture::Qwen3

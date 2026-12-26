@@ -6,7 +6,9 @@ use rustllm_core::{
     default_pack_path, write_pack_file, AlignmentPolicy, Engine, EngineConfig, GgufFile,
     KvCacheDtype, Model, RepackMode, TensorType,
 };
-use rustllm_kernels::{dequantize_raw, scalar};
+use rustllm_kernels::{
+    dequantize_raw, matmul_multi, scalar, ComputeContext, KernelBackend, MatWeight, QuantScratch,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -370,5 +372,50 @@ fn ternary_sidecar_loads_and_runs() {
         drop(model);
         let _ = fs::remove_file(&pack);
         let _ = fs::remove_file(&path);
+    }
+}
+
+#[test]
+fn dequant_fallback_matvec_matches_dequantized_reference() {
+    let mut state = 0xfeed_beef_1234_5678u64;
+    let cols = 256usize;
+    let rows = 3usize;
+    let x: Vec<f32> = (0..cols)
+        .map(|i| (i as f32 * 0.017).sin() * 0.5 + 0.1)
+        .collect();
+    for ty in [TensorType::Q2_K, TensorType::Q3_K, TensorType::IQ4_XS] {
+        let data = make_weight_bytes(ty, rows, cols, &mut state);
+        let mut deq = vec![0.0f32; rows * cols];
+        dequantize_raw(ty, &data, &mut deq).unwrap();
+        let mw = MatWeight::new(ty, &data, rows, cols).unwrap();
+        for backend in [KernelBackend::Auto, KernelBackend::Scalar] {
+            let ctx = ComputeContext::new(backend, 1).unwrap();
+            let mut scratch = QuantScratch::try_new(cols, 2).unwrap();
+            let mut y = vec![0.0f32; rows];
+            matmul_multi(&ctx, &[mw], &x, 1, &mut [&mut y], &mut scratch).unwrap();
+            for r in 0..rows {
+                let mut s = 0.0f64;
+                for c in 0..cols {
+                    s += deq[r * cols + c] as f64 * x[c] as f64;
+                }
+                assert!(
+                    (y[r] - s as f32).abs() < 1e-4,
+                    "{} {:?} row {r}: {} vs {}",
+                    ty.name(),
+                    backend,
+                    y[r],
+                    s
+                );
+            }
+            // Batched path must agree with the single-token fallback.
+            let x2 = [x.clone(), x.clone()].concat();
+            let mut y2 = vec![0.0f32; 2 * rows];
+            matmul_multi(&ctx, &[mw], &x2, 2, &mut [&mut y2], &mut scratch).unwrap();
+            for t in 0..2 {
+                for r in 0..rows {
+                    assert!((y2[t * rows + r] - y[r]).abs() < 1e-4);
+                }
+            }
+        }
     }
 }

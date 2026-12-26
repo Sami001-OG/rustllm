@@ -4,7 +4,10 @@
 
 mod common;
 
-use common::{build_gguf, qwen2moe_bytes, qwen3moe_bytes, reference_logits, EXPERT_BYTES};
+use common::{
+    build_gguf, olmoe_bytes, qwen2moe_bytes, qwen3moe_bytes, reference_logits, EXPERT_BYTES,
+    KV_DIM, Q_DIM,
+};
 use rustllm_core::{
     AlignmentPolicy, Architecture, Engine, EngineConfig, GgufFile, KvCacheDtype, Model,
     ModelConfig, MoeGating, TensorType,
@@ -148,9 +151,9 @@ fn qwen2moe_shared_expert_parity_and_hot_cache() {
     let st = stats.unwrap();
     assert_eq!(st.capacity, 4, "capacity is capped at 4 experts/layer");
     assert_eq!(used, 4 * EXPERT_BYTES);
-    assert!(st.misses >= 2);
-    assert!(st.hits > st.misses, "expected hot hits after warmup: {st:?}");
-    assert!(st.prefetches >= 1);
+    assert!(st.misses >= 2, "{st:?}");
+    assert!(st.hits >= 1, "expected hot-cache hits on repeat decodes: {st:?}");
+    assert!(st.prefetches >= 1, "{st:?}");
 
     drop(model);
     let _ = fs::remove_file(&path);
@@ -211,8 +214,9 @@ fn deterministic_routing_exercises_cache_capacity_eviction_and_streaming() {
     let model = Model::load(&path, AlignmentPolicy::Gguf).unwrap();
     let prompt = [1u32, 2, 3, 4];
 
-    // Capacity 2: token 0 misses/inserts both experts, tokens 1..3 hit; decode
-    // token 5 hits both. Prefetch is deduplicated per chunk (2 experts).
+    // Grouped prefill accesses each unique expert once per chunk: the chunk
+    // selects experts 0 and 1 for all four tokens, computing one batched matmul
+    // per expert and filling both free cache slots eagerly.
     let mut eng = Engine::new(&model, engine_cfg(KernelBackend::Auto, 2 * EXPERT_BYTES)).unwrap();
     let vocab = model.config().n_vocab;
     let mut logits = vec![0.0f32; vocab];
@@ -220,38 +224,43 @@ fn deterministic_routing_exercises_cache_capacity_eviction_and_streaming() {
     let st = eng.moe_cache_stats().unwrap();
     assert_eq!(st.capacity, 2);
     assert_eq!(st.misses, 2, "{st:?}");
-    assert_eq!(st.hits, 6, "{st:?}");
+    assert_eq!(st.hits, 0, "{st:?}");
     assert_eq!(st.evictions, 0, "{st:?}");
     assert_eq!(st.prefetches, 2, "{st:?}");
     assert_eq!(eng.moe_cache_bytes(), 2 * EXPERT_BYTES);
+    // Decode selects both resident experts -> two hits, no new prefetch.
     eng.decode(5, &mut logits).unwrap();
     let st = eng.moe_cache_stats().unwrap();
-    assert_eq!((st.misses, st.hits, st.prefetches), (2, 8, 2), "{st:?}");
+    assert_eq!((st.misses, st.hits, st.prefetches), (2, 2, 2), "{st:?}");
 
-    // Capacity 1: two selected experts per token thrash a single slot.
+    // Capacity 1: the chunk's two unique experts alternate; the second expert
+    // is held by the second-touch admission filter (not copied on first miss).
     let mut eng = Engine::new(&model, engine_cfg(KernelBackend::Auto, EXPERT_BYTES)).unwrap();
     eng.prefill(&prompt, &mut logits).unwrap();
     let st = eng.moe_cache_stats().unwrap();
     assert_eq!(st.capacity, 1, "{st:?}");
-    assert_eq!(st.misses, 8, "{st:?}");
+    assert_eq!(st.misses, 2, "{st:?}");
     assert_eq!(st.hits, 0, "{st:?}");
-    assert_eq!(st.evictions, 7, "{st:?}");
+    assert_eq!(st.evictions, 0, "{st:?}");
     assert_eq!(st.prefetches, 2, "{st:?}");
     eng.decode(5, &mut logits).unwrap();
     let st = eng.moe_cache_stats().unwrap();
-    assert_eq!((st.misses, st.hits, st.evictions), (10, 0, 9), "{st:?}");
+    // Expert 0 hits; expert 1 misses (second touch -> admitted, evicts 0).
+    assert_eq!((st.misses, st.hits, st.evictions, st.prefetches), (3, 1, 1, 3), "{st:?}");
 
-    // Capacity 0: pure mmap streaming, misses counted, prefetch still issued.
+    // Capacity 0: pure mmap streaming, misses/prefetches counted per unique
+    // expert per chunk (2 prefill + 2 for the single-token decode chunk).
     let mut eng = Engine::new(&model, engine_cfg(KernelBackend::Auto, 0)).unwrap();
     eng.prefill(&prompt, &mut logits).unwrap();
     let st = eng.moe_cache_stats().unwrap();
     assert_eq!(st.capacity, 0, "{st:?}");
-    assert_eq!((st.misses, st.hits, st.evictions), (8, 0, 0), "{st:?}");
+    assert_eq!((st.misses, st.hits, st.evictions), (2, 0, 0), "{st:?}");
     assert_eq!(st.prefetches, 2, "{st:?}");
     assert_eq!(eng.moe_cache_bytes(), 0);
     assert!(logits.iter().all(|v| v.is_finite()));
     eng.decode(5, &mut logits).unwrap();
-    assert_eq!(eng.moe_cache_stats().unwrap().misses, 10);
+    let st = eng.moe_cache_stats().unwrap();
+    assert_eq!((st.misses, st.hits, st.prefetches), (4, 0, 4), "{st:?}");
 
     drop(eng);
     drop(model);
@@ -342,6 +351,20 @@ fn moe_config_metadata_arrays_and_defaults() {
     assert_eq!(cfg2.moe_weights_scale, 2.5);
     assert_eq!(cfg2.moe_gating, MoeGating::Sigmoid);
 
+    // Group-limited routing metadata is parsed and validated.
+    let mut meta_g = base_meta("llama");
+    meta_g.push(("llama.expert_used_count".into(), 4, 2u32.to_le_bytes().to_vec()));
+    meta_g.push(("llama.expert_group_count".into(), 4, 2u32.to_le_bytes().to_vec()));
+    meta_g.push(("llama.expert_group_used_count".into(), 4, 1u32.to_le_bytes().to_vec()));
+    let bytes_g = build_gguf(&meta_g, &tensors);
+    let path_g = tmp_path("meta_moe_group");
+    fs::write(&path_g, &bytes_g).unwrap();
+    let gguf_g = GgufFile::open(&path_g, AlignmentPolicy::Gguf).unwrap();
+    let cfg_g = ModelConfig::from_gguf(&gguf_g).unwrap();
+    assert_eq!(cfg_g.n_expert_groups, 2);
+    assert_eq!(cfg_g.n_group_used, 1);
+    let _ = fs::remove_file(&path_g);
+
     // Varying per-layer arrays are rejected explicitly.
     let mut meta3 = base_meta("llama");
     let mut arr_var = Vec::new();
@@ -359,4 +382,53 @@ fn moe_config_metadata_arrays_and_defaults() {
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(&path2);
     let _ = fs::remove_file(&path3);
+}
+
+#[test]
+fn olmoe_full_projection_qk_norm_parity() {
+    let bytes = olmoe_bytes(false);
+    let path = write_model(&bytes, "olmoe_parity");
+    let model = Model::load(&path, AlignmentPolicy::Gguf).unwrap();
+    let cfg = model.config();
+    assert_eq!(cfg.arch, Architecture::Olmoe);
+    assert_eq!(cfg.n_expert, 4);
+    assert_eq!(cfg.n_expert_used, 2);
+    assert_eq!(cfg.n_expert_shared, 0);
+    assert_eq!(cfg.n_ff_exp, 256, "OLMoE expert width falls back to feed_forward_length");
+    assert!(!cfg.moe_norm_topk);
+    let w = model.weights().unwrap();
+    assert_eq!(w.layers[0].q_norm.unwrap().len(), Q_DIM);
+    assert_eq!(w.layers[0].k_norm.unwrap().len(), KV_DIM);
+
+    let prompt = [3u32, 6, 1, 9];
+    let (auto_p, auto_d, _, _) =
+        run_engine(&model, KernelBackend::Auto, 8 * EXPERT_BYTES, &prompt, Some(2));
+    let (scalar_p, scalar_d, _, _) =
+        run_engine(&model, KernelBackend::Scalar, 8 * EXPERT_BYTES, &prompt, Some(2));
+    assert!(max_abs(&auto_p, &scalar_p) < 1e-4);
+    assert!(cosine(&auto_p, &scalar_p) >= 0.9999);
+    assert_eq!(argmax(&auto_p), argmax(&scalar_p));
+    let ad = auto_d.as_ref().unwrap();
+    let sd = scalar_d.as_ref().unwrap();
+    assert!(max_abs(ad, sd) < 1e-4);
+    assert!(cosine(ad, sd) >= 0.9999);
+    assert_eq!(argmax(ad), argmax(sd));
+
+    let ref_p = reference_logits(model.gguf(), &prompt);
+    let ref_d = reference_logits(model.gguf(), &[3, 6, 1, 9, 2]);
+    assert!(
+        cosine(&auto_p, &ref_p) >= 0.999,
+        "olmoe prefill vs F32 reference cosine {}",
+        cosine(&auto_p, &ref_p)
+    );
+    assert!(
+        cosine(ad, &ref_d) >= 0.999,
+        "olmoe decode vs F32 reference cosine {}",
+        cosine(ad, &ref_d)
+    );
+    assert_eq!(argmax(ad), argmax(&ref_d));
+
+    drop(w);
+    drop(model);
+    let _ = fs::remove_file(&path);
 }

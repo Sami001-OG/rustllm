@@ -7,7 +7,7 @@
 
 use rustllm_core::{
     sample_token, AlignmentPolicy, Engine, EngineConfig, KvCacheDtype, Model, RepackMode, Rng,
-    SampleParams, SamplingScratch,
+    SampleParams, SamplingScratch, DEFAULT_MOE_CACHE_BYTES,
 };
 use rustllm_kernels::KernelBackend;
 use rustllm_tokenizer::Tokenizer;
@@ -34,6 +34,7 @@ struct Args {
     top_p: f32,
     seed: u64,
     output: Option<String>,
+    moe_cache_mb: Option<u64>,
 }
 
 impl Default for Args {
@@ -58,6 +59,7 @@ impl Default for Args {
             top_p: 0.95,
             seed: 42,
             output: None,
+            moe_cache_mb: None,
         }
     }
 }
@@ -108,6 +110,13 @@ fn parse_args() -> Result<Args, String> {
             "--repeat" => a.repeat = next(&raw, &mut i, &cur)?.parse().map_err(|_| "bad --repeat".to_string())?,
             "--no-warmup" => a.no_warmup = true,
             "--no-repack" => a.no_repack = true,
+            "--moe-cache-mb" => {
+                a.moe_cache_mb = Some(
+                    next(&raw, &mut i, &cur)?
+                        .parse()
+                        .map_err(|_| "bad --moe-cache-mb".to_string())?,
+                )
+            }
             "--chat" => a.chat = true,
             "--json" => a.json = true,
             "--temp" => a.temp = next(&raw, &mut i, &cur)?.parse().map_err(|_| "bad --temp".to_string())?,
@@ -136,6 +145,7 @@ OPTIONS:
       --backend TYPE      auto (default), neon, neon-base, scalar, f32
       --prefill-batch N   Max tokens per batched prefill chunk (default 32)
       --no-repack         Keep Q4_K weights zero-copy (disable load-time repacking)
+      --moe-cache-mb MB   MoE hot-expert cache budget (default 64; 0 = stream)
       --warmup N          Warmup decode tokens per warmup pass (default 24)
       --no-warmup         Skip warmup (reports cold TTFT on the first pass)
       --repeat N          Measured repetitions; medians are reported (default 3)
@@ -326,7 +336,10 @@ fn run(args: Args) -> Result<(), String> {
             threads: args.threads.max(1),
             prefill_batch: args.prefill_batch,
             rope_layout_override: None,
-            moe_cache_bytes: 0,
+            moe_cache_bytes: args
+                .moe_cache_mb
+                .map(|m| usize::try_from(m.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX))
+                .unwrap_or(DEFAULT_MOE_CACHE_BYTES),
         },
     )
     .map_err(|e| e.to_string())?;
@@ -423,6 +436,11 @@ fn run(args: Args) -> Result<(), String> {
     let faults1 = proc_faults();
     let rss_after = vm_rss_kb();
     let hwm_kb = vm_hwm_kb();
+    let moe_stats = engine.moe_cache_stats();
+    let moe_cache_bytes = engine.moe_cache_bytes();
+    let (moe_cap, moe_hits, moe_misses, moe_evictions, moe_prefetches) = moe_stats
+        .map(|st| (st.capacity, st.hits, st.misses, st.evictions, st.prefetches))
+        .unwrap_or((0, 0, 0, 0, 0));
 
     let ttft_med = median(passes.iter().map(|p| p.ttft_s * 1000.0).collect());
     let prefill_med_s = median(passes.iter().map(|p| p.prefill_s).collect());
@@ -468,6 +486,12 @@ fn run(args: Args) -> Result<(), String> {
                 "\"kv_cache\":\"{:?}\",",
                 "\"kv_cache_bytes\":{},",
                 "\"scratch_bytes\":{},",
+                "\"moe_cache_capacity\":{},",
+                "\"moe_cache_bytes\":{},",
+                "\"moe_cache_hits\":{},",
+                "\"moe_cache_misses\":{},",
+                "\"moe_cache_evictions\":{},",
+                "\"moe_cache_prefetches\":{},",
                 "\"load_ms\":{:.3},",
                 "\"engine_init_ms\":{:.3},",
                 "\"ttft_ms\":{:.3},",
@@ -503,6 +527,12 @@ fn run(args: Args) -> Result<(), String> {
             engine.kv_dtype(),
             engine.kv_cache_bytes(),
             engine.scratch_bytes(),
+            moe_cap,
+            moe_cache_bytes,
+            moe_hits,
+            moe_misses,
+            moe_evictions,
+            moe_prefetches,
             load_ms,
             engine_init_ms,
             ttft_med,
@@ -536,6 +566,17 @@ fn run(args: Args) -> Result<(), String> {
         println!("  decode:        {:.2} tok/s ({:.3} ms/token)", decode_rate_med, decode_ms_per_tok);
         println!("  peak RSS:      {:.1} MiB (VmHWM; before load {:.1} MiB)", hwm_kb as f64 / 1024.0, rss0 as f64 / 1024.0);
         println!("  page faults:   {} minor, {} major (minflt/majflt delta)", faults1.minflt.saturating_sub(faults0.minflt), faults1.majflt.saturating_sub(faults0.majflt));
+        if let Some(st) = moe_stats {
+            println!(
+                "  moe cache:     capacity {} experts ({:.1} MiB), hits {}, misses {}, evictions {}, prefetches {}",
+                st.capacity,
+                moe_cache_bytes as f64 / 1048576.0,
+                st.hits,
+                st.misses,
+                st.evictions,
+                st.prefetches
+            );
+        }
         if !preview.is_empty() {
             println!("  preview:       {}", preview.replace('\n', "\\n"));
         }

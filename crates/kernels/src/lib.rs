@@ -239,6 +239,18 @@ fn dequantize_row_into(ty: TensorType, row: &[u8], out: &mut [f32]) -> Result<()
     dequantize_raw(ty, row, out)
 }
 
+#[inline]
+fn is_dequant_fallback_type(ty: TensorType) -> bool {
+    matches!(
+        ty,
+        TensorType::Q2_K
+            | TensorType::Q3_K
+            | TensorType::IQ4_XS
+            | TensorType::BF16
+            | TensorType::Q8_K
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Activation quantization scratch
 // ---------------------------------------------------------------------------
@@ -267,6 +279,8 @@ fn zeroed_vec<T: bytemuck::Zeroable>(len: usize, what: &str) -> Result<Vec<T>, S
 pub struct QuantScratch {
     pub q8_0: Vec<BlockQ8_0>,
     pub q8_k: Vec<BlockQ8_K>,
+    /// Reusable F32 row buffer for dequantizing dequant-only weight types.
+    pub dequant_row: Vec<f32>,
 }
 
 impl QuantScratch {
@@ -285,12 +299,14 @@ impl QuantScratch {
         Ok(Self {
             q8_0: zeroed_vec(nb0 * mb, "Q8_0 activation blocks")?,
             q8_k: zeroed_vec(nbk * mb, "Q8_K activation blocks")?,
+            dequant_row: zeroed_vec(max_cols.max(1), "dequantized weight row")?,
         })
     }
 
     pub fn bytes(&self) -> usize {
         self.q8_0.len() * core::mem::size_of::<BlockQ8_0>()
             + self.q8_k.len() * core::mem::size_of::<BlockQ8_K>()
+            + self.dequant_row.len() * core::mem::size_of::<f32>()
     }
 }
 
@@ -1127,6 +1143,7 @@ pub fn matmul_multi(
     let resolved = ctx.resolved();
     let mut need_q8_0 = false;
     let mut need_q8_k = false;
+    let mut has_dequant_fallback = false;
     let mut row_bytes = [0usize; MAX_MULTI_WEIGHTS];
     for (w, mw) in weights.iter().enumerate() {
         if mw.ncols != ncols {
@@ -1182,6 +1199,7 @@ pub fn matmul_multi(
                 | TensorType::TQ2_0 => need_q8_0 = true,
                 TensorType::Q4_K | TensorType::Q5_K | TensorType::Q6_K => need_q8_k = true,
                 TensorType::F32 | TensorType::F16 => {}
+                other if is_dequant_fallback_type(other) => has_dequant_fallback = true,
                 other => {
                     return Err(format!(
                         "matvec not implemented for tensor type {}",
@@ -1223,6 +1241,34 @@ pub fn matmul_multi(
     }
     if scratch.q8_k.len() < batch * nbk {
         return Err("QuantScratch too small for q8_k activations".into());
+    }
+
+    // Dequant-fallback path for formats without a native integer dot kernel
+    // (Q2_K/Q3_K/IQ4_XS/BF16/Q8_K): dequantize each row into the pre-allocated
+    // `scratch.dequant_row` and dot in FP32. Correct and allocation-free, but
+    // intentionally sequential/slower; standard weights in a mixed fused call
+    // still use their native SIMD paths.
+    if has_dequant_fallback && !resolved.f32_dequant {
+        for w in 0..nw {
+            let mw = weights[w];
+            if !is_dequant_fallback_type(mw.ty) {
+                let ys_w: &mut [&mut [f32]] = &mut ys[w..w + 1];
+                matmul_multi(ctx, &weights[w..w + 1], xs, batch, ys_w, scratch)?;
+                continue;
+            }
+            let rb = row_bytes[w];
+            for row in 0..mw.nrows {
+                let raw = &mw.data[row * rb..(row + 1) * rb];
+                dequantize_row_into(mw.ty, raw, &mut scratch.dequant_row[..ncols])?;
+                let bias = mw.bias.map(|b| b[row]).unwrap_or(0.0);
+                for t in 0..batch {
+                    let x = &xs[t * ncols..(t + 1) * ncols];
+                    ys[w][t * mw.nrows + row] =
+                        dot_f32(ctx, &scratch.dequant_row[..ncols], x) + bias;
+                }
+            }
+        }
+        return Ok(());
     }
 
     // Reference backend: dequantize each weight row into a single reusable

@@ -166,13 +166,16 @@ fn meta_common(arch: &str, shared: bool, qk_norm: bool) -> Vec<(String, u32, Vec
             4,
             (N_EXPERT_USED as u32).to_le_bytes().to_vec(),
         ),
-        (
+        ("general.alignment".into(), 4, 32u32.to_le_bytes().to_vec()),
+    ];
+    if arch != "olmoe" {
+        // OLMoE stores expert width directly in feed_forward_length.
+        m.push((
             format!("{arch}.expert_feed_forward_length"),
             4,
             (N_FF_EXP as u32).to_le_bytes().to_vec(),
-        ),
-        ("general.alignment".into(), 4, 32u32.to_le_bytes().to_vec()),
-    ];
+        ));
+    }
     if shared {
         m.push((
             format!("{arch}.expert_shared_count"),
@@ -272,17 +275,24 @@ fn moe_tensors(arch: &str, shared: bool, qk_norm: bool, router_zero: bool, state
         make_tq2_0(N_EMBD, Q_DIM, state),
     ));
     if qk_norm {
+        // OLMoE normalizes the full Q/K projection per token; Qwen3 uses
+        // per-head weights.
+        let (q_len, k_len) = if arch == "olmoe" {
+            (Q_DIM, KV_DIM)
+        } else {
+            (HEAD_DIM, HEAD_DIM)
+        };
         t.push((
             "blk.0.attn_q_norm.weight".into(),
-            vec![HEAD_DIM as u64],
+            vec![q_len as u64],
             TensorType::F32,
-            f32_vec(&(0..HEAD_DIM).map(|_| 0.9 + (lcg(state) % 50) as f32 / 250.0).collect::<Vec<_>>()),
+            f32_vec(&(0..q_len).map(|_| 0.9 + (lcg(state) % 50) as f32 / 250.0).collect::<Vec<_>>()),
         ));
         t.push((
             "blk.0.attn_k_norm.weight".into(),
-            vec![HEAD_DIM as u64],
+            vec![k_len as u64],
             TensorType::F32,
-            f32_vec(&(0..HEAD_DIM).map(|_| 0.9 + (lcg(state) % 50) as f32 / 250.0).collect::<Vec<_>>()),
+            f32_vec(&(0..k_len).map(|_| 0.9 + (lcg(state) % 50) as f32 / 250.0).collect::<Vec<_>>()),
         ));
     }
     t.push((
@@ -373,6 +383,12 @@ pub fn qwen3moe_bytes(router_zero: bool) -> Vec<u8> {
     let mut state = 0x2468_ace0_1357_9bdfu64;
     let tensors = moe_tensors("qwen3moe", false, true, router_zero, &mut state);
     build_gguf(&meta_common("qwen3moe", false, true), &tensors)
+}
+
+pub fn olmoe_bytes(router_zero: bool) -> Vec<u8> {
+    let mut state = 0x1122_3344_5566_7788u64;
+    let tensors = moe_tensors("olmoe", false, true, router_zero, &mut state);
+    build_gguf(&meta_common("olmoe", false, true), &tensors)
 }
 
 // ---------------------------------------------------------------------------
@@ -506,15 +522,23 @@ pub fn reference_logits(gguf: &GgufFile, tokens: &[u32]) -> Vec<f32> {
         let mut kk = matvec(&wk, kvd, ne, &xb);
         let vv = matvec(&wv, kvd, ne, &xb);
         if let (Some(qn), Some(kn)) = (&q_norm, &k_norm) {
-            for h in 0..n_head {
-                let off = h * hd;
-                let nq = rmsnorm(&q[off..off + hd], qn, eps);
-                q[off..off + hd].copy_from_slice(&nq);
+            if qn.len() == qd {
+                q = rmsnorm(&q, qn, eps);
+            } else {
+                for h in 0..n_head {
+                    let off = h * hd;
+                    let nq = rmsnorm(&q[off..off + hd], qn, eps);
+                    q[off..off + hd].copy_from_slice(&nq);
+                }
             }
-            for h in 0..n_kv {
-                let off = h * hd;
-                let nk = rmsnorm(&kk[off..off + hd], kn, eps);
-                kk[off..off + hd].copy_from_slice(&nk);
+            if kn.len() == kvd {
+                kk = rmsnorm(&kk, kn, eps);
+            } else {
+                for h in 0..n_kv {
+                    let off = h * hd;
+                    let nk = rmsnorm(&kk[off..off + hd], kn, eps);
+                    kk[off..off + hd].copy_from_slice(&nk);
+                }
             }
         }
         apply_rope(&mut q, n_head, hd, t, cfg.rope_theta, cfg.rope_layout);

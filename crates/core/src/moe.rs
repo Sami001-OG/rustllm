@@ -82,8 +82,65 @@ pub fn route_token(
     assert!(k > 0, "MoE routing requires at least one used expert");
     assert!(selected.len() >= k && weights.len() >= k);
     gate_probs(logits, cfg.moe_gating);
+    // DeepSeek-V3-style group-limited routing: score each contiguous expert
+    // group by the sum of its top-2 probabilities, keep the highest-scoring
+    // `n_group_used` groups, and restrict top-k selection to those groups.
+    let mut group_mask: [bool; 64] = [true; 64];
+    if cfg.n_expert_groups > 1 {
+        let groups = cfg.n_expert_groups.min(64);
+        let per_group = n / groups;
+        let group_used = cfg.n_group_used.clamp(1, groups - 1);
+        let mut group_scores = [f32::NEG_INFINITY; 64];
+        for g in 0..groups {
+            let mut m1 = f32::NEG_INFINITY;
+            let mut m2 = f32::NEG_INFINITY;
+            for &p in &logits[g * per_group..(g + 1) * per_group] {
+                if p > m1 {
+                    m2 = m1;
+                    m1 = p;
+                } else if p > m2 {
+                    m2 = p;
+                }
+            }
+            group_scores[g] = if per_group >= 2 {
+                m1 + m2
+            } else {
+                m1
+            };
+        }
+        let mut group_taken = [false; 64];
+        // Initially mask all groups; unmask the selected ones.
+        for m in group_mask[..groups].iter_mut() {
+            *m = false;
+        }
+        for _ in 0..group_used {
+            let mut best_g = 0usize;
+            let mut best_score = f32::NEG_INFINITY;
+            let mut found = false;
+            for g in 0..groups {
+                if group_taken[g] {
+                    continue;
+                }
+                let sc = group_scores[g];
+                if !found || sc > best_score {
+                    found = true;
+                    best_score = sc;
+                    best_g = g;
+                }
+            }
+            if found {
+                group_taken[best_g] = true;
+                group_mask[best_g] = true;
+            }
+        }
+    }
     // Deterministic top-k selection: highest probability, lowest expert id on
     // exact ties (stable across SIMD/non-SIMD paths).
+    let per_group = if cfg.n_expert_groups > 1 {
+        n / cfg.n_expert_groups.min(64)
+    } else {
+        n
+    };
     for slot in 0..k {
         let mut best_e = 0usize;
         let mut best_p = f32::NEG_INFINITY;
@@ -91,6 +148,9 @@ pub fn route_token(
         for e in 0..n {
             let eu = e as u32;
             if selected[..slot].contains(&eu) {
+                continue;
+            }
+            if cfg.n_expert_groups > 1 && !group_mask[e / per_group] {
                 continue;
             }
             let p = logits[e];
@@ -162,6 +222,8 @@ mod tests {
             moe_norm_topk: false,
             moe_gating: MoeGating::Softmax,
             moe_weights_scale: 1.0,
+            n_expert_groups: 0,
+            n_group_used: 0,
         }
     }
 
@@ -199,5 +261,22 @@ mod tests {
         assert_eq!(sel, [0, 1]);
         let s = sigmoid(2.0);
         assert!((w[0] - s).abs() < 1e-6);
+    }
+
+    #[test]
+    fn group_limited_routing_masks_non_selected_groups() {
+        let mut c = cfg(8, 2);
+        c.n_expert_groups = 2;
+        c.n_group_used = 1;
+        // Group 0 logits [0.1, 0.2, 0.0, 0.3] top-2 sum ~ softmax(0.2+0.3)
+        // Group 1 logits [5.0, 4.0, 0.1, 0.0] clearly wins; only experts 4/5
+        // from group 1 may be selected even though group-0 experts have
+        // larger probability than unused group-1 experts.
+        let mut logits = [0.0f32, 0.0, 0.0, 0.0, 5.0, 4.0, 0.1, 0.0];
+        let mut sel = [0u32; 2];
+        let mut w = [0.0f32; 2];
+        route_token(&mut logits, &c, &mut sel, &mut w);
+        assert_eq!(sel, [4, 5]);
+        assert!(w[0] >= w[1] && w[0] > 0.0);
     }
 }

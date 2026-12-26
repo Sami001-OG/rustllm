@@ -12,6 +12,7 @@ pub enum Architecture {
     Qwen3,
     Qwen3Moe,
     Mixtral,
+    Olmoe,
 }
 
 impl Architecture {
@@ -23,11 +24,15 @@ impl Architecture {
             Self::Qwen3 => "qwen3",
             Self::Qwen3Moe => "qwen3moe",
             Self::Mixtral => "mixtral",
+            Self::Olmoe => "olmoe",
         }
     }
 
-    fn is_qwen_rope(self) -> bool {
-        matches!(self, Self::Qwen2 | Self::Qwen2Moe | Self::Qwen3 | Self::Qwen3Moe)
+    fn uses_neox_rope(self) -> bool {
+        matches!(
+            self,
+            Self::Qwen2 | Self::Qwen2Moe | Self::Qwen3 | Self::Qwen3Moe | Self::Olmoe
+        )
     }
 }
 
@@ -105,6 +110,12 @@ pub struct ModelConfig {
     pub moe_gating: MoeGating,
     /// Router weight multiplier (`expert_weights_scale`; 0.0/1.0 = no scale).
     pub moe_weights_scale: f32,
+    /// DeepSeek-V3-style group-limited routing: number of expert groups
+    /// (0 or 1 = disabled).
+    pub n_expert_groups: usize,
+    /// Number of highest-scoring expert groups kept per token when
+    /// `n_expert_groups > 1`.
+    pub n_group_used: usize,
 }
 
 impl ModelConfig {
@@ -119,9 +130,10 @@ impl ModelConfig {
             "qwen3" => Architecture::Qwen3,
             "qwen3moe" => Architecture::Qwen3Moe,
             "mixtral" => Architecture::Mixtral,
+            "olmoe" => Architecture::Olmoe,
             other => {
                 return Err(CoreError::Unsupported(format!(
-                    "architecture `{other}` (supported: llama, qwen2, qwen2moe, qwen3, qwen3moe, mixtral)"
+                    "architecture `{other}` (supported: llama, qwen2, qwen2moe, qwen3, qwen3moe, mixtral, olmoe)"
                 )))
             }
         };
@@ -344,8 +356,8 @@ impl ModelConfig {
             }
         }
 
-        let rope_layout = if arch.is_qwen_rope() {
-            // Qwen2/Qwen2-MoE/Qwen3/Qwen3-MoE keep split-half (NeoX) RoPE.
+        let rope_layout = if arch.uses_neox_rope() {
+            // Qwen2/Qwen3/OLMoE families keep split-half (NeoX) RoPE.
             RopeLayout::NeoX
         } else {
             // Llama/SmolLM/Mixtral Q/K weights are permuted for adjacent RoPE.
@@ -456,7 +468,11 @@ impl ModelConfig {
                 "shared experts require expert_count > 0".into(),
             ));
         }
-        let fallback_ff_exp = if n_expert > 0 && n_expert_used > 0 {
+        let fallback_ff_exp = if n_expert > 0 && arch == Architecture::Olmoe {
+            // OLMoE stores its expert width directly in `feed_forward_length`
+            // and has no separate `expert_feed_forward_length` key.
+            n_ffn
+        } else if n_expert > 0 && n_expert_used > 0 {
             (n_ffn / n_expert_used).max(1)
         } else {
             n_ffn
@@ -527,6 +543,41 @@ impl ModelConfig {
             }
         };
 
+        let n_expert_groups = opt_u64("expert_group_count")?.unwrap_or(0) as usize;
+        let n_group_used = opt_u64("expert_group_used_count")?.unwrap_or(0) as usize;
+        let (n_expert_groups, n_group_used) = if n_expert_groups > 1 {
+            if n_expert == 0 {
+                return Err(CoreError::Config(
+                    "expert_group_count requires expert_count > 0".into(),
+                ));
+            }
+            if n_expert % n_expert_groups != 0 {
+                return Err(CoreError::Config(format!(
+                    "expert_count {n_expert} is not divisible by expert_group_count {n_expert_groups}"
+                )));
+            }
+            if n_expert_groups > 64 {
+                return Err(CoreError::Unsupported(format!(
+                    "expert_group_count={n_expert_groups} > 64 is not supported"
+                )));
+            }
+            if n_group_used == 0 || n_group_used >= n_expert_groups {
+                return Err(CoreError::Config(format!(
+                    "invalid expert group routing: groups={n_expert_groups}, group_used={n_group_used}"
+                )));
+            }
+            let per_group = n_expert / n_expert_groups;
+            if n_expert_used > n_group_used * per_group {
+                return Err(CoreError::Config(format!(
+                    "expert_used_count {n_expert_used} exceeds capacity {} of {n_group_used} selected groups",
+                    n_group_used * per_group
+                )));
+            }
+            (n_expert_groups, n_group_used)
+        } else {
+            (0, 0)
+        };
+
         Ok(Self {
             arch,
             n_vocab,
@@ -556,6 +607,8 @@ impl ModelConfig {
             moe_norm_topk,
             moe_gating,
             moe_weights_scale,
+            n_expert_groups,
+            n_group_used,
         })
     }
 

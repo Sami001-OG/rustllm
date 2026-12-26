@@ -9,3 +9,6 @@ description = "Zero-copy GGUF loader, arena memory, and transformer runtime for 
 rustllm-kernels = { path = "../kernels" }
 memmap2 = { workspace = true }
 bytemuck = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

@@ -1075,6 +1075,8 @@ mod tests {
             moe_norm_topk: false,
             moe_gating: crate::config::MoeGating::Softmax,
             moe_weights_scale: 1.0,
+            n_expert_groups: 0,
+            n_group_used: 0,
         }
     }
 

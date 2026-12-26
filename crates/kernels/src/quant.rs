@@ -419,6 +419,11 @@ impl TensorType {
                 | Self::Q6_K
                 | Self::TQ1_0
                 | Self::TQ2_0
+                | Self::Q2_K
+                | Self::Q3_K
+                | Self::IQ4_XS
+                | Self::BF16
+                | Self::Q8_K
         )
     }
 
