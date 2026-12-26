@@ -997,4 +997,19 @@ impl<'a> TensorView<'a> {
     pub fn as_q6_k(&self) -> Result<&'a [BlockQ6_K], TensorError> {
         self.as_blocks::<BlockQ6_K>(TensorType::Q6_K)
     }
+    pub fn as_q2_k(&self) -> Result<&'a [BlockQ2_K], TensorError> {
+        self.as_blocks::<BlockQ2_K>(TensorType::Q2_K)
+    }
+    pub fn as_q3_k(&self) -> Result<&'a [BlockQ3_K], TensorError> {
+        self.as_blocks::<BlockQ3_K>(TensorType::Q3_K)
+    }
+    pub fn as_iq4_xs(&self) -> Result<&'a [BlockIQ4XS], TensorError> {
+        self.as_blocks::<BlockIQ4XS>(TensorType::IQ4_XS)
+    }
+    pub fn as_tq1_0(&self) -> Result<&'a [BlockTQ1_0], TensorError> {
+        self.as_blocks::<BlockTQ1_0>(TensorType::TQ1_0)
+    }
+    pub fn as_tq2_0(&self) -> Result<&'a [BlockTQ2_0], TensorError> {
+        self.as_blocks::<BlockTQ2_0>(TensorType::TQ2_0)
+    }
 }

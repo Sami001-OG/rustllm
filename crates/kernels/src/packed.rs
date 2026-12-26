@@ -110,12 +110,76 @@ const _: () = {
     assert!(core::mem::size_of::<PackedQ6KBlock4>() == 840);
 };
 
+/// One packed TQ1_0 row (54 bytes: qs[48], qh[4], f16 d).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct PackedTQ1_0Row {
+    pub qs: [u8; 48],
+    pub qh: [u8; 4],
+    pub d: u16,
+}
+
+impl Default for PackedTQ1_0Row {
+    fn default() -> Self {
+        <Self as Zeroable>::zeroed()
+    }
+}
+
+/// One 4-row x 256-column packed TQ1_0 block (4 x 54 = 216 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct PackedTQ1_0Block4 {
+    pub rows: [PackedTQ1_0Row; 4],
+}
+
+impl Default for PackedTQ1_0Block4 {
+    fn default() -> Self {
+        <Self as Zeroable>::zeroed()
+    }
+}
+
+/// One packed TQ2_0 row (66 bytes: qs[64], f16 d).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct PackedTQ2_0Row {
+    pub qs: [u8; 64],
+    pub d: u16,
+}
+
+impl Default for PackedTQ2_0Row {
+    fn default() -> Self {
+        <Self as Zeroable>::zeroed()
+    }
+}
+
+/// One 4-row x 256-column packed TQ2_0 block (4 x 66 = 264 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct PackedTQ2_0Block4 {
+    pub rows: [PackedTQ2_0Row; 4],
+}
+
+impl Default for PackedTQ2_0Block4 {
+    fn default() -> Self {
+        <Self as Zeroable>::zeroed()
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PackedTQ1_0Row>() == 54);
+    assert!(core::mem::size_of::<PackedTQ1_0Block4>() == 216);
+    assert!(core::mem::size_of::<PackedTQ2_0Row>() == 66);
+    assert!(core::mem::size_of::<PackedTQ2_0Block4>() == 264);
+};
+
 /// Owned packed tensor buffer. The variant matches the source tensor type.
 #[derive(Clone, Debug)]
 pub enum PackedTensorData {
     Q4K(Vec<PackedQ4KBlock4>),
     Q6K(Vec<PackedQ6KBlock4>),
     Q5_0(Vec<PackedQ5_0Block4>),
+    TQ1_0(Vec<PackedTQ1_0Block4>),
+    TQ2_0(Vec<PackedTQ2_0Block4>),
 }
 
 impl PackedTensorData {
@@ -124,6 +188,8 @@ impl PackedTensorData {
             Self::Q4K(v) => bytemuck::cast_slice(v.as_slice()),
             Self::Q6K(v) => bytemuck::cast_slice(v.as_slice()),
             Self::Q5_0(v) => bytemuck::cast_slice(v.as_slice()),
+            Self::TQ1_0(v) => bytemuck::cast_slice(v.as_slice()),
+            Self::TQ2_0(v) => bytemuck::cast_slice(v.as_slice()),
         }
     }
 
@@ -134,7 +200,14 @@ impl PackedTensorData {
 
 /// Whether a GGUF tensor type has a cache-optimal packed representation.
 pub fn repack_supported(ty: TensorType) -> bool {
-    matches!(ty, TensorType::Q4_K | TensorType::Q6_K | TensorType::Q5_0)
+    matches!(
+        ty,
+        TensorType::Q4_K
+            | TensorType::Q6_K
+            | TensorType::Q5_0
+            | TensorType::TQ1_0
+            | TensorType::TQ2_0
+    )
 }
 
 /// Number of packed blocks for `ty` with `nrows x ncols` elements.
@@ -156,6 +229,10 @@ pub fn packed_block_count_for(ty: TensorType, nrows: usize, ncols: usize) -> Res
             if ncols % QK8_0 != 0 { return Err(format!("packed Q5_0 requires ncols multiple of {QK8_0} (got {ncols})")); }
             groups.checked_mul(ncols / QK8_0).ok_or_else(|| "packed Q5_0 block count overflow".into())
         }
+        TensorType::TQ1_0 | TensorType::TQ2_0 => {
+            if ncols % QK_K != 0 { return Err(format!("packed {} requires ncols multiple of {QK_K} (got {ncols})", ty.name())); }
+            groups.checked_mul(ncols / QK_K).ok_or_else(|| "packed ternary block count overflow".into())
+        }
         other => Err(format!("no packed format for tensor type {}", other.name())),
     }
 }
@@ -167,6 +244,8 @@ pub fn packed_bytes_for(ty: TensorType, nrows: usize, ncols: usize) -> Result<us
         TensorType::Q4_K => core::mem::size_of::<PackedQ4KBlock4>(),
         TensorType::Q6_K => core::mem::size_of::<PackedQ6KBlock4>(),
         TensorType::Q5_0 => core::mem::size_of::<PackedQ5_0Block4>(),
+        TensorType::TQ1_0 => core::mem::size_of::<PackedTQ1_0Block4>(),
+        TensorType::TQ2_0 => core::mem::size_of::<PackedTQ2_0Block4>(),
         other => return Err(format!("no packed format for tensor type {}", other.name())),
     };
     n.checked_mul(bs).ok_or_else(|| "packed byte length overflow".into())
@@ -183,6 +262,8 @@ pub fn pack_tensor(
         TensorType::Q4_K => Ok(PackedTensorData::Q4K(pack_q4_k(data, nrows, ncols)?)),
         TensorType::Q6_K => Ok(PackedTensorData::Q6K(pack_q6_k(data, nrows, ncols)?)),
         TensorType::Q5_0 => Ok(PackedTensorData::Q5_0(pack_q5_0(data, nrows, ncols)?)),
+        TensorType::TQ1_0 => Ok(PackedTensorData::TQ1_0(pack_tq1_0(data, nrows, ncols)?)),
+        TensorType::TQ2_0 => Ok(PackedTensorData::TQ2_0(pack_tq2_0(data, nrows, ncols)?)),
         other => Err(format!("no packed format for tensor type {}", other.name())),
     }
 }
@@ -333,6 +414,69 @@ pub fn pack_q4_k(
     Ok(out)
 }
 
+/// Pack TQ1_0 matrix rows into 4-row interleaved blocks.
+pub fn pack_tq1_0(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<PackedTQ1_0Block4>, String> {
+    if ncols == 0 || ncols % QK_K != 0 {
+        return Err(format!("packed TQ1_0 requires ncols multiple of {QK_K} (got {ncols})"));
+    }
+    let nb = ncols / QK_K;
+    let row_bytes = nb.checked_mul(54).ok_or_else(|| "packed TQ1_0 row size overflow".to_string())?;
+    let need = row_bytes.checked_mul(nrows).ok_or_else(|| "packed TQ1_0 size overflow".to_string())?;
+    if data.len() != need {
+        return Err(format!("packed TQ1_0 data length {} != {nrows}*{row_bytes}", data.len()));
+    }
+    let total = packed_block_count_for(TensorType::TQ1_0, nrows, ncols)?;
+    let mut out: Vec<PackedTQ1_0Block4> = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| format!("failed to allocate {total} packed TQ1_0 blocks"))?;
+    for g in 0..nrows.div_ceil(4) {
+        for c in 0..nb {
+            let mut block = PackedTQ1_0Block4::default();
+            for r in 0..4 {
+                let row = g * 4 + r;
+                if row >= nrows { continue; }
+                let raw = &data[(row * nb + c) * 54..(row * nb + c + 1) * 54];
+                let dst = &mut block.rows[r];
+                dst.qs.copy_from_slice(&raw[0..48]);
+                dst.qh.copy_from_slice(&raw[48..52]);
+                dst.d = u16::from_le_bytes([raw[52], raw[53]]);
+            }
+            out.push(block);
+        }
+    }
+    Ok(out)
+}
+
+/// Pack TQ2_0 matrix rows into 4-row interleaved blocks.
+pub fn pack_tq2_0(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<PackedTQ2_0Block4>, String> {
+    if ncols == 0 || ncols % QK_K != 0 {
+        return Err(format!("packed TQ2_0 requires ncols multiple of {QK_K} (got {ncols})"));
+    }
+    let nb = ncols / QK_K;
+    let row_bytes = nb.checked_mul(66).ok_or_else(|| "packed TQ2_0 row size overflow".to_string())?;
+    let need = row_bytes.checked_mul(nrows).ok_or_else(|| "packed TQ2_0 size overflow".to_string())?;
+    if data.len() != need {
+        return Err(format!("packed TQ2_0 data length {} != {nrows}*{row_bytes}", data.len()));
+    }
+    let total = packed_block_count_for(TensorType::TQ2_0, nrows, ncols)?;
+    let mut out: Vec<PackedTQ2_0Block4> = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| format!("failed to allocate {total} packed TQ2_0 blocks"))?;
+    for g in 0..nrows.div_ceil(4) {
+        for c in 0..nb {
+            let mut block = PackedTQ2_0Block4::default();
+            for r in 0..4 {
+                let row = g * 4 + r;
+                if row >= nrows { continue; }
+                let raw = &data[(row * nb + c) * 66..(row * nb + c + 1) * 66];
+                let dst = &mut block.rows[r];
+                dst.qs.copy_from_slice(&raw[0..64]);
+                dst.d = u16::from_le_bytes([raw[64], raw[65]]);
+            }
+            out.push(block);
+        }
+    }
+    Ok(out)
+}
+
 /// Portable scalar reference for the packed 4-row Q4_K GEMV kernel.
 ///
 /// `blocks` holds the packed blocks for the task's output rows, `nb` is the
@@ -457,6 +601,58 @@ pub fn gemv_q5_0_packed4_scalar(
         }
         for r in 0..valid {
             out[g * 4 + r] = facc[r];
+        }
+    }
+}
+
+/// Portable scalar reference for the 4-row packed TQ1_0 GEMV.
+pub fn gemv_tq1_0_packed4_scalar(
+    blocks: &[PackedTQ1_0Block4],
+    nb_w: usize,
+    y: &[BlockQ8_0],
+    out: &mut [f32],
+) {
+    assert!(nb_w > 0 && y.len() >= nb_w * 8);
+    let count = out.len();
+    let groups = count.div_ceil(4);
+    assert!(blocks.len() >= groups * nb_w);
+    for g in 0..groups {
+        let valid = (count - g * 4).min(4);
+        for r in 0..valid {
+            let mut sumf = 0.0f32;
+            for bi in 0..nb_w {
+                let row = &blocks[g * nb_w + bi].rows[r];
+                let orig = BlockTQ1_0 { qs: row.qs, qh: row.qh, d: row.d };
+                let yb = &y[bi * 8..(bi + 1) * 8];
+                sumf += crate::scalar::dot_tq1_0_q8_0(core::slice::from_ref(&orig), yb);
+            }
+            out[g * 4 + r] = sumf;
+        }
+    }
+}
+
+/// Portable scalar reference for the 4-row packed TQ2_0 GEMV.
+pub fn gemv_tq2_0_packed4_scalar(
+    blocks: &[PackedTQ2_0Block4],
+    nb_w: usize,
+    y: &[BlockQ8_0],
+    out: &mut [f32],
+) {
+    assert!(nb_w > 0 && y.len() >= nb_w * 8);
+    let count = out.len();
+    let groups = count.div_ceil(4);
+    assert!(blocks.len() >= groups * nb_w);
+    for g in 0..groups {
+        let valid = (count - g * 4).min(4);
+        for r in 0..valid {
+            let mut sumf = 0.0f32;
+            for bi in 0..nb_w {
+                let row = &blocks[g * nb_w + bi].rows[r];
+                let orig = BlockTQ2_0 { qs: row.qs, d: row.d };
+                let yb = &y[bi * 8..(bi + 1) * 8];
+                sumf += crate::scalar::dot_tq2_0_q8_0(core::slice::from_ref(&orig), yb);
+            }
+            out[g * 4 + r] = sumf;
         }
     }
 }

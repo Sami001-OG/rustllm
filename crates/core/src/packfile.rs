@@ -54,9 +54,10 @@ fn source_fingerprint(model_path: &Path) -> Result<(u64, u64), CoreError> {
     Ok((len, mtime))
 }
 
-/// Tensors eligible for packing under the current target's kernel set.
-/// Q4_K has SIMD packed kernels on AArch64 and x86_64; Q6_K/Q5_0 are packed
-/// on AArch64 (other targets keep them zero-copy).
+/// Tensors eligible for packing: Q4_K, Q6_K, Q5_0, TQ1_0 and TQ2_0 on both
+/// AArch64 and x86_64. (Packed SIMD kernels run on AArch64 NEON and for Q4_K
+/// on x86_64 AVX2/AVX-512; remaining x86_64 types use scalar packed fallbacks
+/// until their AVX packed kernels land, documented in GAPS.md.)
 pub(crate) fn eligible_jobs(gguf: &GgufFile) -> Vec<(String, TensorType, usize, usize)> {
     let mut jobs = Vec::new();
     for view in gguf.tensors() {
@@ -64,14 +65,12 @@ pub(crate) fn eligible_jobs(gguf: &GgufFile) -> Vec<(String, TensorType, usize, 
         if !repack_supported(ty) || view.dims().len() != 2 {
             continue;
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        if ty != TensorType::Q4_K {
-            continue;
-        }
         let cols = view.dims()[0] as usize;
         let rows = view.dims()[1] as usize;
         let block_ok = match ty {
-            TensorType::Q4_K | TensorType::Q6_K => cols > 0 && cols % QK_K == 0,
+            TensorType::Q4_K | TensorType::Q6_K | TensorType::TQ1_0 | TensorType::TQ2_0 => {
+                cols > 0 && cols % QK_K == 0
+            }
             TensorType::Q5_0 => cols > 0 && cols % QK8_0 == 0,
             _ => false,
         };

@@ -12,6 +12,13 @@ pub const QK5_1: usize = 32;
 pub const QK8_0: usize = 32;
 pub const QK8_1: usize = 32;
 pub const QK_K: usize = 256;
+pub const QK_TQ1_0: usize = QK_K;
+pub const QK_TQ2_0: usize = QK_K;
+pub const QK_IQ4_NL: usize = 32;
+/// Non-linear 4-bit lookup table used by IQ4_NL / IQ4_XS (ggml kvalues_iq4nl).
+pub const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
 pub const K_SCALE_SIZE: usize = 12;
 
 /// Legacy 4-bit block, symmetric around 8, block size 32.
@@ -99,6 +106,58 @@ pub struct BlockQ8_K {
 }
 
 
+/// Ternary 1.58-bit block (5 trits/byte, ~1.69 bpw): 48 packed qs bytes,
+/// 4 qh bytes (4 trits/byte) and one f16 scale. 256 elements, 54 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct BlockTQ1_0 {
+    pub qs: [u8; 48],
+    pub qh: [u8; 4],
+    pub d: u16,
+}
+
+/// Ternary 2.0-bit block (4 trits/byte, ~2.06 bpw): 64 packed qs bytes and one
+/// f16 scale. 256 elements, 66 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct BlockTQ2_0 {
+    pub qs: [u8; 64],
+    pub d: u16,
+}
+
+/// Q2_K block: 16 4-bit scales/mins, 64 packed 2-bit quants, f16 super-scale d
+/// and f16 min scale dmin. 256 elements, 84 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct BlockQ2_K {
+    pub scales: [u8; QK_K / 16],
+    pub qs: [u8; QK_K / 4],
+    pub d: u16,
+    pub dmin: u16,
+}
+
+/// Q3_K block: 32 high-bit mask bytes, 64 packed 2-bit low quants, 12 bytes of
+/// packed 6-bit scales, f16 super-scale d. 256 elements, 110 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct BlockQ3_K {
+    pub hmask: [u8; QK_K / 8],
+    pub qs: [u8; QK_K / 4],
+    pub scales: [u8; 12],
+    pub d: u16,
+}
+
+/// IQ4_XS block: f16 scale d, 16-bit high scale bits, 4 low-scale bytes,
+/// 128 bytes of non-linear 4-bit quants. 256 elements, 136 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct BlockIQ4XS {
+    pub d: u16,
+    pub scales_h: u16,
+    pub scales_l: [u8; QK_K / 64],
+    pub qs: [u8; QK_K / 2],
+}
+
 // Manual Default impls (arrays larger than 32 do not implement Default).
 macro_rules! impl_zero_default {
     ($($t:ty),* $(,)?) => { $(
@@ -108,7 +167,10 @@ macro_rules! impl_zero_default {
         }
     )* };
 }
-impl_zero_default!(BlockQ4_0, BlockQ4_1, BlockQ5_0, BlockQ5_1, BlockQ8_0, BlockQ4_K, BlockQ5_K, BlockQ6_K, BlockQ8_K);
+impl_zero_default!(
+    BlockQ4_0, BlockQ4_1, BlockQ5_0, BlockQ5_1, BlockQ8_0, BlockQ4_K, BlockQ5_K, BlockQ6_K,
+    BlockQ8_K, BlockTQ1_0, BlockTQ2_0, BlockQ2_K, BlockQ3_K, BlockIQ4XS
+);
 
 // Compile-time layout checks: these must match ggml-common.h byte for byte.
 const _: () = {
@@ -121,6 +183,11 @@ const _: () = {
     assert!(core::mem::size_of::<BlockQ5_K>() == 176);
     assert!(core::mem::size_of::<BlockQ6_K>() == 210);
     assert!(core::mem::size_of::<BlockQ8_K>() == 292);
+    assert!(core::mem::size_of::<BlockTQ1_0>() == 54);
+    assert!(core::mem::size_of::<BlockTQ2_0>() == 66);
+    assert!(core::mem::size_of::<BlockQ2_K>() == 84);
+    assert!(core::mem::size_of::<BlockQ3_K>() == 110);
+    assert!(core::mem::size_of::<BlockIQ4XS>() == 136);
     assert!(core::mem::align_of::<BlockQ8_K>() == 4);
 };
 
@@ -156,6 +223,8 @@ pub enum TensorType {
     F64,
     IQ1_M,
     BF16,
+    TQ1_0,
+    TQ2_0,
     Unknown(u32),
 }
 
@@ -191,6 +260,8 @@ impl TensorType {
             28 => Self::F64,
             29 => Self::IQ1_M,
             30 => Self::BF16,
+            34 => Self::TQ1_0,
+            35 => Self::TQ2_0,
             other => Self::Unknown(other),
         }
     }
@@ -226,6 +297,8 @@ impl TensorType {
             Self::F64 => 28,
             Self::IQ1_M => 29,
             Self::BF16 => 30,
+            Self::TQ1_0 => 34,
+            Self::TQ2_0 => 35,
             Self::Unknown(v) => v,
         }
     }
@@ -237,6 +310,8 @@ impl TensorType {
             | Self::BF16 => 1,
             Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 => 32,
             Self::Q2_K | Self::Q3_K | Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::Q8_K => 256,
+            Self::IQ4_XS => 256,
+            Self::TQ1_0 | Self::TQ2_0 => 256,
             _ => return None,
         })
     }
@@ -275,6 +350,8 @@ impl TensorType {
             Self::IQ2_S => 82,
             Self::IQ4_XS => 136,
             Self::IQ1_M => 56,
+            Self::TQ1_0 => 54,
+            Self::TQ2_0 => 66,
             Self::Unknown(_) => return None,
         })
     }
@@ -322,6 +399,8 @@ impl TensorType {
             Self::F64 => "F64",
             Self::IQ1_M => "IQ1_M",
             Self::BF16 => "BF16",
+            Self::TQ1_0 => "TQ1_0",
+            Self::TQ2_0 => "TQ2_0",
             Self::Unknown(_) => "UNKNOWN",
         }
     }
@@ -338,6 +417,8 @@ impl TensorType {
                 | Self::Q4_K
                 | Self::Q5_K
                 | Self::Q6_K
+                | Self::TQ1_0
+                | Self::TQ2_0
         )
     }
 
@@ -357,6 +438,11 @@ impl TensorType {
                 | Self::Q5_K
                 | Self::Q6_K
                 | Self::Q8_K
+                | Self::Q2_K
+                | Self::Q3_K
+                | Self::IQ4_XS
+                | Self::TQ1_0
+                | Self::TQ2_0
         )
     }
 }

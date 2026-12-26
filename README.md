@@ -7,7 +7,7 @@ hand-written NEON (`sdot` / `fmla`) kernels with portable scalar fallbacks,
 optionally repacks decode weights into cache-optimal 4-row interleaved blocks
 at load time (Q4_K/Q6_K/Q5_0 on AArch64; Q4_K with AVX2/AVX-512 kernels on
 x86_64), keeps all decode-time scratch in pre-allocated
-buffers, and ships as a single ~0.78 MB stripped binary (strictly <1 MB CPU-only
+buffers, and ships as a single ~0.82 MB stripped binary (strictly <1 MB CPU-only
 default; all GPU backends are feature-gated).
 
 > **Status snapshot (honest):** on the development device (2× Cortex-A76 +
@@ -27,9 +27,10 @@ default; all GPU backends are feature-gated).
 
 ```
 crates/
-  kernels/    ARM64 NEON + scalar (+ x86_64 AVX2/AVX-512 Q4_K) kernels, quant
-              block layouts, cache-optimal packed weight layouts, packed
-              ternary (1.58-bit) GEMV, spin-then-park thread pool
+  kernels/    ARM64 NEON + scalar (+ x86_64 AVX2/AVX-512 Q4_K / TQ2_0) kernels,
+              GGML/TQ1_0/TQ2_0/Q2_K/Q3_K/IQ4_XS block layouts, cache-optimal
+              packed weight layouts, multiplication-free ternary GEMV/GEMM,
+              spin-then-park thread pool
   core/       GGUF v3 zero-copy loader, tensor views, model config, load-time
               weight repacking, FP16/outlier-robust Q8_0 KV cache, scratch arena,
               static-dispatch Backend trait + CpuBackend, live memory-budget
@@ -111,6 +112,33 @@ Release profile: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
   (plan; `run` auto-applies the planned KV dtype/context/repack when any
   memory flag is set and rejects over-budget requests before loading).
 
+### Upgrade Phase 2 — Native 1.58-bit ternary (`TQ1_0`/`TQ2_0`) + full low-bit support
+- Added GGML-exact block layouts, `TensorType` IDs (TQ1_0=34, TQ2_0=35),
+  GGUF v3 typed views (`as_tq1_0`, `as_tq2_0`, `as_q2_k`, `as_q3_k`,
+  `as_iq4_xs`) and exact reference dequantization for **TQ1_0** (5 trits/byte,
+  54 B/256 weights, ~1.69 bpw), **TQ2_0** (4 trits/byte, 66 B/256, ~2.06 bpw),
+  **Q2_K**, **Q3_K** and **IQ4_XS** (non-linear 16-entry table).
+- **Multiplication-free ternary kernels**: TQ1_0/TQ2_0 decode trits via byte
+  shifts/masks/arithmetic tables (zero floating-point weight multiplies in the
+  inner loop) and compute integer dot products against Q8_0 activation blocks,
+  applying only per-block scales in f32.
+  - AArch64 NEON dotprod GEMV + up to 4-token weight-stationary GEMM tile.
+  - x86_64 AVX2 GEMV/GEMM (masked add/sub + `vpmaddubsw`/`vpmaddwd`) and
+    AVX-512 VNNI TQ2_0 GEMV (`vpdpbusd`, both 128-value groups per lane);
+    TQ1_0 AVX-512 dispatch currently uses the AVX2 inner kernel (documented).
+  - Portable scalar fallback; all backends tested on-device for TQ1_0/TQ2_0
+    matvec and batch GEMM (scalar-vs-SIMD max_abs_err < 1e-4).
+- NEON-vectorized dequantization for all five new formats with scalar reference
+  parity max_abs_err < 1e-4; synthetic GGUF fixtures validate parser + views.
+- **Offline `rustllm pack` sidecar extended** to TQ1_0, TQ2_0, Q4_K, Q6_K and
+  Q5_0 on both AArch64 and x86_64 (4-row interleaved packed layouts). Packed
+  kernels: all five on AArch64 NEON; x86_64 has AVX2/AVX-512 packed kernels for
+  Q4_K and TQ1_0/TQ2_0 (Q6_K/Q5_0 x86 packed paths use the scalar fallback,
+  matching existing raw x86 scalar kernels — see `GAPS.md`).
+- Synthetic tiny ternary-model forward tests: TQ1_0 and TQ2_0 GGUF models run
+  Auto vs Scalar vs F32-dequant reference; scalar-vs-SIMD forward parity
+  max_abs_err < 1e-4 and cosine >= 0.9999, and F32 reference cosine >= 0.999.
+
 ### Phase 1 — Zero-copy GGUF v3 loader (`core::gguf`, `core::config`, `core::model`)
 - Bounds-checked GGUF v3 parser over `memmap2`; metadata KVs are validated and
   skipped during load, then decoded lazily on access (zero per-token metadata
@@ -135,12 +163,15 @@ Release profile: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
 
 ### Phase 2 — Quantization, KV cache, arena memory (`core::kv_cache`, `core::scratch`, `kernels::quant`)
 - GGML-compatible block structs with compile-time size/alignment checks:
-  `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`.
+  `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`,
+  `TQ1_0`, `TQ2_0`, `Q2_K`, `Q3_K`, `IQ4_XS`.
 - Q4_K_M GGUFs from Bartowski use `Q4_K`, `Q5_0`, `Q6_K`, `Q8_0` and `F32`; all
   are implemented. `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`,
-  `Q6_K`, `F16` and `F32` are runnable; Q4_0/Q5_0/Q8_0 have dedicated NEON
-  GEMV/GEMM kernels, Q4_1/Q5_1 have NEON dotprod affine dot kernels (scalar
-  fallback elsewhere; all tested against dequantized reference).
+  `Q6_K`, `TQ1_0`, `TQ2_0`, `F16` and `F32` are runnable; Q4_0/Q5_0/Q8_0 have
+  dedicated NEON GEMV/GEMM kernels, Q4_1/Q5_1 have NEON dotprod affine dot
+  kernels, TQ1_0/TQ2_0 have multiplication-free NEON/AVX2/AVX-512 ternary
+  kernels. `Q2_K`/`Q3_K`/`IQ4_XS` support GGUF parsing, typed views and exact
+  reference/SIMD dequantization (dequant-only, not yet matvec-executable).
 - **Pre-allocated KV cache** in F16 or Q8_0, layout `[layer][kv_head][pos][dim]`
   with GQA: each KV head is dequantized once per layer/head and shared across
   its query-head group. The Q8_0 option uses **symmetric per-channel int8 K
@@ -413,9 +444,11 @@ scaling tables, sampler behaviour (greedy/temperature/top-k/min-p/radix top-p
 and history penalties), tokenizer pre-tokenizers/Unicode/round-trips + heap-BPE
 equivalence, real-model tokenizer oracle tests (Qwen2.5, optional SmolLM2 /
 Llama-3.2), zero-allocation decode proof (including penalized sampling),
-prefill-vs-decode attention parity, offline pack-sidecar round-trip/fallback,
-memory-planner budget/layout/GPU-projection/MoE-capacity tests, and CLI
-stop-stream tests.
+prefill-vs-decode attention parity, offline pack-sidecar round-trip/fallback
+(all five packable types incl. TQ1_0/TQ2_0), synthetic low-bit GGUF fixtures
+(TQ1_0/TQ2_0/Q2_K/Q3_K/IQ4_XS views + scalar/SIMD dequant parity), tiny
+ternary forward-pass parity (Auto/Scalar/F32 reference), memory-planner
+budget/layout/GPU-projection/MoE-capacity tests, and CLI stop-stream tests.
 
 ## Supported models / limitations
 
@@ -427,9 +460,11 @@ and open gaps with next steps). Highlights:
   Llama-3 smooth scaling via `rope_freqs.weight`. SmolLM3/Mistral/Gemma/MoE are
   not implemented.
 - GGUF v3 only. Runnable weight types: F32, F16, Q4_0, Q4_1, Q5_0, Q5_1,
-  Q8_0, Q4_K, Q5_K, Q6_K (Q4_1/Q5_1 have NEON dotprod dots with scalar
-  fallback but no multi-row GEMV; Q4_0/Q5_0/Q8_0 have NEON GEMV/GEMM kernels).
-  BF16/Q8_K are dequant-only; IQ2/IQ3/IQ4, Q2_K/Q3_K are not executed.
+  Q8_0, Q4_K, Q5_K, Q6_K, TQ1_0, TQ2_0. Q2_K/Q3_K/IQ4_XS support parsing,
+  typed views and exact scalar/NEON dequantization but not matvec execution;
+  BF16/Q8_K are dequant-only; IQ2/IQ3/IQ4_NL/IQ1/IQ2_S/IQ3_S are not
+  supported. Q4_1/Q5_1 have NEON dotprod dots (scalar fallback) but no 4-row
+  GEMV/packed layout.
 - Q8_0 KV cache requires `head_dim % 32 == 0` for the per-token V blocks; F16
   KV has no such restriction. With per-channel K groups + per-token V, Q8_0 KV
   logits on Qwen2.5-0.5B are 0.9993 / 0.9992 cosine vs canonical llama.cpp

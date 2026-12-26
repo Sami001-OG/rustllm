@@ -1,0 +1,372 @@
+//! Synthetic GGUF fixtures for low-bit formats (TQ1_0, TQ2_0, Q2_K, Q3_K,
+//! IQ4_XS): views, scalar-vs-SIMD dequantization parity, and tiny ternary
+//! forward-pass accuracy tests (no external model downloads required).
+
+use rustllm_core::{
+    default_pack_path, write_pack_file, AlignmentPolicy, Engine, EngineConfig, GgufFile,
+    KvCacheDtype, Model, RepackMode, TensorType,
+};
+use rustllm_kernels::{dequantize_raw, scalar};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn tmp_path(tag: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("rustllm_lowbit_{}_{}_{}.gguf", std::process::id(), tag, n))
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn kv_begin(buf: &mut Vec<u8>, key: &str, ty: u32) {
+    put_str(buf, key);
+    buf.extend_from_slice(&ty.to_le_bytes());
+}
+
+fn align_up(v: usize, a: usize) -> usize {
+    (v + a - 1) / a * a
+}
+
+fn lcg(state: &mut u64) -> u32 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (*state >> 32) as u32
+}
+
+/// Build a valid GGUF v3 file with arbitrary tensors.
+fn build_gguf(meta: &[(String, u32, Vec<u8>)], tensors: &[(String, Vec<u64>, TensorType, Vec<u8>)]) -> Vec<u8> {
+    let mut meta_bytes = Vec::new();
+    for (k, ty, v) in meta {
+        kv_begin(&mut meta_bytes, k, *ty);
+        meta_bytes.extend_from_slice(v);
+    }
+    // Compute aligned data offsets.
+    let mut offsets = Vec::with_capacity(tensors.len());
+    let mut cursor = 0usize;
+    for (_, _, _, data) in tensors {
+        cursor = align_up(cursor, 32);
+        offsets.push(cursor);
+        cursor += data.len();
+    }
+    let mut infos = Vec::new();
+    for (i, (name, dims, ty, _)) in tensors.iter().enumerate() {
+        put_str(&mut infos, name);
+        infos.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in dims {
+            infos.extend_from_slice(&d.to_le_bytes());
+        }
+        infos.extend_from_slice(&ty.ggml_id().to_le_bytes());
+        infos.extend_from_slice(&(offsets[i] as u64).to_le_bytes());
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+    out.extend_from_slice(&meta_bytes);
+    out.extend_from_slice(&infos);
+    let data_start = align_up(out.len(), 32);
+    let data_len = offsets.last().map(|&o| o + tensors.last().unwrap().3.len()).unwrap_or(0);
+    out.resize(data_start + data_len, 0);
+    for (i, (_, _, _, data)) in tensors.iter().enumerate() {
+        let off = data_start + offsets[i];
+        out[off..off + data.len()].copy_from_slice(data);
+    }
+    out
+}
+
+fn llm_meta() -> Vec<(String, u32, Vec<u8>)> {
+    vec![
+        ("general.architecture".into(), 8, {
+            let mut b = Vec::new();
+            put_str(&mut b, "llama");
+            b
+        }),
+        ("llama.block_count".into(), 4, 1u32.to_le_bytes().to_vec()),
+        ("llama.embedding_length".into(), 4, 256u32.to_le_bytes().to_vec()),
+        ("llama.feed_forward_length".into(), 4, 256u32.to_le_bytes().to_vec()),
+        ("llama.attention.head_count".into(), 4, 4u32.to_le_bytes().to_vec()),
+        ("llama.attention.head_count_kv".into(), 4, 2u32.to_le_bytes().to_vec()),
+        ("llama.rope.dimension_count".into(), 4, 64u32.to_le_bytes().to_vec()),
+        ("llama.rope.freq_base".into(), 6, 10_000.0f32.to_le_bytes().to_vec()),
+        ("llama.attention.layer_norm_rms_epsilon".into(), 6, 1e-5f32.to_le_bytes().to_vec()),
+        ("llama.context_length".into(), 4, 64u32.to_le_bytes().to_vec()),
+        ("general.alignment".into(), 4, 32u32.to_le_bytes().to_vec()),
+    ]
+}
+
+/// Build deterministic packed weight bytes for a low-bit test tensor.
+fn make_weight_bytes(ty: TensorType, rows: usize, cols: usize, state: &mut u64) -> Vec<u8> {
+    let nb = cols / ty.block_elems().unwrap();
+    let bb = ty.block_bytes().unwrap();
+    let mut out = vec![0u8; rows * nb * bb];
+    for r in 0..rows {
+        for b in 0..nb {
+            let off = (r * nb + b) * bb;
+            let blk = &mut out[off..off + bb];
+            match ty {
+                TensorType::TQ1_0 => {
+                    for v in &mut blk[0..52] {
+                        *v = (lcg(state) & 0xff) as u8;
+                    }
+                    blk[52..54].copy_from_slice(&rustllm_kernels::quant::f32_to_f16(0.02).to_le_bytes());
+                }
+                TensorType::TQ2_0 => {
+                    for v in &mut blk[0..64] {
+                        let mut byte = 0u8;
+                        for l in 0..4 {
+                            byte |= ((lcg(state) % 3) as u8) << (2 * l);
+                        }
+                        *v = byte;
+                    }
+                    blk[64..66].copy_from_slice(&rustllm_kernels::quant::f32_to_f16(0.02).to_le_bytes());
+                }
+                TensorType::Q2_K => {
+                    for v in &mut blk[0..80] {
+                        *v = (lcg(state) & 0xff) as u8;
+                    }
+                    blk[80..82].copy_from_slice(&rustllm_kernels::quant::f32_to_f16(0.01).to_le_bytes());
+                    blk[82..84].copy_from_slice(&rustllm_kernels::quant::f32_to_f16(0.02).to_le_bytes());
+                }
+                TensorType::Q3_K => {
+                    for v in &mut blk[0..108] {
+                        *v = (lcg(state) & 0xff) as u8;
+                    }
+                    blk[108..110].copy_from_slice(&rustllm_kernels::quant::f32_to_f16(0.01).to_le_bytes());
+                }
+                TensorType::IQ4_XS => {
+                    blk[0..2].copy_from_slice(&rustllm_kernels::quant::f32_to_f16(0.01).to_le_bytes());
+                    for v in &mut blk[2..136] {
+                        *v = (lcg(state) & 0xff) as u8;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    out
+}
+
+fn f32_norm(n: usize, value: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n * 4);
+    for _ in 0..n {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+fn ternary_model_bytes(ty: TensorType, state: &mut u64) -> Vec<u8> {
+    let n = 256usize;
+    let vocab = 32usize;
+    let mk = |rows: usize, cols: usize, state: &mut u64| make_weight_bytes(ty, rows, cols, state);
+    let tensors = vec![
+        ("token_embd.weight".into(), vec![n as u64, vocab as u64], ty, mk(vocab, n, state)),
+        ("blk.0.attn_norm.weight".into(), vec![n as u64], TensorType::F32, f32_norm(n, 1.0)),
+        ("blk.0.attn_q.weight".into(), vec![n as u64, n as u64], ty, mk(n, n, state)),
+        ("blk.0.attn_k.weight".into(), vec![n as u64, 128], ty, mk(128, n, state)),
+        ("blk.0.attn_v.weight".into(), vec![n as u64, 128], ty, mk(128, n, state)),
+        ("blk.0.attn_output.weight".into(), vec![n as u64, n as u64], ty, mk(n, n, state)),
+        ("blk.0.ffn_norm.weight".into(), vec![n as u64], TensorType::F32, f32_norm(n, 1.0)),
+        ("blk.0.ffn_gate.weight".into(), vec![n as u64, n as u64], ty, mk(n, n, state)),
+        ("blk.0.ffn_up.weight".into(), vec![n as u64, n as u64], ty, mk(n, n, state)),
+        ("blk.0.ffn_down.weight".into(), vec![n as u64, n as u64], ty, mk(n, n, state)),
+        ("output_norm.weight".into(), vec![n as u64], TensorType::F32, f32_norm(n, 1.0)),
+    ];
+    build_gguf(&llm_meta(), &tensors)
+}
+
+fn run_logits(bytes: &[u8], backend: rustllm_kernels::KernelBackend) -> Vec<f32> {
+    let path = tmp_path("model");
+    fs::write(&path, bytes).unwrap();
+    let model = Model::load(&path, AlignmentPolicy::Gguf).unwrap();
+    let _ = fs::remove_file(&path);
+    let cfg = EngineConfig {
+        max_seq: 32,
+        kv_dtype: KvCacheDtype::F16,
+        backend,
+        threads: 1,
+        prefill_batch: 8,
+        rope_layout_override: None,
+    };
+    let mut engine = Engine::new(&model, cfg).unwrap();
+    let mut logits = vec![0.0f32; model.config().n_vocab];
+    engine.prefill(&[1, 2, 3, 4], &mut logits).unwrap();
+    engine.decode(5, &mut logits).unwrap();
+    logits
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += x as f64 * y as f64;
+        na += x as f64 * x as f64;
+        nb += y as f64 * y as f64;
+    }
+    (dot / ((na * nb).sqrt()).max(1e-30)) as f32
+}
+
+#[test]
+fn lowbit_gguf_views_and_dequant_parity() {
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let types = [
+        TensorType::TQ1_0,
+        TensorType::TQ2_0,
+        TensorType::Q2_K,
+        TensorType::Q3_K,
+        TensorType::IQ4_XS,
+    ];
+    let mut tensors = Vec::new();
+    for (i, ty) in types.iter().enumerate() {
+        let bb = ty.block_bytes().unwrap();
+        let data = make_weight_bytes(*ty, 2, 256, &mut state);
+        assert_eq!(data.len(), 2 * bb);
+        tensors.push((format!("t.{i}"), vec![256u64, 2u64], *ty, data));
+    }
+    let bytes = build_gguf(&llm_meta(), &tensors);
+    let path = tmp_path("views");
+    fs::write(&path, &bytes).unwrap();
+    let gguf = GgufFile::open(&path, AlignmentPolicy::Gguf).unwrap();
+    let _ = fs::remove_file(&path);
+    for (i, ty) in types.iter().enumerate() {
+        let view = gguf.tensor(&format!("t.{i}")).unwrap();
+        assert_eq!(view.ty(), *ty);
+        let data = view.data();
+        let mut simd = vec![0.0f32; 512];
+        dequantize_raw(*ty, data, &mut simd).unwrap();
+        let mut reference = vec![0.0f32; 512];
+        match ty {
+            TensorType::TQ1_0 => {
+                assert_eq!(view.as_tq1_0().unwrap().len(), 2);
+                scalar::dequantize_tq1_0(view.as_tq1_0().unwrap(), &mut reference);
+            }
+            TensorType::TQ2_0 => {
+                assert_eq!(view.as_tq2_0().unwrap().len(), 2);
+                scalar::dequantize_tq2_0(view.as_tq2_0().unwrap(), &mut reference);
+            }
+            TensorType::Q2_K => {
+                assert_eq!(view.as_q2_k().unwrap().len(), 2);
+                scalar::dequantize_q2_k(view.as_q2_k().unwrap(), &mut reference);
+            }
+            TensorType::Q3_K => {
+                assert_eq!(view.as_q3_k().unwrap().len(), 2);
+                scalar::dequantize_q3_k(view.as_q3_k().unwrap(), &mut reference);
+            }
+            TensorType::IQ4_XS => {
+                assert_eq!(view.as_iq4_xs().unwrap().len(), 2);
+                scalar::dequantize_iq4_xs(view.as_iq4_xs().unwrap(), &mut reference);
+            }
+            _ => unreachable!(),
+        }
+        let mut max_err = 0.0f32;
+        for (&a, &b) in simd.iter().zip(reference.iter()) {
+            assert!(a.is_finite() && b.is_finite());
+            max_err = max_err.max((a - b).abs());
+        }
+        assert!(max_err < 1e-4, "{} dequant parity max_abs_err={max_err}", ty.name());
+    }
+}
+
+#[test]
+fn ternary_forward_pass_matches_scalar_and_f32_reference() {
+    for ty in [TensorType::TQ1_0, TensorType::TQ2_0] {
+        let mut state = 0xfeed_beef_1234_5678u64;
+        let bytes = ternary_model_bytes(ty, &mut state);
+        let auto = run_logits(&bytes, rustllm_kernels::KernelBackend::Auto);
+        let scalar = run_logits(&bytes, rustllm_kernels::KernelBackend::Scalar);
+        let f32_ref = run_logits(&bytes, rustllm_kernels::KernelBackend::F32Dequant);
+        assert!(auto.iter().all(|v| v.is_finite()));
+        // Identical-format scalar vs SIMD parity.
+        let mut max_abs = 0.0f32;
+        for (&a, &b) in auto.iter().zip(scalar.iter()) {
+            max_abs = max_abs.max((a - b).abs());
+        }
+        assert!(max_abs < 1e-4, "{} scalar vs SIMD forward max_abs={max_abs}", ty.name());
+        let cs = cosine(&auto, &scalar);
+        assert!(cs >= 0.9999, "{} scalar vs SIMD cosine={cs}", ty.name());
+        // Ternary SIMD kernel vs exact dequantized FP32 reference (differs by
+        // Q8_0 activation quantization only).
+        let cf = cosine(&auto, &f32_ref);
+        assert!(cf >= 0.999, "{} vs F32 reference cosine={cf}", ty.name());
+        assert!(cf.is_finite());
+    }
+}
+
+
+#[test]
+fn pack_sidecar_covers_all_packable_types_and_maps() {
+    // All five low-bit/legacy K-quant types must be packable on both AArch64
+    // and x86_64 (eligible_jobs no longer target-gates Q6_K/Q5_0/TQ types).
+    let jobs = [
+        TensorType::TQ1_0,
+        TensorType::TQ2_0,
+        TensorType::Q4_K,
+        TensorType::Q6_K,
+        TensorType::Q5_0,
+    ];
+    let mut tensors = Vec::new();
+    let mut expected_packed = 0usize;
+    for (i, ty) in jobs.iter().enumerate() {
+        let cols = 256usize;
+        let blocks_per_row = cols / ty.block_elems().unwrap();
+        let bb = ty.block_bytes().unwrap();
+        let data = vec![0x5au8; 4 * blocks_per_row * bb];
+        expected_packed += rustllm_kernels::packed_bytes_for(*ty, 4, cols).unwrap();
+        tensors.push((format!("p.{i}"), vec![cols as u64, 4u64], *ty, data));
+    }
+    let bytes = build_gguf(&llm_meta(), &tensors);
+    let path = tmp_path("pack_all_types");
+    fs::write(&path, &bytes).unwrap();
+    let pack = default_pack_path(&path);
+    let stats = write_pack_file(&path, &pack).unwrap();
+    assert_eq!(stats.tensors, 5);
+    assert_eq!(stats.packed_bytes, expected_packed);
+    assert!(pack.exists());
+    let _ = fs::remove_file(&pack);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn ternary_sidecar_loads_and_runs() {
+    for ty in [TensorType::TQ1_0, TensorType::TQ2_0] {
+        let mut state = 0xabcd_ef01_2345_6789u64;
+        let bytes = ternary_model_bytes(ty, &mut state);
+        let path = tmp_path("tq_sidecar");
+        fs::write(&path, &bytes).unwrap();
+        let pack = default_pack_path(&path);
+        let stats = write_pack_file(&path, &pack).unwrap();
+        assert!(stats.tensors > 0);
+        let model =
+            Model::load_with_repack(&path, AlignmentPolicy::Gguf, RepackMode::Auto).unwrap();
+        assert!(model.using_pack_sidecar(), "{} sidecar was not mapped", ty.name());
+        assert_eq!(model.repacked_bytes(), stats.packed_bytes);
+        let cfg = EngineConfig {
+            max_seq: 32,
+            kv_dtype: KvCacheDtype::F16,
+            backend: rustllm_kernels::KernelBackend::Auto,
+            threads: 1,
+            prefill_batch: 8,
+            rope_layout_override: None,
+        };
+        let mut engine = Engine::new(&model, cfg).unwrap();
+        let mut logits = vec![0.0f32; model.config().n_vocab];
+        engine.prefill(&[1, 2, 3], &mut logits).unwrap();
+        let tok = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0 as u32;
+        engine.decode(tok, &mut logits).unwrap();
+        assert!(logits.iter().all(|v| v.is_finite()));
+        drop(engine);
+        drop(model);
+        let _ = fs::remove_file(&pack);
+        let _ = fs::remove_file(&path);
+    }
+}

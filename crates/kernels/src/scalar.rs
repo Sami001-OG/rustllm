@@ -74,6 +74,245 @@ pub fn dequantize_q8_0(blocks: &[BlockQ8_0], out: &mut [f32]) {
     }
 }
 
+const TQ_POW3: [u8; 5] = [1, 3, 9, 27, 81];
+
+/// Exact reference dequantization for TQ1_0 ternary blocks (256 values/block).
+pub fn dequantize_tq1_0(blocks: &[BlockTQ1_0], out: &mut [f32]) {
+    debug_assert_eq!(out.len(), blocks.len() * QK_K);
+    for (b, dst) in blocks.iter().zip(out.chunks_exact_mut(QK_K)) {
+        let d = f16_to_f32(b.d);
+        let mut o = 0usize;
+        // First 32 bytes: 5 stages x 32 values (base-3 digits packed via *3>>8).
+        for n in 0..5 {
+            for m in 0..32 {
+                let q = b.qs[m].wrapping_mul(TQ_POW3[n]);
+                let xi = ((q as u16 * 3) >> 8) as i32;
+                dst[o] = (xi - 1) as f32 * d;
+                o += 1;
+            }
+        }
+        // Tail 16 bytes: 5 stages x 16 values.
+        for n in 0..5 {
+            for m in 0..16 {
+                let q = b.qs[32 + m].wrapping_mul(TQ_POW3[n]);
+                let xi = ((q as u16 * 3) >> 8) as i32;
+                dst[o] = (xi - 1) as f32 * d;
+                o += 1;
+            }
+        }
+        // qh[4]: 4 stages x 4 values = 16 values.
+        for n in 0..4 {
+            for j in 0..4 {
+                let q = b.qh[j].wrapping_mul(TQ_POW3[n]);
+                let xi = ((q as u16 * 3) >> 8) as i32;
+                dst[o] = (xi - 1) as f32 * d;
+                o += 1;
+            }
+        }
+        debug_assert_eq!(o, QK_K);
+    }
+}
+
+/// Exact reference dequantization for TQ2_0 ternary blocks (256 values/block).
+pub fn dequantize_tq2_0(blocks: &[BlockTQ2_0], out: &mut [f32]) {
+    debug_assert_eq!(out.len(), blocks.len() * QK_K);
+    for (b, dst) in blocks.iter().zip(out.chunks_exact_mut(QK_K)) {
+        let d = f16_to_f32(b.d);
+        let mut o = 0usize;
+        for group in 0..2 {
+            let qs = &b.qs[group * 32..group * 32 + 32];
+            for l in 0..4 {
+                for m in 0..32 {
+                    let code = (qs[m] >> (2 * l)) & 3;
+                    dst[o] = (code as i32 - 1) as f32 * d;
+                    o += 1;
+                }
+            }
+        }
+        debug_assert_eq!(o, QK_K);
+    }
+}
+
+/// Exact reference dequantization for Q2_K blocks (matches ggml).
+pub fn dequantize_q2_k(blocks: &[BlockQ2_K], out: &mut [f32]) {
+    debug_assert_eq!(out.len(), blocks.len() * QK_K);
+    for (b, dst) in blocks.iter().zip(out.chunks_exact_mut(QK_K)) {
+        let d = f16_to_f32(b.d);
+        let dmin = f16_to_f32(b.dmin);
+        let mut o = 0usize;
+        let mut is = 0usize;
+        for half in 0..2 {
+            let q = &b.qs[half * 32..half * 32 + 32];
+            let mut shift = 0u32;
+            for _j in 0..4 {
+                let sc = b.scales[is];
+                is += 1;
+                let dl = d * (sc & 0x0f) as f32;
+                let ml = dmin * (sc >> 4) as f32;
+                for l in 0..16 {
+                    let v = ((q[l] >> shift) & 3) as i32;
+                    dst[o] = dl * v as f32 - ml;
+                    o += 1;
+                }
+                let sc = b.scales[is];
+                is += 1;
+                let dl = d * (sc & 0x0f) as f32;
+                let ml = dmin * (sc >> 4) as f32;
+                for l in 0..16 {
+                    let v = ((q[l + 16] >> shift) & 3) as i32;
+                    dst[o] = dl * v as f32 - ml;
+                    o += 1;
+                }
+                shift += 2;
+            }
+        }
+        debug_assert_eq!(o, QK_K);
+    }
+}
+
+/// Exact reference dequantization for Q3_K blocks (matches ggml).
+pub fn dequantize_q3_k(blocks: &[BlockQ3_K], out: &mut [f32]) {
+    debug_assert_eq!(out.len(), blocks.len() * QK_K);
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+    for (b, dst) in blocks.iter().zip(out.chunks_exact_mut(QK_K)) {
+        let d_all = f16_to_f32(b.d);
+        let mut aux = [
+            u32::from_le_bytes(b.scales[0..4].try_into().unwrap()),
+            u32::from_le_bytes(b.scales[4..8].try_into().unwrap()),
+            u32::from_le_bytes(b.scales[8..12].try_into().unwrap()),
+            0u32,
+        ];
+        let tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+        aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+        aux[0] = (aux[0] & KMASK2) | ((tmp & KMASK1) << 4);
+        aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+        let mut scales = [0i8; 16];
+        for i in 0..4 {
+            let bytes = aux[i].to_le_bytes();
+            scales[i * 4..i * 4 + 4].copy_from_slice(&[
+                bytes[0] as i8,
+                bytes[1] as i8,
+                bytes[2] as i8,
+                bytes[3] as i8,
+            ]);
+        }
+        let mut o = 0usize;
+        let mut is = 0usize;
+        for half in 0..2 {
+            let q = &b.qs[half * 32..half * 32 + 32];
+            let hm = &b.hmask;
+            let mut shift = 0u32;
+            for j in 0..4 {
+                let bit = 1u8 << (half * 4 + j);
+                let dl0 = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let qv = ((q[l] >> shift) & 3) as i32;
+                    let sub = if hm[l] & bit != 0 { 0 } else { 4 };
+                    dst[o] = dl0 * (qv - sub) as f32;
+                    o += 1;
+                }
+                let dl1 = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let qv = ((q[l + 16] >> shift) & 3) as i32;
+                    let sub = if hm[l + 16] & bit != 0 { 0 } else { 4 };
+                    dst[o] = dl1 * (qv - sub) as f32;
+                    o += 1;
+                }
+                shift += 2;
+            }
+        }
+        debug_assert_eq!(o, QK_K);
+    }
+}
+
+/// Exact reference dequantization for IQ4_XS blocks (non-linear 4-bit table).
+pub fn dequantize_iq4_xs(blocks: &[BlockIQ4XS], out: &mut [f32]) {
+    debug_assert_eq!(out.len(), blocks.len() * QK_K);
+    for (b, dst) in blocks.iter().zip(out.chunks_exact_mut(QK_K)) {
+        let d = f16_to_f32(b.d);
+        let mut qs = 0usize;
+        for ib in 0..8usize {
+            let ls = ((b.scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f) as u32
+                | ((((b.scales_h >> (2 * ib)) & 3) as u32) << 4);
+            let dl = d * (ls as i32 - 32) as f32;
+            for j in 0..16 {
+                let byte = b.qs[qs + j];
+                dst[ib * 32 + j] = dl * KVALUES_IQ4NL[(byte & 0x0f) as usize] as f32;
+                dst[ib * 32 + j + 16] = dl * KVALUES_IQ4NL[(byte >> 4) as usize] as f32;
+            }
+            qs += 16;
+        }
+    }
+}
+
+/// Scalar ternary TQ1_0 dot with Q8_0 activations (reference / fallback).
+pub fn dot_tq1_0_q8_0(x: &[BlockTQ1_0], y: &[BlockQ8_0]) -> f32 {
+    debug_assert_eq!(y.len(), x.len() * 8);
+    let mut sumf = 0.0f32;
+    for (bi, xb) in x.iter().enumerate() {
+        let d = f16_to_f32(xb.d);
+        let base = bi * 8;
+        for n in 0..5 {
+            let mut isum = 0i32;
+            for m in 0..32 {
+                let q = xb.qs[m].wrapping_mul(TQ_POW3[n]);
+                let xi = ((q as u16 * 3) >> 8) as i32;
+                isum += (xi - 1) * y[base + n].qs[m] as i32;
+            }
+            sumf += d * f16_to_f32(y[base + n].d) * isum as f32;
+        }
+        for n in 0..5 {
+            let mut isum = 0i32;
+            let blk = &y[base + 5 + n / 2];
+            let off = (n % 2) * 16;
+            for m in 0..16 {
+                let q = xb.qs[32 + m].wrapping_mul(TQ_POW3[n]);
+                let xi = ((q as u16 * 3) >> 8) as i32;
+                isum += (xi - 1) * blk.qs[off + m] as i32;
+            }
+            sumf += d * f16_to_f32(blk.d) * isum as f32;
+        }
+        let mut isum = 0i32;
+        let blk = &y[base + 7];
+        for n in 0..4 {
+            for j in 0..4 {
+                let q = xb.qh[j].wrapping_mul(TQ_POW3[n]);
+                let xi = ((q as u16 * 3) >> 8) as i32;
+                isum += (xi - 1) * blk.qs[16 + n * 4 + j] as i32;
+            }
+        }
+        sumf += d * f16_to_f32(blk.d) * isum as f32;
+    }
+    sumf
+}
+
+/// Scalar ternary TQ2_0 dot with Q8_0 activations (reference / fallback).
+pub fn dot_tq2_0_q8_0(x: &[BlockTQ2_0], y: &[BlockQ8_0]) -> f32 {
+    debug_assert_eq!(y.len(), x.len() * 8);
+    let mut sumf = 0.0f32;
+    for (bi, xb) in x.iter().enumerate() {
+        let d = f16_to_f32(xb.d);
+        let base = bi * 8;
+        for group in 0..2 {
+            let qs = &xb.qs[group * 32..group * 32 + 32];
+            for l in 0..4 {
+                let blk = &y[base + group * 4 + l];
+                let mut isum = 0i32;
+                for m in 0..32 {
+                    let code = ((qs[m] >> (2 * l)) & 3) as i32;
+                    isum += (code - 1) * blk.qs[m] as i32;
+                }
+                sumf += d * f16_to_f32(blk.d) * isum as f32;
+            }
+        }
+    }
+    sumf
+}
+
 pub fn dequantize_q4_k(blocks: &[BlockQ4_K], out: &mut [f32]) {
     debug_assert_eq!(out.len(), blocks.len() * QK_K);
     for (b, dst) in blocks.iter().zip(out.chunks_exact_mut(QK_K)) {
