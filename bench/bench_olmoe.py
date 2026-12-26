@@ -177,7 +177,7 @@ def main():
             f"{r['decode_ms_per_tok']:.1f} | {r['peak_rss_mb']:.1f} | {mc} |"
         )
     md.append("")
-    (RESULTS_DIR / "olmoe_benchmark.md").write_text("\n".join(md) + "\n")
+    (RESULTS_DIR / "olmoe_benchmark.md").write_text("\n".join(md).rstrip() + "\n")
     print(f"wrote {RESULTS_DIR / 'olmoe_benchmark.json'} and .md")
     return 0
 
