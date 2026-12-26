@@ -158,13 +158,13 @@ def main():
     }
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     (RESULTS_DIR / "olmoe_benchmark.json").write_text(json.dumps(report, indent=2))
-    md = ["# OLMoE-1B-7B real MoE benchmark (CPU, Android/Termux)", ""]
+    md = ["# OLMoE-1B-7B real MoE benchmark (CPU)", ""]
     md.append(f"- Date: **{stamp}**")
     md.append(f"- Device: **{cpu_summary()}**")
     md.append(f"- Model: `{MODEL_FILE}` ({MODEL.stat().st_size} bytes, OLMoE 1B active / 7B total, 16 layers, 64 experts top-8)")
     md.append(f"- Prompt ({ptok} tokens): `{PROMPT}`; decode tokens: {n_tokens}; threads: {threads}; repeat: {repeat}")
-    md.append("- rustllm run with `--no-repack` (MoE expert tensors are 3D and never packed; avoids ~hundreds of MiB of packed 2D attention buffers on this 5.6 GiB device).")
-    md.append("- Note: llama.cpp results appear twice to bracket thermal drift; the real model exceeds available RAM/page cache on this shared phone, so storage page-fault behavior dominates and run-to-run variance is high.")
+    md.append("- rustllm run with `--no-repack` (MoE expert tensors are 3D and never packed; avoids ~hundreds of MiB of packed 2D attention buffers).")
+    md.append("- Note: llama.cpp results appear twice to bracket drift; `llama-bench` uses synthetic prompt/decode token counts matching our prompt token length, so TTFT is estimated as prefill + one decode step. Peak RSS for llama.cpp uses `getrusage(RUSAGE_CHILDREN)`, rustllm uses `VmHWM`.")
     md.append("")
     md.append("| Run | Engine | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Decode (ms/tok) | Peak RSS (MiB) | MoE cache cap/hits/misses/prefetch |")
     md.append("|---|---|---:|---:|---:|---:|---:|---|")

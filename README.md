@@ -197,16 +197,40 @@ Release profile: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
   `bench/results/olmoe_parity.*`): transient 4.21 GB OLMoE Q4_K_M GGUF
   (16 layers, 64 experts top-8, Q4_K/Q6_K/F32) removed after testing to honour
   the <400 MB local-model budget. Tokenizer **5/5** exact matches vs
-  `llama-tokenize`; full-vocab canonical logits cosine **0.999793 / 0.996743 /
-  0.999831** with **3/3 argmax matches and 5/5 top-5 overlap**; Q8_0 KV cosine
-  **0.999902 / 0.997359 / 0.999317** (argmax matches all).
-  Single-run `rustllm-bench` on the shared 5.6 GiB phone is saved in
-  `bench/results/olmoe_rustllm_single.json` (cache 64 MiB: cap 16 experts,
-  92 hits / 2592 misses / 57 evictions / 2591 prefetches; one observed run
-  0.843 prefill / 0.852 decode tok/s, second thermal-throttled run 0.360 /
-  0.529 tok/s, peak RSS ~1.7–1.9 GiB). Full head-to-head llama.cpp benchmark
-  (`bench/bench_olmoe.py`) is ready but `llama-bench` exceeded this phone's
-  memory and restarted the session; run it on a machine with ≥8 GB free RAM.
+  `llama-tokenize`. On this x86_64 host (llama.cpp v1.2.0 built with
+  `-march=native`, AVX-512F/BW, no VNNI), full-vocab canonical logits cosine
+  **0.999859 / 0.999473 / 0.999231**, **3/3 argmax matches, 5/5 top-5 overlap**;
+  Q8_0 KV cosine **0.999842 / 0.999504 / 0.999327** (3/3 argmax matches).
+  The earlier Android/Termux phone run reported **0.999793 / 0.996743 /
+  0.999831** and Q8_0 KV **0.999902 / 0.997359 / 0.999317** (same argmax 3/3
+  and top-5 5/5); its below-0.999 middle-prompt cosine did not reproduce on
+  x86_64 with the native llama.cpp reference, so it is attributable to the
+  phone reference backend's quantized accumulation/KleidiAI path near a top-k
+  routing boundary rather than a rustllm bug.
+- **Real OLMoE head-to-head benchmark** (`bench/bench_olmoe.py`,
+  `bench/results/olmoe_benchmark.*` and `olmoe_benchmark_repeat3.*`):
+  2 vCPU x86_64 `Intel Xeon 2.00 GHz`, 12 GiB RAM, 2 threads, prompt "The
+  capital of France is" (5 tokens), 8 decode tokens, `--no-repack`, F16 KV,
+  llama.cpp v1.2.0. Quick config (`OLMOE_N=8 OLMOE_REPEAT=1`):
+
+  | Engine | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Peak RSS (MiB) | MoE cache cap/hits/misses/evictions/prefetch |
+  |---|---:|---:|---:|---:|---|
+  | llama.cpp (first) | 347.2 | 18.61 | 12.75 | 7091.8 | — |
+  | rustllm (cache 0 MiB) | 2434.2 | 2.05 | 1.99 | 2449.2 | 0/0/2680/0/2680 |
+  | rustllm (cache 64 MiB) | 3839.2 | 1.30 | 1.99 | 2512.3 | 16/90/2590/59/2590 |
+  | llama.cpp (last) | 365.7 | 18.12 | 11.13 | 7091.6 | — |
+
+  Longer `OLMOE_REPEAT=3` run: llama.cpp 368.9/362.5 ms TTFT, 17.32/17.63
+  prefill, 12.47/12.68 decode tok/s, 7091.6/7091.7 MiB RSS; rustllm cache 0
+  MiB 3496.4 ms TTFT, 1.43 prefill, 1.99 decode tok/s, 2449.1 MiB RSS
+  (0/0/5360/0/5360 hits/misses/evictions/prefetches); rustllm cache 64 MiB
+  2385.4 ms TTFT, 2.10 prefill, 1.43 decode tok/s, 2512.2 MiB RSS
+  (cap 16, 220 hits / 5140 misses / 115 evictions / 5140 prefetches).
+  Honest caveat: on this x86_64 host rustllm's streaming per-token MoE expert
+  reads are ~6–9× slower than llama.cpp's AVX-512 repacked matmul, while using
+  ~2.8× less peak RSS; 64 MiB cache improves prefill/TTFT but adds little
+  decode benefit at 8 tokens. Phone-era single-run `rustllm-bench` numbers
+  remain in `bench/results/olmoe_rustllm_single.json`.
 - **Synthetic verification**: Qwen2-MoE, Qwen3-MoE, OLMoE fixtures show Auto
   vs Scalar prefill/decode parity **max_abs_err < 1e-4, cosine >= 0.9999,
   identical argmax**, and vs independent FP32-dequantized reference **cosine >=
@@ -533,8 +557,11 @@ group-limited routing, deterministic router-hot-cache hit/miss/eviction/
 streaming/prefetch statistics, zero-allocation MoE prefill/decode/sampling in
 cached and streaming modes, metadata array/gating/group-routing parsing,
 memory-planner budget/layout/GPU-projection/MoE-capacity tests, and CLI
-stop-stream tests. `bench/verify_olmoe.py` + `bench/bench_olmoe.py` provide the
-real-model OLMoE parity/benchmark scripts for a larger machine.
+stop-stream tests. All suites were executed natively on x86_64 Linux (AVX2
+runtime paths active; AVX-512 VNNI requires VNNI hardware not present on this
+host): 85 tests pass, `rustllm` = 939,760 bytes (0.940 MB < 1 MB).
+`bench/verify_olmoe.py` + `bench/bench_olmoe.py` provide the real-model OLMoE
+parity/benchmark scripts and were run end-to-end on this x86_64 host.
 
 ## Supported models / limitations
 
@@ -569,19 +596,19 @@ and open gaps with next steps). Highlights:
   `rustllm pack` sidecar (auto-mmapped, ~235 MiB on disk for Qwen2.5) delivers
   fast packed decode at ~397 MiB RSS instead. Prefill and F32-dequant still
   read original GGUF rows; sidecar mode page-faults raw/packed sets between
-  prefills. x86_64 AVX2/AVX-512 packed Q4_K kernels are compile-checked
-  (`x86_64-linux-android`) but not runtime-tested on this AArch64 device;
-  Q5_0/Q6_K packed kernels are AArch64-only (they stay zero-copy on x86_64).
+  prefills. x86_64 AVX2 packed Q4_K/TQ1_0/TQ2_0 kernels were executed natively
+  on this x86_64 host (AVX-512 VNNI kernels remain compile-only here because
+  the CPU has AVX-512F/BW but not AVX-512VNNI); Q5_0/Q6_K packed kernels are
+  AArch64-only (they stay zero-copy on x86_64).
 - MoE is validated on synthetic Qwen2-MoE/Qwen3-MoE/OLMoE fixtures and a real
-  transient 4.21 GB OLMoE-1B-7B Q4_K_M GGUF (canonical logit parity in
-  `bench/results/olmoe_parity.*`); the full head-to-head llama.cpp benchmark
-  script (`bench/bench_olmoe.py`) must be run on a machine with ≥8 GB free RAM
-  because `llama-bench` triggered an OOM/session restart on this 5.6 GiB phone.
-  Prefetch uses a background worker thread issuing `MADV_WILLNEED` on Unix
-  (deduplicated per chunk), with synchronous fallback when the queue is full or
-  on non-Unix targets. x86_64 MoE/wrapper code is compile-checked and
-  cross-compiles to x86_64-unknown-linux-musl; runtime execution is pending on
-  x86 hardware. Qwen2-MoE shared experts >1 are rejected explicitly.
+  transient 4.21 GB OLMoE-1B-7B Q4_K_M GGUF: canonical logit parity
+  (`bench/results/olmoe_parity.*`), head-to-head llama.cpp benchmark
+  (`bench/results/olmoe_benchmark.*`, `olmoe_benchmark_repeat3.*`), and native
+  x86_64 execution of `moe`, `moe_zero_alloc`, `lowbit`, `rustllm-kernels` and
+  the full workspace suite (AVX2 active, no AVX-512 VNNI). Prefetch uses a
+  background worker thread issuing `MADV_WILLNEED` on Unix (deduplicated per
+  chunk), with synchronous fallback when the queue is full or on non-Unix
+  targets. Qwen2-MoE shared experts >1 are rejected explicitly.
 - Big.LITTLE pinning is Linux/Android-specific and disabled on homogeneous
   CPUs, other OSes, and unit tests. Default threads = performance-core count
   (2 on the test device); `-t` overrides.

@@ -5,15 +5,15 @@
 
 | Prompt | Tokens | Cosine | Max abs | Mean abs | Top-1 (ours/ref) | Match | Top-5 overlap |
 |---|---:|---:|---:|---:|---|---|---:|
-| The capital of France is | 5 | 0.999793 | 0.4231 | 0.0805 | 7785 / 7785 | True | 5/5 |
-| Write a short paragraph about the ocean. | 8 | 0.996743 | 1.4957 | 0.2870 | 187 / 187 | True | 5/5 |
-| 1, 2, 3, 4, 5 | 9 | 0.999831 | 0.3146 | 0.0527 | 13 / 13 | True | 5/5 |
+| The capital of France is | 5 | 0.999859 | 0.3790 | 0.0687 | 7785 / 7785 | True | 5/5 |
+| Write a short paragraph about the ocean. | 8 | 0.999473 | 0.5346 | 0.1019 | 187 / 187 | True | 5/5 |
+| 1, 2, 3, 4, 5 | 9 | 0.999231 | 0.6571 | 0.1035 | 13 / 13 | True | 5/5 |
 
 Q8_0 KV-cache check:
 
 | Prompt | Cosine vs canonical | Top-1 match | Cosine vs F16 |
 |---|---:|---|---:|
-| The capital of France is | 0.999902 | True | 0.999793 |
-| Write a short paragraph about the ocean. | 0.997359 | True | 0.999460 |
-| 1, 2, 3, 4, 5 | 0.999317 | True | 0.999275 |
+| The capital of France is | 0.999842 | True | 0.999868 |
+| Write a short paragraph about the ocean. | 0.999504 | True | 0.999612 |
+| 1, 2, 3, 4, 5 | 0.999327 | True | 0.999428 |
 

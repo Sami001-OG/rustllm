@@ -165,6 +165,10 @@ def llama_footprint_bytes(cpu_backend_lib: str | None = None) -> int:
                 chosen = None
         if chosen is None and candidates:
             chosen = max(candidates, key=lambda p: p.stat().st_size).resolve()
+        if chosen is None and (prefix_lib / "libggml-cpu.so").exists():
+            # Single-backend builds (e.g. `-march=native` CMake builds) ship a
+            # plain libggml-cpu.so instead of per-variant libggml-cpu-*.so.
+            chosen = (prefix_lib / "libggml-cpu.so").resolve()
         if chosen is not None and chosen.exists():
             files.add(chosen)
     return sum(f.stat().st_size for f in files if f.exists())
