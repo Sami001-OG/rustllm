@@ -11,6 +11,8 @@
 //! * [`engine`] — batched prefill + single-token decode transformer runtime
 //! * [`sampler`] — zero-allocation greedy / temperature / top-k / top-p / min-p sampler with penalties
 
+pub mod backend;
+pub mod budget;
 pub mod config;
 pub mod engine;
 pub mod error;
@@ -21,6 +23,12 @@ pub mod packfile;
 pub mod sampler;
 pub mod scratch;
 
+pub use backend::{Backend, CpuBackend};
+pub use budget::{
+    kv_cache_bytes, plan_model, plan_model_path, plan_model_with, query_gpu_vram,
+    query_system_memory, BudgetConfig, GpuLayersMode, GpuMemoryInfo, MemoryPlan, MoePlan,
+    PlannedRepack, SystemMemory,
+};
 pub use config::{Architecture, ModelConfig, RopeYarn};
 pub use engine::{default_threads, Engine, EngineConfig};
 pub use error::{CoreError, GgufError, TensorError};

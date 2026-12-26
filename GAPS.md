@@ -36,6 +36,8 @@ still open. It is intentionally explicit about hardware and environment limits.
 | 26 | Extending repacking to the actual Qwen2.5-0.5B tensor mix (only 29 MB Q4_K; 173 MB Q5_0, 43 MB Q6_K) was needed to make a measurable decode difference. | Added 4-row interleaved packed layouts + NEON dotprod kernels for **Q5_0** (raw 22-byte blocks interleaved per 32-col block, activation shared) and **Q6_K** (packed rows with pre-grouped d/scales, signed-code dot + vector scale accumulation), with scalar fallbacks; Q5_0/Q6_K auto-repack on AArch64 (Q4_K on all targets with SIMD kernels; x86_64 keeps Q5_0/Q6_K zero-copy since AVX packed kernels are Q4_K only). Paired A/B Qwen2.5-0.5B decode: 17.93 vs 16.35 tok/s and 19.94 vs 18.96 tok/s (~5–9% faster), full-model packed-vs-unpacked decode logits cosine >0.99999. Tradeoff: packed buffers add ~235 MiB RSS (392→628 MiB, still below llama.cpp ~701 MiB) and ~0.3–1.2 s load time; `--no-repack` restores low RSS. |
 | 27 | In-memory repacking increases RSS (~392→628 MiB on Qwen2.5-0.5B) and load time (~0.3–1.2 s). | Added offline **`.rustllm-pack` sidecar**: `rustllm pack -m MODEL [-o FILE]` packs Q4_K/Q6_K/Q5_0 (Q4_K on x86_64) once into a fingerprinted file; `Model::load` auto-mmaps a valid sidecar (magic/version/source len+mtime/entries bounds/coverage validation; stale or corrupt files silently fall back to in-memory packing). In sidecar mode prefill still reads raw GGUF rows and decode reads sidecar pages, so `Engine::prefill` calls `MADV_DONTNEED` on sidecar pages before prefill and on raw packed-tensor pages after prefill — the two 235 MiB sets are never simultaneously resident. Measured Qwen2.5-0.5B: bench VmHWM **397.2 MiB** (vs 627.8 in-memory repack, 391.9 no-repack), decode **21.6 vs 19.4 tok/s** (`--no-repack`) in the same spot check, single-run CLI VmHWM 396.8 MiB. Repeated-prefill benchmark pays ~60 ms minor-fault overhead (prefill 32.6 vs 43.8 tok/s in that spot check). Covered by `sidecar_pack_file_maps_and_loads` (round-trip + corrupt-sidecar fallback). |
 | 28 | External benchmark engines (Candle, ONNX Runtime, MNN, ExecuTorch, MLC-LLM) were detection/skip-only with no execution adapters. | Added a generic env-configured runner protocol in `bench/benchmark.py`: `CANDLE_RUNNER`, `ONNX_RUNNER`, `MNN_RUNNER`, `EXECUTORCH_RUNNER`, `MLC_RUNNER` commands accept `--model PATH --prompt TEXT --decode-tokens N --threads N` and print a JSON object (`ttft_ms`, `prefill_tok_s`, `decode_tok_s`, optional `peak_rss_mb`, `binary_size_mb`, `decode_ms_per_tok`). Results are merged into the Results table/JSON; runner failures are recorded without aborting the native benchmark. Tested with a mock runner (`MNN_RUNNER`) and JSON parsing/detection; actual external engines remain uninstalled. |
+| 29 | Forward execution dispatch was hard-wired to `rustllm_kernels` calls; no backend abstraction for future GPU crates. | Added static-dispatch `core::backend::Backend` trait (`matmul_quant`, `rmsnorm`, `rope`, `attention_gqa`, `swiglu`, `softmax`, `add_residual`, `copy_kv`) and `CpuBackend`; `Engine<'m, B: Backend = CpuBackend>` keeps `Engine::new`/`Engine<'m>` APIs source-compatible while adding `Engine::new_with_backend` for GPU backends. Zero-alloc, packed-decode, attention parity and all tests pass; Qwen2.5-0.5B canonical logits parity re-verified **cosine 0.999447, argmax 12095**; default stripped `rustllm` binary **783,192 bytes (0.78 MB)** < 1.0 MB invariant. |
+| 30 | No memory-budget planner, `--max-ram`/`--max-vram`/`--gpu-layers` flags, or `rustllm plan` subcommand. | Added `core::budget`: live RAM probes (Linux/Android `/proc/meminfo`; Windows `GlobalMemoryStatusEx`; macOS `sysctl`/`vm_stat`), default safety headroom `max(15%, 512 MiB)` with `--max-ram` cap, exact KV bytes for F16 and outlier-robust Q8_0 (per-channel K groups + per-token V), exact `Scratch::estimate_bytes`, repack layout selection (valid sidecar > in-memory > zero-copy), max safe context with F16 preferred then Q8_0, GPU layer-prefix VRAM projection, MoE hot-expert capacity, and warnings. `rustllm plan` prints the layout; `run` with any memory flag plans and applies KV dtype/context/repack, rejecting over-budget requests. Verified on Qwen2.5-0.5B: default plan 640.5 MiB planned peak / 936.7 MiB usable (fits); `--max-ram 398` selects zero-copy + Q8_0 (394.4 MiB); `--max-ram 260` reports does-not-fit (380.6 MiB); `--max-vram 2048` projects 24/24 layers = 235.8 MiB weights + 24.0 MiB KV. Unit tests: `parse_meminfo`, exact KV bytes, reserve rule, repack/context selection, GPU projection + MoE budget, `Scratch::estimate_bytes`; integration `plan.rs` on local Qwen. **Windows/macOS probes and GPU-pin projection are compile/logic-path checked only (not executed on those OSes / no GPU backend yet).** |
 
 ## Open gaps / limitations (not fully filled)
 
@@ -61,12 +63,12 @@ still open. It is intentionally explicit about hardware and environment limits.
 
 - `cargo test --workspace --release` — all suites pass with only the Qwen2.5
   model present (kernels 17 incl. Q4_1/Q5_1 NEON dotprod + packed
-  Q4_K/Q6_K/Q5_0 parity, core unit 14 incl. YaRN, RoPE magnitude,
-  outlier-channel Q8_0 K test, packfile header tests, GGUF 9,
-  decode/prefill attention parity 1, packed full-model decode parity + sidecar
-  round-trip/fallback 2, zero-allocation 1 incl. penalized sampling, tokenizer
-  9 unit + 3 model-oracle tests, CLI 4; kernels cover Q4_1/Q5_1 on dotprod/scalar
-  and packed Q4_K/Q6_K/Q5_0 on NEON/scalar).
+  Q4_K/Q6_K/Q5_0 parity, core unit 21 incl. YaRN, RoPE magnitude,
+  outlier-channel Q8_0 K test, packfile header tests, Scratch estimate and 6
+  memory-budget planner tests, GGUF 9, decode/prefill attention parity 1,
+  packed full-model decode parity + sidecar round-trip/fallback 2, memory-plan
+  integration 1, zero-allocation 1 incl. penalized sampling, tokenizer 9 unit
+  + 3 model-oracle tests, CLI 4; default `rustllm` 783,192 bytes = 0.78 MB).
 - `python3 bench/verify_parity.py` — tokenizer 14/14, canonical F16 logit
   cosine >= 0.999 for SmolLM2-135M and Qwen2.5-0.5B (SmolLM2 re-downloaded
   transiently for the refreshed report, then deleted to honor <400 MB in
@@ -74,6 +76,13 @@ still open. It is intentionally explicit about hardware and environment limits.
   0.9921 / 0.9905), SmolLM2 Q8_0 KV 0.999109 / 0.999371; all argmax match.
 - Full-model packed-vs-unpacked decode logits (`packed_decode` test): cosine
   > 0.99999, max abs < 0.05; greedy chat (`--chat --temp 0`) still `Paris`.
+- Upgrade Phase 1: Qwen2.5-0.5B canonical F16 logits parity after Backend
+  refactor **cosine 0.999447, argmax 12095 vs 12095**; `zero_alloc` passes with
+  static CPU backend; `rustllm plan` live `/proc/meminfo` output verified with
+  default, `--max-ram 600/450/398/260`, `--max-vram 2048 --gpu-layers auto`;
+  `cargo test --workspace --release` passes (core unit 21, plan 1); stripped
+  `rustllm` **783,192 bytes (<1 MB)**; Windows/macOS memory probes and GPU
+  projections are compile/logic-path only.
 - External runner adapter (`bench/benchmark.py`): mock `MNN_RUNNER` JSON
   invocation, `detect_other_engines()` "runner configured" status, and metric
   parsing verified; actual external engines still uninstalled.

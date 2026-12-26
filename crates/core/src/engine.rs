@@ -1,11 +1,10 @@
+use crate::backend::{Backend, CpuBackend};
 use crate::config::ModelConfig;
 use crate::error::CoreError;
 use crate::kv_cache::{KvCache, KvCacheDtype};
 use crate::model::{Model, ModelWeights};
 use crate::scratch::Scratch;
-use rustllm_kernels::{
-    self as kernels, ComputeContext, KernelBackend, Resolved,
-};
+use rustllm_kernels::{self as kernels, KernelBackend, Resolved};
 
 /// Runtime configuration for an inference [`Engine`].
 #[derive(Clone, Debug)]
@@ -77,14 +76,18 @@ pub fn default_threads() -> usize {
     }
 }
 
-/// Transformer inference engine: owns resolved weight handles, thread pool,
-/// KV cache, and pre-allocated scratch buffers. After construction, prefill
-/// and decode perform zero heap allocations.
-pub struct Engine<'m> {
+/// Transformer inference engine: owns resolved weight handles, statically
+/// dispatched execution backend, KV cache, and pre-allocated scratch buffers.
+/// After construction, prefill and decode perform zero heap allocations.
+///
+/// `B` defaults to [`CpuBackend`], so existing `Engine<'m>` / `Engine::new`
+/// call sites use the zero-vtable CPU path; GPU backends can instantiate
+/// `Engine<'m, GpuBackend>` via [`Engine::new_with_backend`].
+pub struct Engine<'m, B: Backend = CpuBackend> {
     model: &'m Model,
     cfg: ModelConfig,
     weights: ModelWeights<'m>,
-    ctx: ComputeContext,
+    backend: B,
     kv: KvCache,
     scratch: Scratch,
     max_seq: usize,
@@ -92,8 +95,22 @@ pub struct Engine<'m> {
     pos: usize,
 }
 
-impl<'m> Engine<'m> {
+impl<'m> Engine<'m, CpuBackend> {
+    /// Create a CPU engine with the runtime-selected SIMD backend.
     pub fn new(model: &'m Model, config: EngineConfig) -> Result<Self, CoreError> {
+        let backend = CpuBackend::new(config.backend, config.threads)?;
+        Self::new_with_backend(model, config, backend)
+    }
+}
+
+impl<'m, B: Backend> Engine<'m, B> {
+    /// Create an engine with an explicitly constructed backend (used by GPU
+    /// backends and tests; CPU callers can keep using [`Engine::new`]).
+    pub fn new_with_backend(
+        model: &'m Model,
+        config: EngineConfig,
+        backend: B,
+    ) -> Result<Self, CoreError> {
         let mut cfg = model.config().clone();
         if let Some(layout) = config.rope_layout_override {
             cfg.rope_layout = layout;
@@ -104,20 +121,24 @@ impl<'m> Engine<'m> {
         let max_seq = config.max_seq;
         let prefill_batch = config.prefill_batch.clamp(1, 128);
         let weights = model.weights()?;
-        let ctx = ComputeContext::new(config.backend, config.threads).map_err(CoreError::Kernel)?;
         let kv = KvCache::for_config(&cfg, max_seq, config.kv_dtype)?;
         let scratch = Scratch::new(&cfg, max_seq, prefill_batch)?;
         Ok(Self {
             model,
             cfg,
             weights,
-            ctx,
+            backend,
             kv,
             scratch,
             max_seq,
             prefill_batch,
             pos: 0,
         })
+    }
+
+    /// Access the active execution backend.
+    pub fn exec_backend(&self) -> &B {
+        &self.backend
     }
 
     pub fn model(&self) -> &'m Model {
@@ -149,17 +170,17 @@ impl<'m> Engine<'m> {
 
     #[inline]
     pub fn threads(&self) -> usize {
-        self.ctx.threads()
+        self.backend.threads()
     }
 
     #[inline]
     pub fn backend(&self) -> KernelBackend {
-        self.ctx.backend()
+        self.backend.kernel_backend()
     }
 
     #[inline]
     pub fn resolved(&self) -> Resolved {
-        self.ctx.resolved()
+        self.backend.resolved()
     }
 
     #[inline]
@@ -232,7 +253,7 @@ impl<'m> Engine<'m> {
                 forward_chunk(
                     &self.cfg,
                     &self.weights,
-                    &self.ctx,
+                    &self.backend,
                     &mut self.kv,
                     &mut self.scratch,
                     start + off,
@@ -244,7 +265,7 @@ impl<'m> Engine<'m> {
                 forward_chunk(
                     &self.cfg,
                     &self.weights,
-                    &self.ctx,
+                    &self.backend,
                     &mut self.kv,
                     &mut self.scratch,
                     start + off,
@@ -285,7 +306,7 @@ impl<'m> Engine<'m> {
         forward_chunk(
             &self.cfg,
             &self.weights,
-            &self.ctx,
+            &self.backend,
             &mut self.kv,
             &mut self.scratch,
             self.pos,
@@ -318,10 +339,10 @@ fn fill_rope_tables(
 /// Process one batch (`tokens.len() <= prefill_batch`) through all layers.
 /// All buffers live in `sc`; no heap allocation occurs.
 #[allow(clippy::too_many_arguments)]
-fn forward_chunk(
+fn forward_chunk<B: Backend>(
     cfg: &ModelConfig,
     w: &ModelWeights<'_>,
-    ctx: &ComputeContext,
+    backend: &B,
     kv: &mut KvCache,
     sc: &mut Scratch,
     start_pos: usize,
@@ -338,7 +359,6 @@ fn forward_chunk(
     let hd = cfg.head_dim;
     let n_head = cfg.n_head;
     let n_kv = cfg.n_head_kv;
-    let group = cfg.group_size();
     let total_len = start_pos + n;
     if total_len > sc.max_seq || total_len > kv.max_seq() {
         return Err(CoreError::ContextOverflow {
@@ -364,8 +384,6 @@ fn forward_chunk(
             .map_err(CoreError::Kernel)?;
     }
 
-    let attn_scale = 1.0f32 / (hd as f32).sqrt();
-
     for l in 0..cfg.n_layers {
         let lw = &w.layers[l];
 
@@ -376,7 +394,7 @@ fn forward_chunk(
             let x_t = &after[..ne];
             let (xb_before, xb_after) = sc.xb.split_at_mut(t * ne);
             let _ = xb_before;
-            kernels::rmsnorm(ctx, x_t, lw.attn_norm, &mut xb_after[..ne], cfg.rms_eps);
+            backend.rmsnorm(x_t, lw.attn_norm, &mut xb_after[..ne], cfg.rms_eps);
         }
 
         // ---- Fused QKV projections ----
@@ -388,8 +406,7 @@ fn forward_chunk(
                 &mut sc.v[..n * kvd],
             ];
             let ws = [lw.attn_q, lw.attn_k, lw.attn_v];
-            kernels::matmul_multi(ctx, &ws, xs, n, &mut ys, &mut sc.quant)
-                .map_err(CoreError::Kernel)?;
+            backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant)?;
         }
 
         // ---- RoPE for Q and K at each token's absolute position ----
@@ -403,8 +420,7 @@ fn forward_chunk(
                 cfg.rope_attn_factor,
             );
             let q_slice = &mut sc.q[t * qd..(t + 1) * qd];
-            kernels::rope(
-                ctx,
+            backend.rope(
                 cfg.rope_layout,
                 q_slice,
                 n_head,
@@ -414,8 +430,7 @@ fn forward_chunk(
                 &sc.rope_sin,
             );
             let k_slice = &mut sc.k[t * kvd..(t + 1) * kvd];
-            kernels::rope(
-                ctx,
+            backend.rope(
                 cfg.rope_layout,
                 k_slice,
                 n_kv,
@@ -427,69 +442,48 @@ fn forward_chunk(
         }
 
         // ---- Append the whole chunk to the KV cache before attention ----
-        for t in 0..n {
-            let pos = start_pos + t;
-            for h in 0..n_kv {
-                let off = t * kvd + h * hd;
-                kv.append(l, h, pos, &sc.k[off..off + hd], &sc.v[off..off + hd])?;
-            }
-        }
+        backend.copy_kv(
+            cfg,
+            kv,
+            l,
+            start_pos,
+            &sc.k[..n * kvd],
+            &sc.v[..n * kvd],
+            n,
+        )?;
 
         // ---- GQA causal attention ----
         // Each KV head is dequantized once per layer/chunk into F32 scratch
         // and shared by every query token and query head in its GQA group.
-        for h in 0..n_kv {
-            let active_len = total_len;
-            kv.dequantize_head(
-                ctx,
-                l,
-                h,
-                active_len,
-                &mut sc.attn_k[..active_len * hd],
-                &mut sc.attn_v[..active_len * hd],
-            )?;
-            for g in 0..group {
-                let qh = h * group + g;
-                for t in 0..n {
-                    let valid = start_pos + t + 1;
-                    let q_off = t * qd + qh * hd;
-                    let scores = &mut sc.attn_scores[..valid];
-                    let q_slice = &sc.q[q_off..q_off + hd];
-                    for p in 0..valid {
-                        let k_slice = &sc.attn_k[p * hd..(p + 1) * hd];
-                        scores[p] = kernels::dot_f32(ctx, q_slice, k_slice) * attn_scale;
-                    }
-                    kernels::softmax(ctx, scores);
-                    let out = &mut sc.attn_out[q_off..q_off + hd];
-                    kernels::weighted_sum(
-                        ctx,
-                        scores,
-                        &sc.attn_v[..valid * hd],
-                        out,
-                        valid,
-                        hd,
-                    );
-                }
-            }
-        }
+        backend.attention_gqa(
+            cfg,
+            kv,
+            l,
+            &sc.q[..n * qd],
+            n,
+            start_pos,
+            &mut sc.attn_k,
+            &mut sc.attn_v,
+            &mut sc.attn_scores,
+            &mut sc.attn_out[..n * qd],
+        )?;
 
         // ---- Attention output projection + residual ----
         {
             let mut ys: [&mut [f32]; 1] = [&mut sc.proj[..n * ne]];
             let ws = [lw.attn_output];
-            kernels::matmul_multi(ctx, &ws, &sc.attn_out[..n * qd], n, &mut ys, &mut sc.quant)
-                .map_err(CoreError::Kernel)?;
+            backend.matmul_quant(&ws, &sc.attn_out[..n * qd], n, &mut ys, &mut sc.quant)?;
         }
         for t in 0..n {
             let (_, x_after) = sc.x.split_at_mut(t * ne);
-            kernels::vec_add_inplace(ctx, &mut x_after[..ne], &sc.proj[t * ne..(t + 1) * ne]);
+            backend.add_residual(&mut x_after[..ne], &sc.proj[t * ne..(t + 1) * ne]);
         }
 
         // ---- Pre-FFN RMSNorm ----
         for t in 0..n {
             let x_t = &sc.x[t * ne..(t + 1) * ne];
             let (_, xb_after) = sc.xb.split_at_mut(t * ne);
-            kernels::rmsnorm(ctx, x_t, lw.ffn_norm, &mut xb_after[..ne], cfg.rms_eps);
+            backend.rmsnorm(x_t, lw.ffn_norm, &mut xb_after[..ne], cfg.rms_eps);
         }
 
         // ---- Fused SwiGLU gate + up projections ----
@@ -497,16 +491,11 @@ fn forward_chunk(
             let xs: &[f32] = &sc.xb[..n * ne];
             let mut ys: [&mut [f32]; 2] = [&mut sc.gate[..n * ffn], &mut sc.up[..n * ffn]];
             let ws = [lw.ffn_gate, lw.ffn_up];
-            kernels::matmul_multi(ctx, &ws, xs, n, &mut ys, &mut sc.quant)
-                .map_err(CoreError::Kernel)?;
+            backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant)?;
         }
         for t in 0..n {
             let (_, gate_after) = sc.gate.split_at_mut(t * ffn);
-            kernels::silu_mul(
-                ctx,
-                &mut gate_after[..ffn],
-                &sc.up[t * ffn..(t + 1) * ffn],
-            );
+            backend.swiglu(&mut gate_after[..ffn], &sc.up[t * ffn..(t + 1) * ffn]);
         }
 
         // ---- Down projection + residual ----
@@ -514,12 +503,11 @@ fn forward_chunk(
             let xs: &[f32] = &sc.gate[..n * ffn];
             let mut ys: [&mut [f32]; 1] = [&mut sc.proj[..n * ne]];
             let ws = [lw.ffn_down];
-            kernels::matmul_multi(ctx, &ws, xs, n, &mut ys, &mut sc.quant)
-                .map_err(CoreError::Kernel)?;
+            backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant)?;
         }
         for t in 0..n {
             let (_, x_after) = sc.x.split_at_mut(t * ne);
-            kernels::vec_add_inplace(ctx, &mut x_after[..ne], &sc.proj[t * ne..(t + 1) * ne]);
+            backend.add_residual(&mut x_after[..ne], &sc.proj[t * ne..(t + 1) * ne]);
         }
     }
 
@@ -528,12 +516,11 @@ fn forward_chunk(
         let last = n - 1;
         {
             let x_last = &sc.x[last * ne..(last + 1) * ne];
-            kernels::rmsnorm(ctx, x_last, w.output_norm, &mut sc.xb[..ne], cfg.rms_eps);
+            backend.rmsnorm(x_last, w.output_norm, &mut sc.xb[..ne], cfg.rms_eps);
         }
         let mut ys: [&mut [f32]; 1] = [logits_out];
         let ws = [w.output];
-        kernels::matmul_multi(ctx, &ws, &sc.xb[..ne], 1, &mut ys, &mut sc.quant)
-            .map_err(CoreError::Kernel)?;
+        backend.matmul_quant(&ws, &sc.xb[..ne], 1, &mut ys, &mut sc.quant)?;
     }
 
     Ok(())

@@ -142,6 +142,31 @@ impl Scratch {
         })
     }
 
+    /// Exact byte size that [`Scratch::new`] would allocate for these
+    /// dimensions, without touching/allocating memory. Used by the memory
+    /// budget planner.
+    pub fn estimate_bytes(cfg: &ModelConfig, max_seq: usize, max_batch: usize) -> usize {
+        let max_batch = max_batch.max(1);
+        let n_embd = cfg.n_embd;
+        let q_dim = cfg.q_dim;
+        let kv_dim = cfg.kv_dim;
+        let n_ffn = cfg.n_ffn;
+        let hd = cfg.head_dim;
+        let rope_half = cfg.rope_dim / 2;
+        let proj_cols = n_embd.max(q_dim).max(n_ffn);
+        let quant_cols = n_embd.max(n_ffn).max(q_dim).max(kv_dim);
+        let f32_count = max_batch
+            * (2 * n_embd + proj_cols + 2 * q_dim + 2 * kv_dim + 2 * n_ffn)
+            + 2 * max_seq * hd
+            + max_seq
+            + 3 * rope_half;
+        let nb0 = quant_cols.div_ceil(32).max(1);
+        let nbk = quant_cols.div_ceil(256).max(1);
+        let quant_bytes = nb0 * max_batch * core::mem::size_of::<rustllm_kernels::BlockQ8_0>()
+            + nbk * max_batch * core::mem::size_of::<rustllm_kernels::BlockQ8_K>();
+        f32_count * core::mem::size_of::<f32>() + quant_bytes
+    }
+
     pub fn bytes(&self) -> usize {
         let v = |x: &Vec<f32>| x.len() * core::mem::size_of::<f32>();
         (v(&self.x)
@@ -208,6 +233,36 @@ mod tests {
 
         // llama3 tag without factors is rejected by config::from_gguf; here
         // verify the frequency table maths matches ggml's YaRN formulas.
+    }
+
+    #[test]
+    fn estimate_bytes_matches_allocation() {
+        let cfg = ModelConfig {
+            arch: Architecture::Llama,
+            n_vocab: 32,
+            n_ctx_train: 128,
+            n_embd: 16,
+            n_layers: 1,
+            n_ffn: 32,
+            n_head: 4,
+            n_head_kv: 2,
+            head_dim: 4,
+            q_dim: 16,
+            kv_dim: 8,
+            rope_dim: 4,
+            rope_theta: 10_000.0,
+            rope_freq_scale: 1.0,
+            rope_attn_factor: 1.0,
+            rope_yarn: None,
+            rope_layout: RopeLayout::Adjacent,
+            rms_eps: 1e-5,
+            has_qkv_bias: false,
+            rope_freqs: None,
+        };
+        for (seq, batch) in [(16usize, 1usize), (64, 7), (2048, 32)] {
+            let sc = Scratch::new(&cfg, seq, batch).unwrap();
+            assert_eq!(Scratch::estimate_bytes(&cfg, seq, batch), sc.bytes());
+        }
     }
 
     #[test]

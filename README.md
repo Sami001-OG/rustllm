@@ -7,7 +7,8 @@ hand-written NEON (`sdot` / `fmla`) kernels with portable scalar fallbacks,
 optionally repacks decode weights into cache-optimal 4-row interleaved blocks
 at load time (Q4_K/Q6_K/Q5_0 on AArch64; Q4_K with AVX2/AVX-512 kernels on
 x86_64), keeps all decode-time scratch in pre-allocated
-buffers, and ships as a single ~0.73 MB stripped binary.
+buffers, and ships as a single ~0.78 MB stripped binary (strictly <1 MB CPU-only
+default; all GPU backends are feature-gated).
 
 > **Status snapshot (honest):** on the development device (2× Cortex-A76 +
 > 6× Cortex-A55, Termux/Android), the latest alternating-order benchmark run
@@ -31,7 +32,8 @@ crates/
               ternary (1.58-bit) GEMV, spin-then-park thread pool
   core/       GGUF v3 zero-copy loader, tensor views, model config, load-time
               weight repacking, FP16/outlier-robust Q8_0 KV cache, scratch arena,
-              transformer engine, sampler
+              static-dispatch Backend trait + CpuBackend, live memory-budget
+              planner, transformer engine, sampler
   tokenizer/  byte-level BPE tokenizer (GPT-2 / Qwen2 / Llama-3 / SmolLM)
               loaded directly from GGUF metadata, HF-compatible pre-tokenizers
   cli/        `rustllm` streaming CLI (run/inspect/tokenize/logits), optional
@@ -65,6 +67,11 @@ cargo build --release
 # Offline packed sidecar (built once, auto-mmapped at load → low RSS + fast decode):
 ./target/release/rustllm pack -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 # Low-memory KV cache: --kv-cache q8_0 (per-channel K groups + per-token V, >0.999 canonical cosine)
+# Memory layout before running (live RAM, safety headroom, repack/KV/context/GPU/MoE plan):
+./target/release/rustllm plan -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
+./target/release/rustllm plan -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --max-ram 600 --max-vram 2048 --gpu-layers auto
+# Budget-aware run (auto-selects repack/KV dtype/context when memory flags are given):
+./target/release/rustllm run -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --max-ram 600 -p "..." -n 32
 # Stop handling: --stop "User:" --stop-token 151645 --kv-cache q8_0 -c 2048
 
 # Tools
@@ -84,6 +91,25 @@ Release profile: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
 `strip = true`, `panic = "abort"` (workspace `Cargo.toml`).
 
 ## Implementation summary by phase
+
+### Upgrade Phase 1 — Static `Backend` trait + live memory-budget planner
+- **Static-dispatch `Backend` trait** (`core::backend`): `matmul_quant`,
+  `rmsnorm`, `rope`, `attention_gqa`, `swiglu`, `softmax`, `add_residual`,
+  `copy_kv`. `Engine<'m, B: Backend = CpuBackend>` monomorphizes the CPU path
+  (`Engine::new` unchanged, zero vtable/boxing); GPU backends can plug in via
+  `Engine::new_with_backend` in Phase 5.
+- **Live Memory-Budget Planner** (`core::budget`, `rustllm plan`): queries live
+  available RAM (`/proc/meminfo` on Linux/Android, `GlobalMemoryStatusEx` on
+  Windows, `sysctl`/`vm_stat` on macOS), reserves configurable OS headroom
+  (default max(15%, 512 MiB)), and computes exact memory for: weight layout
+  (`sidecar` valid `.rustllm-pack` > `in-memory repack` > `zero-copy mmap`),
+  KV dtype (`F16` preferred, outlier-robust `Q8_0` fallback) and maximum safe
+  context length, pinned GPU layer prefix from VRAM budget (planning
+  projection until Phase 5 GPU backends), and MoE hot-expert cache capacity
+  (metadata-driven, consumed in Phase 3).
+- CLI flags: `--max-ram <MB>`, `--max-vram <MB>`, `--gpu-layers auto|off|N`
+  (plan; `run` auto-applies the planned KV dtype/context/repack when any
+  memory flag is set and rejects over-budget requests before loading).
 
 ### Phase 1 — Zero-copy GGUF v3 loader (`core::gguf`, `core::config`, `core::model`)
 - Bounds-checked GGUF v3 parser over `memmap2`; metadata KVs are validated and
@@ -388,7 +414,8 @@ and history penalties), tokenizer pre-tokenizers/Unicode/round-trips + heap-BPE
 equivalence, real-model tokenizer oracle tests (Qwen2.5, optional SmolLM2 /
 Llama-3.2), zero-allocation decode proof (including penalized sampling),
 prefill-vs-decode attention parity, offline pack-sidecar round-trip/fallback,
-and CLI stop-stream tests.
+memory-planner budget/layout/GPU-projection/MoE-capacity tests, and CLI
+stop-stream tests.
 
 ## Supported models / limitations
 
@@ -436,6 +463,10 @@ and open gaps with next steps). Highlights:
   tokens once for repetition, frequency per occurrence); typical/XTC/DRY and
   grammar constraints are not implemented. Chat templates are built-in
   ChatML/Llama-3 formatting (no Jinja evaluator).
+- Upgrade Phase 1 memory probes for Windows (`GlobalMemoryStatusEx`) and macOS
+  (`sysctl`/`vm_stat`) are implemented behind `cfg` but only the Linux/Android
+  `/proc/meminfo` path has been executed on real hardware here; GPU layer
+  pinning in `rustllm plan` is a projection until the GPU backend crates land.
 - `tools/llama_dump.cpp` (intermediate tensor dumper via ggml eval callback) is
   included for debugging parity layer by layer.
 

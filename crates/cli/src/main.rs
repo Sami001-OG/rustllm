@@ -1,10 +1,11 @@
-//! `rustllm` streaming CLI: run, inspect, tokenize, logits.
+//! `rustllm` streaming CLI: run, inspect, plan, tokenize, logits, pack.
 
 mod stream;
 
 use rustllm_core::{
-    sample_token_with_history, default_threads, AlignmentPolicy, Engine, EngineConfig, GgufFile,
-    KvCacheDtype, Model, RepackMode, Rng, SampleParams, SamplingScratch,
+    budget::{BudgetConfig, GpuLayersMode, MemoryPlan, PlannedRepack},
+    plan_model_path, sample_token_with_history, default_threads, AlignmentPolicy, Engine,
+    EngineConfig, GgufFile, KvCacheDtype, Model, RepackMode, Rng, SampleParams, SamplingScratch,
 };
 use rustllm_kernels::{KernelBackend, RopeLayout};
 use rustllm_tokenizer::Tokenizer;
@@ -23,6 +24,7 @@ USAGE:
   rustllm tokenize  -m MODEL [-p PROMPT] [--ids-only] [--no-special]
   rustllm logits    -m MODEL (-p PROMPT | --tokens 1,2,3) -o FILE [options]
   rustllm pack      -m MODEL [-o SIDECAR]  Build offline packed-weight sidecar
+  rustllm plan      -m MODEL [-c N] [--max-ram MB] [--max-vram MB] [--gpu-layers auto|N]
 
 COMMON OPTIONS:
   -m, --model PATH        GGUF v3 model path (required)
@@ -35,6 +37,9 @@ COMMON OPTIONS:
       --prefill-batch N   Max tokens per prefill chunk (default 32)
       --strict-align      Require 64-byte alignment of data section + tensors
       --no-repack         Keep Q4_K weights zero-copy (disable load-time repacking)
+      --max-ram MB        Cap usable CPU memory budget (MiB); run/plan auto-layout
+      --max-vram MB       Cap/assume usable GPU VRAM budget (MiB; planning or GPU backend)
+      --gpu-layers MODE   auto (default), off, or N leading layers to pin on GPU
       --chat              Wrap prompt in the model's chat template (ChatML/Llama-3)
       --system TEXT       System prompt for --chat
       --no-special        Do not parse special tokens in the prompt
@@ -75,6 +80,7 @@ enum Cmd {
     Tokenize,
     Logits,
     Pack,
+    Plan,
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +116,10 @@ struct Args {
     ids_only: bool,
     strict_align: bool,
     no_repack: bool,
+    max_ram_mb: Option<u64>,
+    max_vram_mb: Option<u64>,
+    gpu_layers: GpuLayersMode,
+    auto_memory: bool,
     rope_layout: Option<RopeLayout>,
 }
 
@@ -147,6 +157,10 @@ impl Default for Args {
             ids_only: false,
             strict_align: false,
             no_repack: false,
+            max_ram_mb: None,
+            max_vram_mb: None,
+            gpu_layers: GpuLayersMode::Auto,
+            auto_memory: false,
             rope_layout: None,
         }
     }
@@ -212,6 +226,10 @@ fn parse_args() -> Result<Option<Args>, String> {
         "pack" => {
             raw.remove(0);
             Cmd::Pack
+        }
+        "plan" => {
+            raw.remove(0);
+            Cmd::Plan
         }
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
@@ -333,6 +351,30 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--ids-only" => a.ids_only = true,
             "--strict-align" | "--require-64" => a.strict_align = true,
             "--no-repack" => a.no_repack = true,
+            "--max-ram" => {
+                let mb: u64 = next(&raw, &mut i, &cur)?
+                    .parse()
+                    .map_err(|_| "invalid --max-ram value (MiB)".to_string())?;
+                if mb == 0 {
+                    return Err("--max-ram must be greater than zero".into());
+                }
+                a.max_ram_mb = Some(mb);
+                a.auto_memory = true;
+            }
+            "--max-vram" => {
+                let mb: u64 = next(&raw, &mut i, &cur)?
+                    .parse()
+                    .map_err(|_| "invalid --max-vram value (MiB)".to_string())?;
+                if mb == 0 {
+                    return Err("--max-vram must be greater than zero".into());
+                }
+                a.max_vram_mb = Some(mb);
+                a.auto_memory = true;
+            }
+            "--gpu-layers" => {
+                a.gpu_layers = next(&raw, &mut i, &cur)?.parse()?;
+                a.auto_memory = true;
+            }
             "--rope-layout" => {
                 a.rope_layout = match next(&raw, &mut i, &cur)?.as_str() {
                     "auto" => None,
@@ -392,6 +434,18 @@ impl Args {
             threads: self.threads,
             prefill_batch: self.prefill_batch,
             rope_layout_override: self.rope_layout,
+        }
+    }
+
+    fn memory_budget(&self) -> BudgetConfig {
+        BudgetConfig {
+            requested_ctx: self.ctx_size,
+            prefill_batch: self.prefill_batch,
+            max_ram_bytes: self.max_ram_mb.map(|m| m.saturating_mul(1024 * 1024)),
+            max_vram_bytes: self.max_vram_mb.map(|m| m.saturating_mul(1024 * 1024)),
+            gpu_layers: self.gpu_layers,
+            repack_allowed: !self.no_repack,
+            ..Default::default()
         }
     }
 }
@@ -594,8 +648,34 @@ fn cmd_logits(a: &Args) -> Result<(), String> {
 }
 
 fn cmd_run(a: &Args) -> Result<(), String> {
+    let plan = if a.auto_memory {
+        let p = plan_model_path(a.model()?, a.alignment(), &a.memory_budget())
+            .map_err(|e| e.to_string())?;
+        if a.stats {
+            print_memory_plan(&p, a.model()?);
+        }
+        if !p.fits_cpu {
+            return Err(format!(
+                "model does not fit the CPU memory budget (planned {:.1} MiB > usable {:.1} MiB); run `rustllm plan` for details",
+                p.planned_cpu_bytes as f64 / (1024.0 * 1024.0),
+                p.usable_cpu_budget_bytes as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        Some(p)
+    } else {
+        None
+    };
+    let repack = if a.no_repack {
+        RepackMode::Off
+    } else if let Some(p) = &plan {
+        match p.repack {
+            PlannedRepack::Off => RepackMode::Off,
+            PlannedRepack::Sidecar | PlannedRepack::InMemory => RepackMode::Auto,
+        }
+    } else {
+        RepackMode::Auto
+    };
     let load_start = Instant::now();
-    let repack = if a.no_repack { RepackMode::Off } else { RepackMode::Auto };
     let model = Model::load_with_repack(a.model()?, a.alignment(), repack).map_err(|e| e.to_string())?;
     let tok = Tokenizer::from_gguf(model.gguf()).map_err(|e| e.to_string())?;
     let model_name = model.gguf().get_str_opt("general.name").unwrap_or("").to_string();
@@ -609,7 +689,12 @@ fn cmd_run(a: &Args) -> Result<(), String> {
     }
     let load_elapsed = load_start.elapsed();
 
-    let mut engine = Engine::new(&model, a.engine_config()).map_err(|e| e.to_string())?;
+    let mut engine_cfg = a.engine_config();
+    if let Some(p) = &plan {
+        engine_cfg.max_seq = p.planned_ctx.max(1);
+        engine_cfg.kv_dtype = p.kv_dtype;
+    }
+    let mut engine = Engine::new(&model, engine_cfg).map_err(|e| e.to_string())?;
     let vocab = tok.vocab_size();
     let mut logits = vec![0.0f32; vocab];
     let mut sample_scratch = SamplingScratch::try_new(vocab).map_err(|e| e.to_string())?;
@@ -744,6 +829,104 @@ fn cmd_run(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn print_memory_plan(p: &MemoryPlan, model_path: &str) {
+    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+    println!("Memory plan for {model_path}");
+    println!(
+        "  system RAM:       {:.1} MiB total, {:.1} MiB available ({})",
+        mib(p.system_ram_total_bytes),
+        mib(p.system_ram_available_bytes),
+        p.memory_source
+    );
+    println!(
+        "  safety reserve:   {:.1} MiB; usable CPU budget {:.1} MiB",
+        mib(p.safety_reserve_bytes),
+        mib(p.usable_cpu_budget_bytes)
+    );
+    println!(
+        "  model tensors:    {:.1} MiB ({} packable tensors: raw {:.1} MiB, packed {:.1} MiB)",
+        mib(p.model_tensor_bytes),
+        p.packed_tensors,
+        mib(p.packed_raw_bytes),
+        mib(p.packed_bytes)
+    );
+    println!(
+        "  weight layout:    {} (offline sidecar: {}{})",
+        p.repack,
+        if p.sidecar_valid { "valid" } else { "not found" },
+        if p.sidecar_valid {
+            format!(", {:.1} MiB file", mib(p.sidecar_file_bytes))
+        } else {
+            String::new()
+        }
+    );
+    println!(
+        "    peak resident weights: {:.1} MiB",
+        mib(p.weights_peak_bytes)
+    );
+    println!(
+        "  KV cache:         {:?} x {} ctx = {:.1} MiB ({} bytes/token; requested {}{})",
+        p.kv_dtype,
+        p.planned_ctx,
+        mib(p.kv_cache_bytes),
+        p.kv_bytes_per_token,
+        p.requested_ctx,
+        if p.ctx_reduced { ", reduced" } else { "" }
+    );
+    println!(
+        "  scratch:          {:.1} MiB; runtime overhead {:.1} MiB",
+        mib(p.scratch_bytes),
+        mib(p.runtime_overhead_bytes)
+    );
+    println!(
+        "  planned CPU peak: {:.1} MiB / {:.1} MiB usable -> {}",
+        mib(p.planned_cpu_bytes),
+        mib(p.usable_cpu_budget_bytes),
+        if p.fits_cpu { "FITS" } else { "DOES NOT FIT" }
+    );
+    if p.gpu_planned {
+        println!(
+            "  GPU:              {} (requested {}); usable VRAM {:.1} MiB; pinned {}/{} layers = weights {:.1} MiB + KV {:.1} MiB = {:.1} MiB",
+            if p.gpu_backend_active { "active" } else { "planning projection (no GPU backend compiled)" },
+            p.gpu_layers_requested,
+            mib(p.gpu_usable_vram_bytes),
+            p.gpu_layers_pinned,
+            p.gpu_layers_total,
+            mib(p.gpu_weights_bytes),
+            mib(p.gpu_kv_bytes),
+            mib(p.gpu_layer_bytes_total)
+        );
+    } else {
+        println!(
+            "  GPU:              no active GPU backend / VRAM budget; pinned 0/{} layers (CPU-only build)",
+            p.gpu_layers_total
+        );
+    }
+    if let Some(m) = &p.moe {
+        println!(
+            "  MoE hot cache:    {} experts/layer, {} used/token, {} total expert slots, {:.2} MiB/expert -> {} hot slots ({:.1} MiB)",
+            m.experts_per_layer,
+            m.experts_used_per_token,
+            m.expert_instances_total,
+            mib(m.bytes_per_expert),
+            m.hot_cache_experts,
+            mib(m.hot_cache_bytes)
+        );
+    } else {
+        println!("  MoE hot cache:    dense model (none)");
+    }
+    for w in &p.warnings {
+        println!("  warning: {w}");
+    }
+}
+
+fn cmd_plan(a: &Args) -> Result<(), String> {
+    let model = a.model()?;
+    let plan = plan_model_path(model, a.alignment(), &a.memory_budget()).map_err(|e| e.to_string())?;
+    print_memory_plan(&plan, model);
+    Ok(())
+}
+
 fn cmd_pack(a: &Args) -> Result<(), String> {
     let model = a.model()?;
     let out = match &a.output {
@@ -776,6 +959,7 @@ fn real_main() -> Result<(), String> {
         Cmd::Tokenize => cmd_tokenize(&a),
         Cmd::Logits => cmd_logits(&a),
         Cmd::Pack => cmd_pack(&a),
+        Cmd::Plan => cmd_plan(&a),
     }
 }
 
