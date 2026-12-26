@@ -1,0 +1,143 @@
+{
+  "device": "MT6785V/CD (Cortex-A76/A55, 2 performance cores used), Android/Termux, 5.6 GiB RAM",
+  "flags": "--no-repack --temp 0 -t 2 -c 512 --stats",
+  "models": {
+    "Qwen2.5-0.5B-Instruct-Q4_K_M": "local (380 MB)",
+    "SmolLM2-135M-Instruct-Q4_K_M": "transient for tests/benchmarks, deleted afterwards",
+    "SmolLM2-360M-Instruct-Q4_K_M": "transient for benchmarks, deleted afterwards"
+  },
+  "results": [
+    {
+      "target": "Qwen2.5-0.5B-Instruct Q4_K_M",
+      "prompt": "The capital of France is Paris. The capital of France is Paris. The capital of France is Paris. The capital of France is",
+      "n_predict": 48,
+      "baseline_decode_tok_s": [
+        17.7,
+        13.5
+      ],
+      "ngram_decode_tok_s": [
+        31.0,
+        28.9
+      ],
+      "ngram_stats": {
+        "drafted": 40,
+        "accepted": 40,
+        "ratio": 1.0,
+        "mean_accepted_per_step": 5.0,
+        "target_steps": 8,
+        "emitted": 48,
+        "target_step_speedup": 6.0
+      },
+      "outputs_identical": true,
+      "vmhwm_mib": {
+        "baseline": [
+          392.7,
+          391.9
+        ],
+        "ngram": [
+          396.3,
+          396.6
+        ]
+      }
+    },
+    {
+      "target": "Qwen2.5-0.5B-Instruct Q4_K_M",
+      "draft": "Qwen2.5-0.5B-Instruct Q4_K_M (self)",
+      "prompt": "The capital of France is",
+      "n_predict": 24,
+      "baseline_decode_tok_s": [
+        13.3
+      ],
+      "draft_decode_tok_s": [
+        4.5
+      ],
+      "draft_stats": {
+        "drafted": 20,
+        "accepted": 20,
+        "ratio": 1.0,
+        "mean_accepted_per_step": 5.0,
+        "target_steps": 4,
+        "emitted": 24,
+        "target_step_speedup": 6.0
+      },
+      "outputs_identical": true,
+      "vmhwm_mib": {
+        "baseline": 390.1,
+        "draft": 783.4
+      }
+    },
+    {
+      "target": "SmolLM2-360M-Instruct Q4_K_M",
+      "prompt": "The capital of France is Paris. The capital of France is Paris. The capital of France is Paris. The capital of France is",
+      "n_predict": 48,
+      "baseline_decode_tok_s": [
+        16.8,
+        16.8
+      ],
+      "ngram_decode_tok_s": [
+        17.5,
+        17.3
+      ],
+      "ngram_stats": {
+        "drafted": 15,
+        "accepted": 8,
+        "ratio": 0.533,
+        "mean_accepted_per_step": 0.2,
+        "target_steps": 40,
+        "emitted": 48,
+        "target_step_speedup": 1.2
+      },
+      "outputs_identical": true,
+      "vmhwm_mib": {
+        "baseline": [
+          269.0,
+          268.1
+        ],
+        "ngram": [
+          270.3,
+          271.0
+        ]
+      }
+    },
+    {
+      "target": "SmolLM2-360M-Instruct Q4_K_M",
+      "draft": "SmolLM2-135M-Instruct Q4_K_M",
+      "prompt": "The capital of France is",
+      "n_predict": 24,
+      "baseline_decode_tok_s": [
+        17.2,
+        16.8
+      ],
+      "draft_decode_tok_s": [
+        5.3,
+        5.6
+      ],
+      "draft_stats": {
+        "drafted": 27,
+        "accepted": 17,
+        "ratio": 0.63,
+        "mean_accepted_per_step": 2.12,
+        "target_steps": 8,
+        "emitted": 24,
+        "target_step_speedup": 3.0
+      },
+      "outputs_identical": true,
+      "vmhwm_mib": {
+        "baseline": [
+          267.0,
+          267.2
+        ],
+        "draft": [
+          372.2,
+          372.6
+        ]
+      }
+    }
+  ],
+  "tests": {
+    "speculative": "6 passed (dense/KV rollback/stochastic/greedy-with-penalties + conditional real model draft/ngram greedy parity F16+Q8_0)",
+    "speculative_zero_alloc": "1 passed (0 allocations)",
+    "qwen_cli_parity": "F16 and Q8_0 draft+ngram greedy outputs identical to target-only",
+    "smollm2_cli_parity": "F16 draft+ngram greedy outputs identical to target-only"
+  }
+}

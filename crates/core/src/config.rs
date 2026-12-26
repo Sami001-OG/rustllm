@@ -170,12 +170,12 @@ impl ModelConfig {
         if n_layers == 0 || n_embd == 0 || n_ffn == 0 || n_head == 0 || n_head_kv == 0 {
             return Err(CoreError::Config("zero-valued model dimension".into()));
         }
-        if n_head % n_head_kv != 0 {
+        if !n_head.is_multiple_of(n_head_kv) {
             return Err(CoreError::Config(format!(
                 "n_head ({n_head}) must be divisible by n_head_kv ({n_head_kv})"
             )));
         }
-        if n_embd % n_head != 0 {
+        if !n_embd.is_multiple_of(n_head) {
             return Err(CoreError::Config(format!(
                 "n_embd ({n_embd}) must be divisible by n_head ({n_head})"
             )));
@@ -551,7 +551,7 @@ impl ModelConfig {
                     "expert_group_count requires expert_count > 0".into(),
                 ));
             }
-            if n_expert % n_expert_groups != 0 {
+            if !n_expert.is_multiple_of(n_expert_groups) {
                 return Err(CoreError::Config(format!(
                     "expert_count {n_expert} is not divisible by expert_group_count {n_expert_groups}"
                 )));
@@ -629,7 +629,7 @@ impl ModelConfig {
         let kv = self.kv_dim;
         let ffn = self.n_ffn;
         let v = self.n_vocab;
-        let bytes_f32 = (b * (3 * emb + 2 * q + 2 * kv + 2 * ffn + 2) + 2 * max_seq * self.head_dim + max_seq + v + v) * 4;
-        bytes_f32
+
+        (b * (3 * emb + 2 * q + 2 * kv + 2 * ffn + 2) + 2 * max_seq * self.head_dim + max_seq + v + v) * 4
     }
 }

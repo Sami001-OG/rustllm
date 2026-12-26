@@ -71,6 +71,13 @@ cargo build --release
 # Offline packed sidecar (built once, auto-mmapped at load → low RSS + fast decode):
 ./target/release/rustllm pack -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 # Low-memory KV cache: --kv-cache q8_0 (per-channel K groups + per-token V, >0.999 canonical cosine)
+# Lossless speculative decoding (greedy --temp 0 stays 100% token-identical):
+#   Mode B zero-RAM n-gram self-speculation (great for repeated/copied spans):
+./target/release/rustllm run -m MODEL -p "..." --temp 0 --speculate-ngram --ngram-size 3 --ngram-max-draft 5 --stats
+#   Mode A draft model (same tokenizer/vocab; --draft-k auto adapts 1..8 from acceptance EMA):
+./target/release/rustllm run -m MODEL --draft-model DRAFT.gguf --draft-k auto --stats
+#   Plan target + draft RAM (weights, KV, scratch, runtime overhead) before running:
+./target/release/rustllm plan -m MODEL --draft-model DRAFT.gguf
 # Memory layout before running (live RAM, safety headroom, repack/KV/context/GPU/MoE plan):
 ./target/release/rustllm plan -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 ./target/release/rustllm plan -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --max-ram 600 --max-vram 2048 --gpu-layers auto
@@ -100,7 +107,9 @@ cargo build --release
 ```
 
 Release profile: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
-`strip = true`, `panic = "abort"` (workspace `Cargo.toml`).
+`strip = true`, `panic = "abort"` (workspace `Cargo.toml`); `.cargo/config.toml`
+also disables unwind tables and drops the build ID for Android/Linux targets
+to help keep the default stripped CPU binary < 1,000,000 bytes.
 
 ## Implementation summary by phase
 
@@ -237,6 +246,89 @@ Release profile: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
   0.999** with matching argmax; router-zero fixtures verify exact cache
   statistics and grouped-prefill behavior; metadata array/gating/group-routing
   parsing is covered.
+
+### Upgrade Phase 4 — Lossless speculative decoding, x86 MoE throughput, binary-size recovery
+- **Zero-allocation KV rollback** (`core::kv_cache`, `core::engine`):
+  `KvCache::{len, reset, truncate, dequantize_k_prefix_q8}` and
+  `Engine::{truncate, verify_tokens}`. F16 truncation is exact and O(1). Q8_0
+  keeps the outlier-robust per-channel K quantization in 32-token groups and
+  adds a pre-allocated f32 K rollback ring (`min(max_seq, 64)` recent positions
+  per head) so truncating inside an incomplete group recomputes the exact
+  prefix scales/codes without allocation; group-aligned truncation is exact at
+  any distance, and a partial-group rollback beyond the ring horizon returns an
+  explicit error instead of silently losing precision. `verify_tokens` adds
+  all-token logits and prefix-exact Q8 K attention (`dequantize_k_prefix_q8`)
+  for batched verification without future draft tokens influencing earlier
+  group scales. Covered by `truncate_restores_exact_f16_and_q8_kv_across_groups`
+  and `engine_kv_rollback_logits_exact_f16_and_q8` (exact logits after crossing
+  a 32-token Q8_0 group boundary).
+- **Mode B — zero-RAM n-gram self-speculation** (`core::speculative::NgramIndex`,
+  CLI `--speculate-ngram`, `--ngram-size N` default 3, `--ngram-max-draft N`
+  default 5, 1..8): pre-allocated token ring + open-addressed hash index
+  (`NgramIndex::try_new`); no token hash-map allocations or KV-cache draft cost.
+  Deterministic proposals are verified as point-mass delta proposals with exact
+  Leviathan/Chen stochastic acceptance when `--temp > 0`.
+- **Mode A — draft-model speculative decoding** (`--draft-model PATH`,
+  `--draft-k auto|1..8`): validates shared vocabulary/tokenizer via
+  `Tokenizer::compatible_with`; greedy verification uses precomputed target
+  logits, stochastic verification uses exact draft/target distributions, `p/q`
+  rejection sampling and max(0, p-q) residual sampling in pre-allocated
+  scratch (`SamplingScratch`, `p_buf`, `res_buf`, `q_all`). Adaptive K uses an
+  acceptance EMA. Target and draft KV caches roll back synchronously after each
+  step; all buffers are pre-allocated so `speculative_zero_alloc.rs` proves
+  **0 heap allocations** across drafting, batched verification, forced
+  rejection, rollback and stochastic sampling.
+- **Planner integration**: `plan_model_path_with_draft` adds the draft model's
+  weights, KV cache, scratch and runtime overhead at the planned context to
+  `MemoryPlan::planned_cpu_bytes`, with a warning when the combined plan
+  exceeds the CPU budget; `rustllm plan --draft-model DRAFT.gguf` prints the
+  included draft bytes.
+- **Exact batched verification**: `Engine::verify_tokens` runs one batched
+  forward over the K draft tokens using an exact per-token path for packed
+  weights and prefix-exact Q8 K attention, so greedy verification logits match
+  sequential target decoding bit-for-bit (NEON dot kernels were also aligned to
+  single-accumulator reduction order). Greedy CLI outputs are byte-identical to
+  target-only decoding on Qwen2.5-0.5B (F16 and Q8_0 KV), transient
+  SmolLM2-135M and synthetic Qwen2-MoE-target/dense-draft fixtures, including
+  greedy with history penalties (`verify_greedy_penalized_step`).
+- **Stats**: `--stats` prints `mode`, `drafted`, `accepted`, `ratio`,
+  `mean_accepted_per_step`, `target_steps`, `emitted`,
+  `target_step_speedup` and `decode_tok_s`.
+- **x86_64 MoE throughput without extra RSS** (`kernels::x86`): raw zero-copy
+  AVX2+FMA and AVX-512F/BW (no VNNI requirement) Q4_K/Q6_K/Q5_0/Q8_0 kernels
+  operate directly on mmap GGUF rows with adaptive runtime dispatch
+  (AVX-512F/BW -> AVX2+FMA -> portable), including weight-stationary 4-token
+  GEMM tiles for prefill/verification. Cross-expert MoE decode now uses one
+  outer `Backend::parallel_for` dispatch across active experts (`Backend: Sync`,
+  `matmul_quant_serial`, per-worker pre-allocated `Scratch`/`QuantScratch` with
+  no nested pool barriers), with cache admission after the barrier and no extra
+  RSS. Synthetic Qwen2-MoE parallel-vs-serial decode parity passes for F16/Q8_0
+  (max_abs < 1e-4, cosine >= 0.9999); x86 raw kernels have an x86-only parity
+  test (`x86_raw_avx2_avx512_gemv_gemm_parity`). The x86_64 runtime path is
+  compile/clippy-verified here on an AArch64 phone; native x86 hardware results
+  from the previous pass remain in `bench/results/olmoe_*` and should be
+  refreshed with the new kernel on an x86_64 host (see `GAPS.md`).
+- **Binary size recovery**: `.cargo/config.toml` disables unwind tables
+  (`panic = "abort"` release) and drops the build ID for Android/Linux targets; non-generic `EngineParts` /
+  `build_engine_parts` / validation helpers, shared sampler selection/sort
+  helpers, compact argument/error helpers and removed unused wrappers keep the
+  default stripped CPU `rustllm` binary well under 1,000,000 bytes:
+  **AArch64 899,672 bytes** and **x86_64 musl
+  cross build 808,648 bytes** (built with `-Z build-std=std
+  -Z build-std-features=panic-unwind`, which also avoids unused std backtrace
+  symbolization in the static musl binary; native x86_64 default gnu builds
+  remain <1 MB).
+- **Benchmarks** (`bench/results/speculative.md`, `.json`): on the AArch64
+  phone Qwen2.5-0.5B repetition prompt n-gram speculation reached **1.92x**
+  median wall-clock decode (29.95 vs 15.6 tok/s, 6.00x target-step reduction,
+  100% acceptance, identical output, ~396 MiB VmHWM); SmolLM2-360M repetition
+  gave modest ~3% (1.20x target-step, 53% acceptance). Draft-model mode was
+  validated with Qwen self-draft and transient SmolLM2-360M target +
+  SmolLM2-135M draft: exact greedy parity and 3.00x–6.00x target-step
+  reduction, but wall-clock decode is slower on this ARM64 phone because batch
+  verification still evaluates K tokens through per-token compute (see
+  `GAPS.md` open performance row); the x86 raw 4-token GEMM is intended to
+  close that gap for zero-copy K-quants on x86.
 
 ### Phase 1 — Zero-copy GGUF v3 loader (`core::gguf`, `core::config`, `core::model`)
 - Bounds-checked GGUF v3 parser over `memmap2`; metadata KVs are validated and
@@ -556,12 +648,28 @@ renormalization and OLMoE full-projection QK-norm (Auto/Scalar/F32 reference),
 group-limited routing, deterministic router-hot-cache hit/miss/eviction/
 streaming/prefetch statistics, zero-allocation MoE prefill/decode/sampling in
 cached and streaming modes, metadata array/gating/group-routing parsing,
-memory-planner budget/layout/GPU-projection/MoE-capacity tests, and CLI
-stop-stream tests. All suites were executed natively on x86_64 Linux (AVX2
-runtime paths active; AVX-512 VNNI requires VNNI hardware not present on this
-host): 85 tests pass, `rustllm` = 939,760 bytes (0.940 MB < 1 MB).
-`bench/verify_olmoe.py` + `bench/bench_olmoe.py` provide the real-model OLMoE
-parity/benchmark scripts and were run end-to-end on this x86_64 host.
+memory-planner budget/layout/GPU-projection/MoE-capacity/draft-model tests,
+and CLI stop-stream tests. Speculative coverage adds: KV `truncate` exactness
+across F16 and Q8_0 32-token group boundaries (`kv_cache` unit test +
+engine-level exact logits), synthetic dense and Qwen2-MoE-target/dense-draft
+greedy parity for F16/Q8_0 KV, n-gram and draft-model greedy parity (including
+history-penalized greedy), stochastic
+verification chi-squared/TVD distribution test (30k trials, TVD < 0.015,
+chi2 < 35), `speculative_zero_alloc` (0 allocations across draft, verify,
+forced rejection, rollback and stochastic sampling), `moe_zero_alloc` with
+1 and 2 threads, MoE parallel-decode parity (`parallel_decode_experts_matches_sequential_threads`),
+and conditional real-model greedy parity on Qwen2.5-0.5B and transient
+SmolLM2-135M. On this AArch64 phone **95 tests pass** in
+`cargo test --workspace --release`, clippy is clean for host and x86_64 targets,
+and the default stripped CPU binary is **899,672 bytes**
+(< 1,000,000). The x86_64-unknown-linux-musl cross build (with
+`-Z build-std=std -Z build-std-features=panic-unwind`) is
+**808,648 bytes** (< 1,000,000). Real-model speculative benchmarks
+and exact parity checks are recorded in `bench/results/speculative.md` /
+`.json`. Earlier native x86_64 Linux verification (85 tests, 939,760-byte
+binary before Phase 4 additions, real OLMoE parity/benchmark) remains under
+`bench/results/olmoe_*`; see `GAPS.md` for the honest x86 runtime/benchmark
+status of the new raw kernels.
 
 ## Supported models / limitations
 
@@ -579,6 +687,17 @@ and open gaps with next steps). Highlights:
   specific attention variants beyond GQA + RoPE. RoPE scaling: none, linear,
   YaRN (factor/orig-ctx/beta/ext/attn factors), and Llama-3 smooth scaling via
   `rope_freqs.weight`.
+- Lossless speculative decoding: n-gram self-speculation (`--speculate-ngram`,
+  zero extra model RAM, pre-allocated ring/index) and draft-model speculation
+  (`--draft-model`, `--draft-k auto|1..8`, requires compatible tokenizer/vocab,
+  plan accounts for draft RAM). Greedy `--temp 0` output is bit-identical to
+  target-only decoding; stochastic (`--temp > 0`) uses exact Leviathan/Chen
+  rejection sampling. Measured on the AArch64 phone, n-gram mode speeds up
+  repetitive Qwen2.5-0.5B decode ~1.9x; draft-model mode is lossless and reaches
+  3.00x–6.00x target-step reduction but is wall-clock slower on ARM64 because
+  K-token verification still uses per-token compute on this target (x86 zero-copy
+  raw Q4_K/Q6_K/Q5_0/Q8_0 kernels add weight-stationary 4-token GEMM for x86).
+  See `bench/results/speculative.md` and `GAPS.md`.
 - GGUF v3 only. Runnable weight types: F32, F16, Q4_0, Q4_1, Q5_0, Q5_1,
   Q8_0, Q4_K, Q5_K, Q6_K, TQ1_0, TQ2_0, Q2_K, Q3_K, IQ4_XS, BF16, Q8_K.
   Q2_K/Q3_K/IQ4_XS/BF16/Q8_K execute through a sequential dequantize-row +

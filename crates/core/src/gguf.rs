@@ -622,7 +622,7 @@ impl GgufFile {
         let info = view.info();
         let off = info.abs_offset;
         let len = info.byte_len;
-        if len == 0 || off.checked_add(len).map_or(true, |e| e > self.mmap.len()) {
+        if len == 0 || off.checked_add(len).is_none_or(|e| e > self.mmap.len()) {
             return Ok(());
         }
         // SAFETY: read-only file-backed mapping; DONTNEED discards resident
@@ -938,7 +938,7 @@ impl<'a> TensorView<'a> {
     pub fn as_slice<T: Pod>(&self) -> Result<&'a [T], TensorError> {
         let data = self.data();
         let size = core::mem::size_of::<T>();
-        if size == 0 || data.len() % size != 0 {
+        if size == 0 || !data.len().is_multiple_of(size) {
             return Err(TensorError::LengthMismatch {
                 tensor: self.info.name.clone(),
                 bytes: data.len(),
@@ -946,7 +946,7 @@ impl<'a> TensorView<'a> {
             });
         }
         let addr = data.as_ptr() as usize;
-        if addr % core::mem::align_of::<T>() != 0 {
+        if !addr.is_multiple_of(core::mem::align_of::<T>()) {
             return Err(TensorError::Alignment {
                 tensor: self.info.name.clone(),
                 address: addr,

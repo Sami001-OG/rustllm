@@ -361,7 +361,7 @@ impl TensorType {
     pub fn row_bytes(self, cols: usize) -> Option<usize> {
         let be = self.block_elems()?;
         let bb = self.block_bytes()?;
-        if cols % be != 0 {
+        if !cols.is_multiple_of(be) {
             return None;
         }
         Some((cols / be) * bb)

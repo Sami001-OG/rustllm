@@ -1,12 +1,30 @@
+#![allow(
+    clippy::needless_range_loop,
+    clippy::field_reassign_with_default,
+    clippy::vec_init_then_push,
+    clippy::manual_clamp,
+    clippy::len_without_is_empty,
+    clippy::manual_checked_ops,
+    clippy::manual_memcpy,
+    clippy::large_enum_variant,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::if_same_then_else,
+    clippy::too_many_arguments,
+    clippy::unnecessary_cast
+)]
 //! `rustllm` streaming CLI: run, inspect, plan, tokenize, logits, pack.
 
 mod stream;
 
 use rustllm_core::{
     budget::{BudgetConfig, GpuLayersMode, MemoryPlan, PlannedRepack},
-    plan_model_path, sample_token_with_history, default_threads, AlignmentPolicy, Engine,
-    EngineConfig, GgufFile, KvCacheDtype, Model, RepackMode, Rng, SampleParams, SamplingScratch,
-    DEFAULT_MOE_CACHE_BYTES,
+    argmax_logits, fill_sampling_distribution, plan_model_path, plan_model_path_with_draft,
+    sample_from_distribution,
+    sample_token_with_history, verify_draft_stochastic_step, verify_greedy_penalized_step,
+    verify_ngram_stochastic_step, default_threads, AlignmentPolicy, Engine, EngineConfig,
+    GgufFile, KvCacheDtype, Model, NgramIndex, RepackMode, Rng, SampleParams, SamplingScratch,
+    SpeculativeStats, DEFAULT_MOE_CACHE_BYTES,
 };
 use rustllm_kernels::{KernelBackend, RopeLayout};
 use rustllm_tokenizer::Tokenizer;
@@ -42,6 +60,11 @@ COMMON OPTIONS:
       --max-vram MB       Cap/assume usable GPU VRAM budget (MiB; planning or GPU backend)
       --gpu-layers MODE   auto (default), off, or N leading layers to pin on GPU
       --moe-cache-mb MB   MoE hot-expert cache budget (default 64 MiB; 0 = stream)
+      --draft-model PATH  Draft model for lossless speculative decoding
+      --draft-k MODE      Draft tokens per step: auto (default) or 1..8
+      --speculate-ngram   Zero-RAM n-gram self-speculation (prompt lookup)
+      --ngram-size N      N-gram length for self-speculation (default 3)
+      --ngram-max-draft N Max n-gram draft tokens per step (default 5, 1..8)
       --chat              Wrap prompt in the model's chat template (ChatML/Llama-3)
       --system TEXT       System prompt for --chat
       --no-special        Do not parse special tokens in the prompt
@@ -124,6 +147,11 @@ struct Args {
     auto_memory: bool,
     rope_layout: Option<RopeLayout>,
     moe_cache_mb: Option<u64>,
+    draft_model: Option<String>,
+    draft_k: Option<usize>,
+    speculate_ngram: bool,
+    ngram_size: usize,
+    ngram_max_draft: usize,
 }
 
 impl Default for Args {
@@ -166,8 +194,18 @@ impl Default for Args {
             auto_memory: false,
             rope_layout: None,
             moe_cache_mb: None,
+            draft_model: None,
+            draft_k: None,
+            speculate_ngram: false,
+            ngram_size: 3,
+            ngram_max_draft: 5,
         }
     }
+}
+
+#[inline(never)]
+fn err_string<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
 }
 
 fn parse_backend(s: &str) -> Result<KernelBackend, String> {
@@ -203,6 +241,19 @@ fn unescape(s: &str) -> String {
         }
     }
     out
+}
+
+#[inline(never)]
+fn next_arg(raw: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    raw.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("option {flag} requires a value"))
+}
+
+#[inline(never)]
+fn parse_arg_val<T: std::str::FromStr>(s: &str, msg: &str) -> Result<T, String> {
+    s.parse::<T>().map_err(|_| msg.to_string())
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
@@ -252,12 +303,6 @@ fn parse_args() -> Result<Option<Args>, String> {
         ..Default::default()
     };
     let mut i = 0usize;
-    let next = |raw: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
-        *i += 1;
-        raw.get(*i)
-            .cloned()
-            .ok_or_else(|| format!("option {flag} requires a value"))
-    };
     while i < raw.len() {
         let cur = raw[i].clone();
         match cur.as_str() {
@@ -265,89 +310,61 @@ fn parse_args() -> Result<Option<Args>, String> {
                 print!("{USAGE}");
                 return Ok(None);
             }
-            "-m" | "--model" => a.model = Some(next(&raw, &mut i, &cur)?),
-            "-p" | "--prompt" => a.prompt = Some(next(&raw, &mut i, &cur)?),
-            "--prompt-file" => a.prompt_file = Some(next(&raw, &mut i, &cur)?),
-            "--tokens" => a.tokens = Some(next(&raw, &mut i, &cur)?),
-            "-o" | "--output" | "--logits-out" => a.output = Some(next(&raw, &mut i, &cur)?),
+            "-m" | "--model" => a.model = Some(next_arg(&raw, &mut i, &cur)?),
+            "-p" | "--prompt" => a.prompt = Some(next_arg(&raw, &mut i, &cur)?),
+            "--prompt-file" => a.prompt_file = Some(next_arg(&raw, &mut i, &cur)?),
+            "--tokens" => a.tokens = Some(next_arg(&raw, &mut i, &cur)?),
+            "-o" | "--output" | "--logits-out" => a.output = Some(next_arg(&raw, &mut i, &cur)?),
             "-n" | "--n-predict" | "--predict" => {
-                a.n_predict = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --n-predict value".to_string())?;
+                a.n_predict = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --n-predict value")?;
             }
             "-c" | "--ctx-size" => {
-                a.ctx_size = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --ctx-size value".to_string())?;
+                a.ctx_size = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --ctx-size value")?;
             }
             "-t" | "--threads" => {
-                a.threads = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --threads value".to_string())?;
+                a.threads = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --threads value")?;
             }
             "--kv-cache" => {
-                a.kv_cache = next(&raw, &mut i, &cur)?.parse()?;
+                a.kv_cache = next_arg(&raw, &mut i, &cur)?.parse()?;
             }
-            "--backend" => a.backend = parse_backend(&next(&raw, &mut i, &cur)?)?,
+            "--backend" => a.backend = parse_backend(&next_arg(&raw, &mut i, &cur)?)?,
             "--temp" | "--temperature" => {
-                a.temp = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --temp value".to_string())?;
+                a.temp = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --temp value")?;
             }
             "--top-k" => {
-                a.top_k = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --top-k value".to_string())?;
+                a.top_k = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --top-k value")?;
             }
             "--top-p" => {
-                a.top_p = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --top-p value".to_string())?;
+                a.top_p = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --top-p value")?;
             }
             "--min-p" => {
-                a.min_p = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --min-p value".to_string())?;
+                a.min_p = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --min-p value")?;
             }
             "--repeat-penalty" => {
-                a.repeat_penalty = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --repeat-penalty value".to_string())?;
+                a.repeat_penalty = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --repeat-penalty value")?;
             }
             "--repeat-last-n" => {
-                a.repeat_last_n = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --repeat-last-n value".to_string())?;
+                a.repeat_last_n = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --repeat-last-n value")?;
             }
             "--presence-penalty" => {
-                a.presence_penalty = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --presence-penalty value".to_string())?;
+                a.presence_penalty = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --presence-penalty value")?;
             }
             "--frequency-penalty" => {
-                a.frequency_penalty = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --frequency-penalty value".to_string())?;
+                a.frequency_penalty = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --frequency-penalty value")?;
             }
             "--seed" => {
-                a.seed = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --seed value".to_string())?;
+                a.seed = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --seed value")?;
             }
             "--prefill-batch" => {
-                a.prefill_batch = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --prefill-batch value".to_string())?;
+                a.prefill_batch = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --prefill-batch value")?;
             }
             "--chat" => a.chat = true,
             "--raw" => a.chat = false,
-            "--system" => a.system = Some(next(&raw, &mut i, &cur)?),
+            "--system" => a.system = Some(next_arg(&raw, &mut i, &cur)?),
             "--no-special" => a.parse_special = false,
-            "--stop" => a.stops.push(unescape(&next(&raw, &mut i, &cur)?)),
+            "--stop" => a.stops.push(unescape(&next_arg(&raw, &mut i, &cur)?)),
             "--stop-token" => {
-                let v: u32 = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --stop-token value".to_string())?;
+                let v: u32 = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --stop-token value")?;
                 a.stop_tokens.push(v);
             }
             "--stats" => a.stats = true,
@@ -356,9 +373,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--strict-align" | "--require-64" => a.strict_align = true,
             "--no-repack" => a.no_repack = true,
             "--max-ram" => {
-                let mb: u64 = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --max-ram value (MiB)".to_string())?;
+                let mb: u64 = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --max-ram value (MiB)")?;
                 if mb == 0 {
                     return Err("--max-ram must be greater than zero".into());
                 }
@@ -366,9 +381,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 a.auto_memory = true;
             }
             "--max-vram" => {
-                let mb: u64 = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --max-vram value (MiB)".to_string())?;
+                let mb: u64 = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --max-vram value (MiB)")?;
                 if mb == 0 {
                     return Err("--max-vram must be greater than zero".into());
                 }
@@ -376,17 +389,47 @@ fn parse_args() -> Result<Option<Args>, String> {
                 a.auto_memory = true;
             }
             "--gpu-layers" => {
-                a.gpu_layers = next(&raw, &mut i, &cur)?.parse()?;
+                a.gpu_layers = next_arg(&raw, &mut i, &cur)?.parse()?;
                 a.auto_memory = true;
             }
             "--moe-cache-mb" => {
-                let mb: u64 = next(&raw, &mut i, &cur)?
-                    .parse()
-                    .map_err(|_| "invalid --moe-cache-mb value (MiB)".to_string())?;
+                let mb: u64 = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --moe-cache-mb value (MiB)")?;
                 a.moe_cache_mb = Some(mb);
             }
+            "--draft-model" => {
+                a.draft_model = Some(next_arg(&raw, &mut i, &cur)?);
+            }
+            "--draft-k" => {
+                let v = next_arg(&raw, &mut i, &cur)?;
+                if v == "auto" {
+                    a.draft_k = None;
+                } else {
+                    let k: usize = parse_arg_val(&v, "invalid --draft-k value (auto or 1..8)")?;
+                    if !(1..=8).contains(&k) {
+                        return Err("--draft-k must be 1..8 or auto".into());
+                    }
+                    a.draft_k = Some(k);
+                }
+            }
+            "--speculate-ngram" => {
+                a.speculate_ngram = true;
+            }
+            "--ngram-size" => {
+                let n: usize = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --ngram-size value")?;
+                if n == 0 {
+                    return Err("--ngram-size must be >= 1".into());
+                }
+                a.ngram_size = n;
+            }
+            "--ngram-max-draft" => {
+                let n: usize = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --ngram-max-draft value")?;
+                if !(1..=8).contains(&n) {
+                    return Err("--ngram-max-draft must be 1..8".into());
+                }
+                a.ngram_max_draft = n;
+            }
             "--rope-layout" => {
-                a.rope_layout = match next(&raw, &mut i, &cur)?.as_str() {
+                a.rope_layout = match next_arg(&raw, &mut i, &cur)?.as_str() {
                     "auto" => None,
                     "adjacent" | "norm" => Some(RopeLayout::Adjacent),
                     "neox" | "neo-x" => Some(RopeLayout::NeoX),
@@ -405,6 +448,15 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
         }
         i += 1;
+    }
+    if a.draft_model.is_some() && a.speculate_ngram {
+        return Err("--draft-model and --speculate-ngram are mutually exclusive".into());
+    }
+    if a.draft_model.is_some() && !matches!(a.cmd, Cmd::Run | Cmd::Plan) {
+        return Err("--draft-model is only supported by the run/plan subcommands".into());
+    }
+    if a.speculate_ngram && a.cmd != Cmd::Run {
+        return Err("--speculate-ngram is only supported by the run subcommand".into());
     }
     Ok(Some(a))
 }
@@ -466,7 +518,7 @@ impl Args {
 
 fn format_chat_prompt(tok: &Tokenizer, model_name: &str, prompt: &str, system: Option<&str>) -> String {
     let specials: Vec<&str> = tok.special_tokens().map(|(s, _)| s).collect();
-    if specials.iter().any(|&s| s == "<|im_start|>") {
+    if specials.contains(&"<|im_start|>") {
         // ChatML (Qwen2.5, SmolLM2, etc.)
         let default_sys = if model_name.to_ascii_lowercase().contains("qwen") {
             Some("You are Qwen, created by Alibaba Cloud. You are a helpful assistant.")
@@ -486,7 +538,7 @@ fn format_chat_prompt(tok: &Tokenizer, model_name: &str, prompt: &str, system: O
         s.push_str(prompt);
         s.push_str("<|im_end|>\n<|im_start|>assistant\n");
         s
-    } else if specials.iter().any(|&s| s == "<|start_header_id|>") {
+    } else if specials.contains(&"<|start_header_id|>") {
         // Llama-3 style. The tokenizer adds BOS by default for llama-bpe
         // (unless metadata disables it); only embed the explicit token if the
         // tokenizer will not add it itself.
@@ -518,9 +570,10 @@ fn rss_kb() -> Option<u64> {
     None
 }
 
+#[inline(never)]
 fn cmd_tokenize(a: &Args) -> Result<(), String> {
-    let gguf = GgufFile::open(a.model()?, a.alignment()).map_err(|e| e.to_string())?;
-    let tok = Tokenizer::from_gguf(&gguf).map_err(|e| e.to_string())?;
+    let gguf = GgufFile::open(a.model()?, a.alignment()).map_err(err_string)?;
+    let tok = Tokenizer::from_gguf(&gguf).map_err(err_string)?;
     let prompt = a.prompt_text()?;
     let ids = tok.encode_ex(&prompt, a.parse_special);
     if a.ids_only {
@@ -534,9 +587,10 @@ fn cmd_tokenize(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+#[inline(never)]
 fn cmd_inspect(a: &Args) -> Result<(), String> {
     let policy = a.alignment();
-    let gguf = GgufFile::open(a.model()?, policy).map_err(|e| e.to_string())?;
+    let gguf = GgufFile::open(a.model()?, policy).map_err(err_string)?;
     println!("GGUF version:      {}", gguf.version());
     println!("File size:         {} bytes ({:.2} MiB)", gguf.bytes().len(), gguf.bytes().len() as f64 / 1048576.0);
     println!("Tensors:           {}", gguf.tensor_infos().len());
@@ -613,10 +667,11 @@ fn cmd_inspect(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+#[inline(never)]
 fn cmd_logits(a: &Args) -> Result<(), String> {
     let repack = if a.no_repack { RepackMode::Off } else { RepackMode::Auto };
-    let model = Model::load_with_repack(a.model()?, a.alignment(), repack).map_err(|e| e.to_string())?;
-    let tok = Tokenizer::from_gguf(model.gguf()).map_err(|e| e.to_string())?;
+    let model = Model::load_with_repack(a.model()?, a.alignment(), repack).map_err(err_string)?;
+    let tok = Tokenizer::from_gguf(model.gguf()).map_err(err_string)?;
     let model_name = model.gguf().get_str_opt("general.name").unwrap_or("").to_string();
     let ids: Vec<u32> = if let Some(list) = &a.tokens {
         let mut v = Vec::new();
@@ -638,9 +693,9 @@ fn cmd_logits(a: &Args) -> Result<(), String> {
     if ids.is_empty() {
         return Err("empty token sequence".into());
     }
-    let mut engine = Engine::new(&model, a.engine_config()).map_err(|e| e.to_string())?;
+    let mut engine = Engine::new(&model, a.engine_config()).map_err(err_string)?;
     let mut logits = vec![0.0f32; tok.vocab_size()];
-    engine.prefill(&ids, &mut logits).map_err(|e| e.to_string())?;
+    engine.prefill(&ids, &mut logits).map_err(err_string)?;
 
     // Top-5 summary.
     let mut top: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
@@ -661,10 +716,440 @@ fn cmd_logits(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+struct SpecRunResult {
+    generated: usize,
+    stats: SpeculativeStats,
+    first_token_at: Instant,
+}
+
+#[inline]
+fn valid_stop(stop_tokens: &[u32], token: u32) -> bool {
+    stop_tokens.contains(&token)
+}
+
+/// Emit one token through the streaming stop handler. Returns
+/// `(emitted_any, done)` where `done` means generation should stop.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn stream_spec_token<W: Write>(
+    tok: &Tokenizer,
+    token: u32,
+    stop_tokens: &[u32],
+    stream: &mut StopStream,
+    out: &mut W,
+    generated: &mut usize,
+    n_predict: usize,
+) -> Result<(bool, bool), String> {
+    if valid_stop(stop_tokens, token) {
+        return Ok((false, true));
+    }
+    if *generated >= n_predict {
+        return Ok((false, true));
+    }
+    *generated += 1;
+    let mut stop_hit = false;
+    if !tok.is_special(token) {
+        if let Some(bytes) = tok.token_bytes(token) {
+            let (text, hit) = stream.feed(bytes);
+            if !text.is_empty() {
+                out.write_all(text.as_bytes()).map_err(err_string)?;
+                out.flush().map_err(err_string)?;
+            }
+            if hit {
+                stop_hit = true;
+            }
+        }
+    }
+    Ok((true, stop_hit || *generated >= n_predict))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_spec_ngram<W: Write>(
+    a: &Args,
+    tok: &Tokenizer,
+    engine: &mut Engine<'_>,
+    prompt_ids: &[u32],
+    logits: &mut [f32],
+    params: &SampleParams,
+    sample_scratch: &mut SamplingScratch,
+    rng: &mut Rng,
+    history: &mut Vec<u32>,
+    stop_tokens: &[u32],
+    stream: &mut StopStream,
+    out: &mut W,
+) -> Result<SpecRunResult, String> {
+    let vocab = logits.len();
+    let max_draft = a.draft_k.unwrap_or(a.ngram_max_draft).clamp(1, 8);
+    let capacity = (engine.max_seq() + 1).max(a.ngram_size + 2);
+    let mut index = NgramIndex::try_new(capacity, a.ngram_size).map_err(err_string)?;
+    for &t in prompt_ids {
+        index.push(t);
+    }
+    let mut draft = [0u32; 8];
+    let mut emitted = [0u32; 9];
+    let mut verify_logits = vec![0.0f32; max_draft * vocab];
+    let stochastic = params.temperature > 0.0;
+    let mut p_buf = vec![0.0f32; vocab];
+    let mut stats = SpeculativeStats::default();
+    let mut generated = 0usize;
+    let mut first_token_at: Option<Instant> = None;
+
+    while generated < a.n_predict {
+        let remaining_predict = a.n_predict - generated;
+        if remaining_predict == 0 {
+            break;
+        }
+        let ctx_left = engine.max_seq().saturating_sub(engine.pos());
+        if ctx_left == 0 {
+            if generated == 0 {
+                let token = sample_token_with_history(logits, history, params, sample_scratch, rng);
+                if first_token_at.is_none() {
+                    first_token_at = Some(Instant::now());
+                }
+                let (was_emitted, done) = stream_spec_token(
+                    tok, token, stop_tokens, stream, out, &mut generated, a.n_predict,
+                )?;
+                if was_emitted {
+                    stats.emitted += 1;
+                }
+                let _ = done;
+            }
+            break;
+        }
+        let mut k = index.propose(&mut draft);
+        k = k.min(max_draft).min(remaining_predict);
+        if ctx_left >= 2 {
+            k = k.min(ctx_left - 1);
+        } else {
+            k = 0;
+        }
+        if k == 0 {
+            // No usable proposal / no room for batched verification:
+            // single-token baseline step.
+            stats.steps += 1;
+            let token = sample_token_with_history(logits, history, params, sample_scratch, rng);
+            if first_token_at.is_none() {
+                first_token_at = Some(Instant::now());
+            }
+            let (was_emitted, done) = stream_spec_token(
+                tok, token, stop_tokens, stream, out, &mut generated, a.n_predict,
+            )?;
+            if was_emitted {
+                stats.emitted += 1;
+            }
+            if done {
+                break;
+            }
+            history.push(token);
+            index.push(token);
+            engine.decode(token, logits).map_err(err_string)?;
+            continue;
+        }
+        stats.drafted += k as u64;
+        stats.steps += 1;
+        let start_pos = engine.pos();
+        engine
+            .verify_tokens(&draft[..k], &mut verify_logits[..k * vocab])
+            .map_err(err_string)?;
+        let result = if !stochastic {
+            verify_greedy_penalized_step(
+                logits,
+                &draft[..k],
+                &verify_logits[..k * vocab],
+                params,
+                sample_scratch,
+                history,
+                &mut p_buf,
+                &mut emitted,
+            )
+            .map_err(err_string)?
+        } else {
+            verify_ngram_stochastic_step(
+                logits,
+                &draft[..k],
+                &verify_logits[..k * vocab],
+                params,
+                sample_scratch,
+                history,
+                rng,
+                &mut p_buf,
+                &mut emitted,
+            )
+            .map_err(err_string)?
+        };
+        stats.accepted += result.accepted as u64;
+        let mut done_flag = false;
+        for idx in 0..result.emitted {
+            let token = emitted[idx];
+            if first_token_at.is_none() {
+                first_token_at = Some(Instant::now());
+            }
+            let (was_emitted, done) = stream_spec_token(
+                tok, token, stop_tokens, stream, out, &mut generated, a.n_predict,
+            )?;
+            if was_emitted {
+                stats.emitted += 1;
+            }
+            if done {
+                done_flag = true;
+                break;
+            }
+            index.push(token);
+        }
+        if done_flag {
+            break;
+        }
+        let y = emitted[result.accepted];
+        engine
+            .truncate(start_pos + result.accepted)
+            .map_err(err_string)?;
+        engine.decode(y, logits).map_err(err_string)?;
+    }
+    Ok(SpecRunResult {
+        generated,
+        stats,
+        first_token_at: first_token_at.unwrap_or_else(Instant::now),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_spec_draft<W: Write>(
+    a: &Args,
+    tok: &Tokenizer,
+    target: &mut Engine<'_>,
+    draft_engine: &mut Engine<'_>,
+    target_logits: &mut [f32],
+    draft_logits: &mut [f32],
+    draft_tmp: &mut [f32],
+    params: &SampleParams,
+    sample_scratch: &mut SamplingScratch,
+    target_rng: &mut Rng,
+    draft_rng: &mut Rng,
+    history: &mut Vec<u32>,
+    stop_tokens: &[u32],
+    stream: &mut StopStream,
+    out: &mut W,
+) -> Result<SpecRunResult, String> {
+    let vocab = target_logits.len();
+    let max_k = 8usize;
+    let stochastic = params.temperature > 0.0;
+    let mut draft_buf = [0u32; 8];
+    let mut emitted = [0u32; 9];
+    let mut verify_logits = vec![0.0f32; max_k * vocab];
+    let mut q_all = if stochastic { vec![0.0f32; max_k * vocab] } else { Vec::new() };
+    let mut p_buf = vec![0.0f32; vocab];
+    let mut res_buf = if stochastic { vec![0.0f32; vocab] } else { Vec::new() };
+    let mut stats = SpeculativeStats::default();
+    let mut generated = 0usize;
+    let mut first_token_at: Option<Instant> = None;
+    let mut ema_accept = 0.5f32;
+
+    while generated < a.n_predict {
+        let remaining_predict = a.n_predict - generated;
+        if remaining_predict == 0 {
+            break;
+        }
+        let ctx_left = target.max_seq().saturating_sub(target.pos());
+        if ctx_left == 0 {
+            if generated == 0 {
+                let token =
+                    sample_token_with_history(target_logits, history, params, sample_scratch, target_rng);
+                if first_token_at.is_none() {
+                    first_token_at = Some(Instant::now());
+                }
+                let (was_emitted, _done) = stream_spec_token(
+                    tok, token, stop_tokens, stream, out, &mut generated, a.n_predict,
+                )?;
+                if was_emitted {
+                    stats.emitted += 1;
+                }
+            }
+            break;
+        }
+        let mut k = match a.draft_k {
+            Some(f) => f,
+            None => (ema_accept * 8.0).round() as usize,
+        }
+        .clamp(1, 8);
+        k = k.min(remaining_predict);
+        if ctx_left >= 2 {
+            k = k.min(ctx_left - 1);
+        } else {
+            k = 0;
+        }
+        if k == 0 {
+            stats.steps += 1;
+            let token =
+                sample_token_with_history(target_logits, history, params, sample_scratch, target_rng);
+            if first_token_at.is_none() {
+                first_token_at = Some(Instant::now());
+            }
+            let (was_emitted, done) = stream_spec_token(
+                tok, token, stop_tokens, stream, out, &mut generated, a.n_predict,
+            )?;
+            if was_emitted {
+                stats.emitted += 1;
+            }
+            if done {
+                break;
+            }
+            history.push(token);
+            target.decode(token, target_logits).map_err(err_string)?;
+            draft_engine.decode(token, draft_logits).map_err(err_string)?;
+            continue;
+        }
+        let start_pos = target.pos();
+        if draft_engine.pos() != start_pos {
+            return Err(format!(
+                "draft/target KV position desync: draft={} target={}",
+                draft_engine.pos(),
+                start_pos
+            ));
+        }
+        let committed_len = history.len();
+        stats.drafted += k as u64;
+        stats.steps += 1;
+        // a. Draft k tokens autoregressively with the draft model.
+        for i in 0..k {
+            let token = if stochastic {
+                let q_row = &mut q_all[i * vocab..(i + 1) * vocab];
+                let _ = fill_sampling_distribution(
+                    draft_logits,
+                    Some(history),
+                    params,
+                    sample_scratch,
+                    q_row,
+                );
+                sample_from_distribution(q_row, draft_rng)
+            } else {
+                let fb = fill_sampling_distribution(
+                    draft_logits,
+                    Some(history),
+                    params,
+                    sample_scratch,
+                    &mut p_buf,
+                );
+                if fb != u32::MAX {
+                    fb
+                } else {
+                    argmax_logits(draft_logits)
+                }
+            };
+            draft_buf[i] = token;
+            history.push(token);
+            if i + 1 < k {
+                draft_engine.decode(token, draft_logits).map_err(err_string)?;
+            }
+        }
+        history.truncate(committed_len);
+        // b. Single batched target forward over all k draft tokens.
+        target
+            .verify_tokens(&draft_buf[..k], &mut verify_logits[..k * vocab])
+            .map_err(err_string)?;
+        // c. Exact rejection sampling.
+        let result = if !stochastic {
+            verify_greedy_penalized_step(
+                target_logits,
+                &draft_buf[..k],
+                &verify_logits[..k * vocab],
+                params,
+                sample_scratch,
+                history,
+                &mut p_buf,
+                &mut emitted,
+            )
+            .map_err(err_string)?
+        } else {
+            verify_draft_stochastic_step(
+                target_logits,
+                &draft_buf[..k],
+                &q_all[..k * vocab],
+                &verify_logits[..k * vocab],
+                params,
+                sample_scratch,
+                history,
+                target_rng,
+                &mut p_buf,
+                &mut res_buf,
+                &mut emitted,
+            )
+            .map_err(err_string)?
+        };
+        stats.accepted += result.accepted as u64;
+        let mut done_flag = false;
+        for idx in 0..result.emitted {
+            let token = emitted[idx];
+            if first_token_at.is_none() {
+                first_token_at = Some(Instant::now());
+            }
+            let (was_emitted, done) = stream_spec_token(
+                tok, token, stop_tokens, stream, out, &mut generated, a.n_predict,
+            )?;
+            if was_emitted {
+                stats.emitted += 1;
+            }
+            if done {
+                done_flag = true;
+                break;
+            }
+        }
+        if done_flag {
+            break;
+        }
+        // d. Roll back / advance both KV caches synchronously.
+        let accepted = result.accepted;
+        let y = emitted[accepted];
+        target
+            .truncate(start_pos + accepted)
+            .map_err(err_string)?;
+        target.decode(y, target_logits).map_err(err_string)?;
+        let already_in_draft = if accepted == k {
+            k.saturating_sub(1)
+        } else {
+            accepted
+        };
+        draft_engine
+            .truncate(start_pos + already_in_draft)
+            .map_err(err_string)?;
+        if accepted < k {
+            draft_engine
+                .decode(y, draft_logits)
+                .map_err(err_string)?;
+        } else {
+            if k >= 1 {
+                draft_engine
+                    .decode(draft_buf[k - 1], draft_tmp)
+                    .map_err(err_string)?;
+            }
+            draft_engine
+                .decode(y, draft_logits)
+                .map_err(err_string)?;
+        }
+        let ratio = accepted as f32 / k as f32;
+        ema_accept = 0.8 * ema_accept + 0.2 * ratio;
+    }
+    Ok(SpecRunResult {
+        generated,
+        stats,
+        first_token_at: first_token_at.unwrap_or_else(Instant::now),
+    })
+}
+
+#[inline(never)]
 fn cmd_run(a: &Args) -> Result<(), String> {
     let plan = if a.auto_memory {
-        let p = plan_model_path(a.model()?, a.alignment(), &a.memory_budget())
-            .map_err(|e| e.to_string())?;
+        let p = if let Some(draft) = a.draft_model.as_deref() {
+            plan_model_path_with_draft(
+                Path::new(a.model()?),
+                Path::new(draft),
+                a.alignment(),
+                &a.memory_budget(),
+            )
+            .map_err(err_string)?
+        } else {
+            plan_model_path(a.model()?, a.alignment(), &a.memory_budget())
+                .map_err(err_string)?
+        };
         if a.stats {
             print_memory_plan(&p, a.model()?);
         }
@@ -690,8 +1175,8 @@ fn cmd_run(a: &Args) -> Result<(), String> {
         RepackMode::Auto
     };
     let load_start = Instant::now();
-    let model = Model::load_with_repack(a.model()?, a.alignment(), repack).map_err(|e| e.to_string())?;
-    let tok = Tokenizer::from_gguf(model.gguf()).map_err(|e| e.to_string())?;
+    let model = Model::load_with_repack(a.model()?, a.alignment(), repack).map_err(err_string)?;
+    let tok = Tokenizer::from_gguf(model.gguf()).map_err(err_string)?;
     let model_name = model.gguf().get_str_opt("general.name").unwrap_or("").to_string();
     let mut prompt = a.prompt_text()?;
     if a.chat {
@@ -700,6 +1185,28 @@ fn cmd_run(a: &Args) -> Result<(), String> {
     let prompt_ids = tok.encode_ex(&prompt, a.parse_special);
     if prompt_ids.is_empty() {
         return Err("prompt produced zero tokens".into());
+    }
+    let draft_model = if let Some(path) = a.draft_model.as_deref() {
+        Some(Model::load_with_repack(path, a.alignment(), repack).map_err(|e| {
+            format!("failed to load draft model `{path}`: {e}")
+        })?)
+    } else {
+        None
+    };
+    let draft_tok = if let Some(dm) = &draft_model {
+        Some(Tokenizer::from_gguf(dm.gguf()).map_err(|e| format!("draft tokenizer: {e}"))?)
+    } else {
+        None
+    };
+    if let (Some(dm), Some(dt)) = (&draft_model, &draft_tok) {
+        if dt.vocab_size() != tok.vocab_size()
+            || dm.config().n_vocab != model.config().n_vocab
+            || !tok.compatible_with(dt)
+        {
+            return Err(
+                "draft and target models have incompatible tokenizers/vocabularies".into(),
+            );
+        }
     }
     let load_elapsed = load_start.elapsed();
 
@@ -713,10 +1220,17 @@ fn cmd_run(a: &Args) -> Result<(), String> {
             }
         }
     }
-    let mut engine = Engine::new(&model, engine_cfg).map_err(|e| e.to_string())?;
+    let mut engine = Engine::new(&model, engine_cfg.clone()).map_err(err_string)?;
+    let mut draft_engine = if let Some(dm) = &draft_model {
+        Some(Engine::new(dm, engine_cfg.clone()).map_err(|e| format!("draft engine: {e}"))?)
+    } else {
+        None
+    };
     let vocab = tok.vocab_size();
     let mut logits = vec![0.0f32; vocab];
-    let mut sample_scratch = SamplingScratch::try_new(vocab).map_err(|e| e.to_string())?;
+    let mut draft_logits = if draft_model.is_some() { vec![0.0f32; vocab] } else { Vec::new() };
+    let mut draft_tmp = if draft_model.is_some() { vec![0.0f32; vocab] } else { Vec::new() };
+    let mut sample_scratch = SamplingScratch::try_new(vocab).map_err(err_string)?;
     let mut rng = Rng::new(a.seed);
     let params = SampleParams {
         temperature: a.temp,
@@ -730,6 +1244,7 @@ fn cmd_run(a: &Args) -> Result<(), String> {
         seed: a.seed,
     };
     let mut history: Vec<u32> = prompt_ids.clone();
+    history.reserve(a.n_predict.saturating_add(16));
 
     let mut stops: Vec<String> = a.stops.clone();
     let specials: Vec<String> = tok.special_tokens().map(|(s, _)| s.to_string()).collect();
@@ -770,62 +1285,114 @@ fn cmd_run(a: &Args) -> Result<(), String> {
     }
 
     let t_start = Instant::now();
-    engine.prefill(&prompt_ids, &mut logits).map_err(|e| e.to_string())?;
+    if let Some(de) = draft_engine.as_mut() {
+        de.prefill(&prompt_ids, &mut draft_logits)
+            .map_err(|e| format!("draft prefill: {e}"))?;
+    }
+    engine.prefill(&prompt_ids, &mut logits).map_err(err_string)?;
     let prefill_done = Instant::now();
     if a.n_predict == 0 {
         return Ok(());
     }
-    let mut token = sample_token_with_history(
-        &logits,
-        &history,
-        &params,
-        &mut sample_scratch,
-        &mut rng,
-    );
-    let t_first = Instant::now();
 
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
     let mut generated = 0usize;
-    for step in 0..a.n_predict {
-        if stop_tokens.contains(&token) {
-            break;
-        }
-        generated += 1;
-        if tok.is_special(token) {
-            // Non-stop control tokens are not part of user-visible text.
-        } else if let Some(bytes) = tok.token_bytes(token) {
-            let (text, hit) = stream.feed(bytes);
-            if !text.is_empty() {
-                out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-                out.flush().map_err(|e| e.to_string())?;
-            }
-            if hit {
-                break;
-            }
-        }
-        if step + 1 == a.n_predict {
-            break;
-        }
-        if engine.pos() >= engine.max_seq() {
-            break;
-        }
-        history.push(token);
-        engine.decode(token, &mut logits).map_err(|e| e.to_string())?;
-        token = sample_token_with_history(
+    let t_first: Instant;
+    let mut spec_stats: Option<SpeculativeStats> = None;
+    let mut spec_mode = "";
+    if a.speculate_ngram {
+        let res = run_spec_ngram(
+            a,
+            &tok,
+            &mut engine,
+            &prompt_ids,
+            &mut logits,
+            &params,
+            &mut sample_scratch,
+            &mut rng,
+            &mut history,
+            &stop_tokens,
+            &mut stream,
+            &mut out,
+        )?;
+        generated = res.generated;
+        spec_stats = Some(res.stats);
+        spec_mode = "ngram";
+        t_first = res.first_token_at;
+    } else if draft_engine.is_some() {
+        let mut draft_rng = Rng::new(a.seed ^ 0x9e37_79b9_7f4a_7c15);
+        let de = draft_engine.as_mut().unwrap();
+        let res = run_spec_draft(
+            a,
+            &tok,
+            &mut engine,
+            de,
+            &mut logits,
+            &mut draft_logits,
+            &mut draft_tmp,
+            &params,
+            &mut sample_scratch,
+            &mut rng,
+            &mut draft_rng,
+            &mut history,
+            &stop_tokens,
+            &mut stream,
+            &mut out,
+        )?;
+        generated = res.generated;
+        spec_stats = Some(res.stats);
+        spec_mode = "draft";
+        t_first = res.first_token_at;
+    } else {
+        let mut token = sample_token_with_history(
             &logits,
             &history,
             &params,
             &mut sample_scratch,
             &mut rng,
         );
+        t_first = Instant::now();
+        for step in 0..a.n_predict {
+            if stop_tokens.contains(&token) {
+                break;
+            }
+            generated += 1;
+            if tok.is_special(token) {
+                // Non-stop control tokens are not part of user-visible text.
+            } else if let Some(bytes) = tok.token_bytes(token) {
+                let (text, hit) = stream.feed(bytes);
+                if !text.is_empty() {
+                    out.write_all(text.as_bytes()).map_err(err_string)?;
+                    out.flush().map_err(err_string)?;
+                }
+                if hit {
+                    break;
+                }
+            }
+            if step + 1 == a.n_predict {
+                break;
+            }
+            if engine.pos() >= engine.max_seq() {
+                break;
+            }
+            history.push(token);
+            engine.decode(token, &mut logits).map_err(err_string)?;
+            token = sample_token_with_history(
+                &logits,
+                &history,
+                &params,
+                &mut sample_scratch,
+                &mut rng,
+            );
+        }
     }
     let tail = stream.finish();
     if !tail.is_empty() {
-        out.write_all(tail.as_bytes()).map_err(|e| e.to_string())?;
+        out.write_all(tail.as_bytes()).map_err(err_string)?;
     }
-    out.write_all(b"\n").map_err(|e| e.to_string())?;
-    out.flush().map_err(|e| e.to_string())?;
+    out.write_all(b"\n").map_err(err_string)?;
+    out.flush().map_err(err_string)?;
     let t_end = Instant::now();
 
     if a.stats {
@@ -853,6 +1420,25 @@ fn cmd_run(a: &Args) -> Result<(), String> {
                 st.misses,
                 st.evictions,
                 st.prefetches
+            );
+        }
+        if let Some(st) = spec_stats {
+            let eff = if st.steps > 0 {
+                st.emitted as f64 / st.steps as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "speculative: mode={} drafted={} accepted={} ratio={:.3} mean_accepted_per_step={:.2} target_steps={} emitted={} target_step_speedup={:.2}x decode_tok_s={:.2}",
+                spec_mode,
+                st.drafted,
+                st.accepted,
+                st.accepted_ratio(),
+                st.mean_accepted_per_step(),
+                st.steps,
+                st.emitted,
+                eff,
+                if decode_n > 0 { decode_n as f64 / decode_s } else { 0.0 }
             );
         }
     }
@@ -914,6 +1500,13 @@ fn print_memory_plan(p: &MemoryPlan, model_path: &str) {
         mib(p.usable_cpu_budget_bytes),
         if p.fits_cpu { "FITS" } else { "DOES NOT FIT" }
     );
+    if p.draft_model_bytes > 0 {
+        println!(
+            "  draft model:      {:.1} MiB included (weights + KV + scratch at ctx {})",
+            mib(p.draft_model_bytes),
+            p.planned_ctx
+        );
+    }
     if p.gpu_planned {
         println!(
             "  GPU:              {} (requested {}); usable VRAM {:.1} MiB; pinned {}/{} layers = weights {:.1} MiB + KV {:.1} MiB = {:.1} MiB",
@@ -950,20 +1543,32 @@ fn print_memory_plan(p: &MemoryPlan, model_path: &str) {
     }
 }
 
+#[inline(never)]
 fn cmd_plan(a: &Args) -> Result<(), String> {
     let model = a.model()?;
-    let plan = plan_model_path(model, a.alignment(), &a.memory_budget()).map_err(|e| e.to_string())?;
+    let plan = if let Some(draft) = a.draft_model.as_deref() {
+        plan_model_path_with_draft(
+            Path::new(model),
+            Path::new(draft),
+            a.alignment(),
+            &a.memory_budget(),
+        )
+        .map_err(err_string)?
+    } else {
+        plan_model_path(model, a.alignment(), &a.memory_budget()).map_err(err_string)?
+    };
     print_memory_plan(&plan, model);
     Ok(())
 }
 
+#[inline(never)]
 fn cmd_pack(a: &Args) -> Result<(), String> {
     let model = a.model()?;
     let out = match &a.output {
         Some(p) => PathBuf::from(p),
         None => rustllm_core::default_pack_path(Path::new(model)),
     };
-    let stats = rustllm_core::write_pack_file(model, &out).map_err(|e| e.to_string())?;
+    let stats = rustllm_core::write_pack_file(model, &out).map_err(err_string)?;
     println!(
         "packed {} tensors ({:.1} MiB) from {} -> {}",
         stats.tensors,

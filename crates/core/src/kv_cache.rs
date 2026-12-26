@@ -31,6 +31,8 @@ impl std::str::FromStr for KvCacheDtype {
 /// which isolates high-magnitude outlier channels that ruin per-token block
 /// quantization on models such as Qwen2.5.
 pub const KV_K_GROUP: usize = 32;
+/// Number of recent f32 K vectors retained per head for exact Q8_0 rollback.
+pub const KV_ROLLBACK_RING: usize = 64;
 
 enum KvStore {
     F16 {
@@ -44,6 +46,9 @@ enum KvStore {
         k_scale: Vec<u16>,
         /// Per-token V Q8_0 blocks, layout `[layer][kv_head][pos][block]`.
         v: Vec<BlockQ8_0>,
+        /// Recent f32 K vectors ring `[layer][kv_head][slot][dim]` used to
+        /// recompute exact per-channel scales/codes after KV rollback.
+        k_f32: Vec<f32>,
     },
 }
 
@@ -61,6 +66,11 @@ pub struct KvCache {
     blocks_per_head: usize,
     /// Number of 32-token groups allocated for per-channel K scales.
     k_groups: usize,
+    /// Number of f32 K rollback ring slots per head (`min(max_seq, 64)`).
+    ring_len: usize,
+    /// Logical number of token positions currently stored (updated by append
+    /// and truncate; used for exact Q8_0 rollback metadata cleanup).
+    len: usize,
     store: KvStore,
 }
 
@@ -70,7 +80,7 @@ impl KvCache {
             return Err(CoreError::Config("KV cache dimensions must be non-zero".into()));
         }
         let blocks_per_head = head_dim / QK8_0;
-        if dtype == KvCacheDtype::Q8_0 && head_dim % QK8_0 != 0 {
+        if dtype == KvCacheDtype::Q8_0 && !head_dim.is_multiple_of(QK8_0) {
             return Err(CoreError::Config(format!(
                 "Q8_0 KV cache requires head_dim to be a multiple of 32 (got {head_dim})"
             )));
@@ -79,6 +89,7 @@ impl KvCache {
             .checked_mul(n_kv_heads)
             .ok_or_else(|| CoreError::Config("KV cache size overflow".into()))?;
         let k_groups = max_seq.div_ceil(KV_K_GROUP);
+        let ring_len = max_seq.min(KV_ROLLBACK_RING);
         let store = match dtype {
             KvCacheDtype::F16 => {
                 let n = heads
@@ -104,6 +115,10 @@ impl KvCache {
                     .checked_mul(max_seq)
                     .and_then(|v| v.checked_mul(blocks_per_head))
                     .ok_or_else(|| CoreError::Config("KV cache size overflow".into()))?;
+                let n_ring = heads
+                    .checked_mul(ring_len)
+                    .and_then(|v| v.checked_mul(head_dim))
+                    .ok_or_else(|| CoreError::Config("KV cache size overflow".into()))?;
                 KvStore::Q8_0 {
                     k_q: crate::error::zeroed_vec(n_k, "Q8_0 KV cache K codes")?,
                     k_scale: crate::error::zeroed_vec(
@@ -111,6 +126,7 @@ impl KvCache {
                         "Q8_0 KV cache per-channel K scales",
                     )?,
                     v: crate::error::zeroed_vec(n_v, "Q8_0 KV cache V blocks")?,
+                    k_f32: crate::error::zeroed_vec(n_ring, "Q8_0 KV rollback ring")?,
                 }
             }
         };
@@ -122,6 +138,8 @@ impl KvCache {
             dtype,
             blocks_per_head,
             k_groups,
+            ring_len,
+            len: 0,
             store,
         })
     }
@@ -158,10 +176,11 @@ impl KvCache {
     pub fn bytes(&self) -> usize {
         match &self.store {
             KvStore::F16 { k, v } => (k.len() + v.len()) * core::mem::size_of::<u16>(),
-            KvStore::Q8_0 { k_q, k_scale, v } => {
+            KvStore::Q8_0 { k_q, k_scale, v, k_f32 } => {
                 k_q.len() * core::mem::size_of::<i8>()
                     + k_scale.len() * core::mem::size_of::<u16>()
                     + v.len() * core::mem::size_of::<BlockQ8_0>()
+                    + k_f32.len() * core::mem::size_of::<f32>()
             }
         }
     }
@@ -184,6 +203,24 @@ impl KvCache {
     #[inline]
     fn k_q_index(&self, layer: usize, kv_head: usize, pos: usize) -> usize {
         ((layer * self.n_kv_heads + kv_head) * self.max_seq + pos) * self.head_dim
+    }
+
+    #[inline]
+    fn ring_index(&self, layer: usize, kv_head: usize, pos: usize) -> usize {
+        ((layer * self.n_kv_heads + kv_head) * self.ring_len
+            + (pos % self.ring_len))
+            * self.head_dim
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Logical reset (new sequence restarts at position 0; stale values are
+    /// overwritten by subsequent appends).
+    pub fn reset(&mut self) {
+        self.len = 0;
     }
 
     /// Append one head vector for K and V at absolute position `pos`.
@@ -223,6 +260,7 @@ impl KvCache {
         let k_scale_base = self.k_scale_index(layer, kv_head, group);
         let hd = self.head_dim;
         let group_pos_base = self.k_q_index(layer, kv_head, group * KV_K_GROUP);
+        let ring_base = self.ring_index(layer, kv_head, pos);
         match &mut self.store {
             KvStore::F16 { k: kb, v: vb } => {
                 let base = f16_base;
@@ -231,7 +269,10 @@ impl KvCache {
                     vb[base + j] = f32_to_f16(v[j]);
                 }
             }
-            KvStore::Q8_0 { k_q, k_scale, v: vb } => {
+            KvStore::Q8_0 { k_q, k_scale, v: vb, k_f32 } => {
+                for j in 0..hd {
+                    k_f32[ring_base + j] = k[j];
+                }
                 // Per-channel symmetric int8 quantization of K over this
                 // 32-token group. Growing a channel's scale rescales only the
                 // previously stored codes in the current group.
@@ -280,6 +321,240 @@ impl KvCache {
                 scalar::quantize_row_q8_0(v, &mut vb[q8_v_base..q8_v_base + bph]);
             }
         }
+        if pos + 1 > self.len {
+            self.len = pos + 1;
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation logical rollback to `new_len` positions. F16 caches
+    /// simply advance the logical length (later appends overwrite stale
+    /// slots). Q8_0 caches also clear/rewrite per-channel K group scales so
+    /// online scale growth beyond `new_len` cannot leak into future tokens;
+    /// the current partial 32-token group is recomputed exactly from the
+    /// recent f32 K rollback ring (rollback horizon: recent 64 positions,
+    /// sufficient for speculative windows K <= 31 across group boundaries).
+    pub fn truncate(&mut self, new_len: usize) -> Result<(), CoreError> {
+        if new_len > self.max_seq {
+            return Err(CoreError::ContextOverflow {
+                used: new_len,
+                requested: 0,
+                capacity: self.max_seq,
+            });
+        }
+        if new_len > self.len {
+            return Err(CoreError::Format(format!(
+                "KV truncate to {new_len} beyond current length {}",
+                self.len
+            )));
+        }
+        if new_len == self.len {
+            return Ok(());
+        }
+        match &mut self.store {
+            KvStore::F16 { .. } => {
+                self.len = new_len;
+                Ok(())
+            }
+            KvStore::Q8_0 { k_q, k_scale, v: _, k_f32 } => {
+                let old_len = self.len;
+                let hd = self.head_dim;
+                let n_heads = self.n_kv_heads;
+                let n_layers = self.n_layers;
+                let max_seq = self.max_seq;
+                let k_groups = self.k_groups;
+                let ring_len = self.ring_len;
+                let old_groups = old_len.div_ceil(KV_K_GROUP);
+                let _new_groups = new_len.div_ceil(KV_K_GROUP);
+                let partial = new_len % KV_K_GROUP;
+                let g_new = new_len / KV_K_GROUP;
+                if partial != 0 {
+                    let group_start = g_new * KV_K_GROUP;
+                    if old_len > group_start + ring_len {
+                        return Err(CoreError::Format(format!(
+                            "Q8_0 KV rollback to {new_len} exceeds exact ring horizon (current {old_len})"
+                        )));
+                    }
+                    for layer in 0..n_layers {
+                        for head in 0..n_heads {
+                            let sc_base = ((layer * n_heads + head) * k_groups + g_new) * hd;
+                            let q_base = ((layer * n_heads + head) * max_seq + group_start) * hd;
+                            for sc in k_scale[sc_base..sc_base + hd].iter_mut() {
+                                *sc = 0;
+                            }
+                            let slots = new_len - group_start;
+                            for slot in 0..slots {
+                                let pos = group_start + slot;
+                                let ring_base = ((layer * n_heads + head) * ring_len
+                                    + (pos % ring_len))
+                                    * hd;
+                                for j in 0..hd {
+                                    let val = k_f32[ring_base + j];
+                                    let abs = val.abs();
+                                    let old_d = f16_to_f32(k_scale[sc_base + j]);
+                                    let q_idx = q_base + slot * hd + j;
+                                    if old_d == 0.0 {
+                                        if abs == 0.0 {
+                                            k_q[q_idx] = 0;
+                                            continue;
+                                        }
+                                        let nd = f32_to_f16(abs / 127.0);
+                                        let ndf = f16_to_f32(nd);
+                                        if ndf == 0.0 {
+                                            k_q[q_idx] = 0;
+                                            continue;
+                                        }
+                                        k_scale[sc_base + j] = nd;
+                                        k_q[q_idx] =
+                                            (val / ndf).round().clamp(-127.0, 127.0) as i8;
+                                    } else if abs > old_d * 127.0 {
+                                        let cand = (abs / 127.0).max(old_d);
+                                        let nd = f32_to_f16(cand);
+                                        let ndf = f16_to_f32(nd);
+                                        if ndf <= old_d {
+                                            k_q[q_idx] =
+                                                (val / old_d).round().clamp(-127.0, 127.0) as i8;
+                                        } else {
+                                            let ratio = old_d / ndf;
+                                            for s in 0..slot {
+                                                let idx = q_base + s * hd + j;
+                                                let old_q = k_q[idx] as f32;
+                                                k_q[idx] = (old_q * ratio)
+                                                    .round()
+                                                    .clamp(-127.0, 127.0)
+                                                    as i8;
+                                            }
+                                            k_scale[sc_base + j] = nd;
+                                            k_q[q_idx] =
+                                                (val / ndf).round().clamp(-127.0, 127.0) as i8;
+                                        }
+                                    } else {
+                                        k_q[q_idx] =
+                                            (val / old_d).round().clamp(-127.0, 127.0) as i8;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let clear_from = if partial != 0 { g_new + 1 } else { g_new };
+                if clear_from < old_groups {
+                    // Clear scale rows for groups written by the truncated
+                    // tail (g_new was already recomputed above when partial
+                    // != 0; when group-aligned it is future/unused).
+                    for layer in 0..n_layers {
+                        for head in 0..n_heads {
+                            for group in clear_from..old_groups {
+                                let sc_base =
+                                    ((layer * n_heads + head) * k_groups + group) * hd;
+                                for sc in k_scale[sc_base..sc_base + hd].iter_mut() {
+                                    *sc = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.len = new_len;
+                Ok(())
+            }
+        }
+    }
+
+    /// Recompute dequantized Q8_0 K for positions `active_start..prefix_len`
+    /// exactly as the online per-channel per-group quantizer saw them after
+    /// appending the prefix ending at `prefix_len` (used by speculative batch
+    /// verification so future draft tokens cannot alter earlier K scales).
+    /// Writes into `k_out[active_start*hd..prefix_len*hd]`.
+    pub fn dequantize_k_prefix_q8(
+        &self,
+        layer: usize,
+        kv_head: usize,
+        active_start: usize,
+        prefix_len: usize,
+        k_out: &mut [f32],
+    ) -> Result<(), CoreError> {
+        let hd = self.head_dim;
+        if layer >= self.n_layers || kv_head >= self.n_kv_heads {
+            return Err(CoreError::Format("KV prefix read out of range".into()));
+        }
+        if prefix_len > self.max_seq || prefix_len > self.len || active_start > prefix_len {
+            return Err(CoreError::ContextOverflow {
+                used: prefix_len,
+                requested: 0,
+                capacity: self.max_seq,
+            });
+        }
+        if k_out.len() < prefix_len * hd {
+            return Err(CoreError::Format("KV prefix scratch too small".into()));
+        }
+        let KvStore::Q8_0 { k_f32, .. } = &self.store else {
+            return Ok(());
+        };
+        if self.len > active_start + self.ring_len {
+            return Err(CoreError::Format(format!(
+                "Q8_0 prefix dequant horizon exceeded (len {} active_start {} ring {})",
+                self.len, active_start, self.ring_len
+            )));
+        }
+        let ring_len = self.ring_len;
+        let n_heads = self.n_kv_heads;
+        let g_start = active_start / KV_K_GROUP;
+        let g_end = prefix_len.div_ceil(KV_K_GROUP);
+        let mut codes = [0i8; KV_K_GROUP];
+        for g in g_start..g_end {
+            let group_start = g * KV_K_GROUP;
+            let group_len = (prefix_len - group_start).min(KV_K_GROUP);
+            for j in 0..hd {
+                for c in codes[..group_len].iter_mut() {
+                    *c = 0;
+                }
+                let mut scale = 0.0f32;
+                for slot in 0..group_len {
+                    let pos = group_start + slot;
+                    let ring_base =
+                        ((layer * n_heads + kv_head) * ring_len + (pos % ring_len)) * hd;
+                    let val = k_f32[ring_base + j];
+                    let abs = val.abs();
+                    if scale == 0.0 {
+                        if abs == 0.0 {
+                            codes[slot] = 0;
+                        } else {
+                            let nd = f32_to_f16(abs / 127.0);
+                            let ndf = f16_to_f32(nd);
+                            if ndf == 0.0 {
+                                codes[slot] = 0;
+                            } else {
+                                scale = ndf;
+                                codes[slot] =
+                                    (val / ndf).round().clamp(-127.0, 127.0) as i8;
+                            }
+                        }
+                    } else if abs > scale * 127.0 {
+                        let cand = (abs / 127.0).max(scale);
+                        let nd = f32_to_f16(cand);
+                        let ndf = f16_to_f32(nd);
+                        if ndf <= scale {
+                            codes[slot] =
+                                (val / scale).round().clamp(-127.0, 127.0) as i8;
+                        } else {
+                            let ratio = scale / ndf;
+                            for s in 0..slot {
+                                let old_q = codes[s] as f32;
+                                codes[s] = (old_q * ratio).round().clamp(-127.0, 127.0) as i8;
+                            }
+                            scale = ndf;
+                            codes[slot] = (val / ndf).round().clamp(-127.0, 127.0) as i8;
+                        }
+                    } else {
+                        codes[slot] = (val / scale).round().clamp(-127.0, 127.0) as i8;
+                    }
+                }
+                for slot in 0..group_len {
+                    let pos = group_start + slot;
+                    k_out[pos * hd + j] = codes[slot] as f32 * scale;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -320,7 +595,12 @@ impl KvCache {
                 kernels::dequantize_f16_slice(ctx, &k[base..base + need], &mut k_out[..need]);
                 kernels::dequantize_f16_slice(ctx, &v[base..base + need], &mut v_out[..need]);
             }
-            KvStore::Q8_0 { k_q, k_scale, v } => {
+            KvStore::Q8_0 {
+                k_q,
+                k_scale,
+                v,
+                k_f32: _,
+            } => {
                 // Dequantize per-channel K group by group (scale hoisted per
                 // channel), writing token-major output for attention.
                 let hd = self.head_dim;
@@ -470,4 +750,67 @@ mod tests {
             assert!(v_max_err < 0.05, "{dtype:?} V error too large: {v_max_err}");
         }
     }
+    #[test]
+    fn truncate_restores_exact_f16_and_q8_kv_across_groups() {
+        let hd = 64usize;
+        let max_seq = 96usize;
+        let total = 80usize;
+        let mut k_all = vec![0.0f32; total * hd];
+        let mut v_all = vec![0.0f32; total * hd];
+        for p in 0..total {
+            for j in 0..hd {
+                let base = ((p * 17 + j * 3) as f32 * 0.13).sin();
+                let outlier = if j == 0 {
+                    // Grow the outlier inside groups so online scale growth
+                    // rescales earlier codes, then test rollback across it.
+                    if p % 32 < 10 { 20.0 } else { 180.0 * if p % 2 == 0 { 1.0 } else { -1.0 } }
+                } else {
+                    base * 0.9
+                };
+                k_all[p * hd + j] = outlier;
+                v_all[p * hd + j] = base * 0.7 + (j as f32) * 0.003;
+            }
+        }
+        let ctx = rustllm_kernels::ComputeContext::new(rustllm_kernels::KernelBackend::Auto, 1).unwrap();
+        for (n_keep, k_extra) in [(10usize, 4usize), (30, 5), (32, 4), (63, 5)] {
+            for dtype in [KvCacheDtype::F16, KvCacheDtype::Q8_0] {
+                let mut base = KvCache::new(1, 1, hd, max_seq, dtype).unwrap();
+                let mut rolled = KvCache::new(1, 1, hd, max_seq, dtype).unwrap();
+                for p in 0..n_keep {
+                    base.append(0, 0, p, &k_all[p * hd..(p + 1) * hd], &v_all[p * hd..(p + 1) * hd]).unwrap();
+                }
+                for p in 0..n_keep + k_extra {
+                    rolled.append(0, 0, p, &k_all[p * hd..(p + 1) * hd], &v_all[p * hd..(p + 1) * hd]).unwrap();
+                }
+                rolled.truncate(n_keep).unwrap();
+                assert_eq!(rolled.len(), n_keep);
+                // Exact state restoration (including Q8_0 K codes/scales).
+                let mut kb = vec![0.0f32; n_keep * hd];
+                let mut vb = vec![0.0f32; n_keep * hd];
+                let mut kr = vec![0.0f32; n_keep * hd];
+                let mut vr = vec![0.0f32; n_keep * hd];
+                base.dequantize_head(&ctx, 0, 0, n_keep, &mut kb, &mut vb).unwrap();
+                rolled.dequantize_head(&ctx, 0, 0, n_keep, &mut kr, &mut vr).unwrap();
+                assert_eq!(kb, kr, "K mismatch after truncate {dtype:?} keep={n_keep}+{k_extra}");
+                assert_eq!(vb, vr, "V mismatch after truncate {dtype:?} keep={n_keep}+{k_extra}");
+                // Continue both caches identically and compare final state.
+                for p in n_keep..total.min(n_keep + 10) {
+                    let kk = &k_all[p * hd..(p + 1) * hd];
+                    let vv = &v_all[p * hd..(p + 1) * hd];
+                    base.append(0, 0, p, kk, vv).unwrap();
+                    rolled.append(0, 0, p, kk, vv).unwrap();
+                }
+                let end = total.min(n_keep + 10);
+                let mut kb2 = vec![0.0f32; end * hd];
+                let mut vb2 = vec![0.0f32; end * hd];
+                let mut kr2 = vec![0.0f32; end * hd];
+                let mut vr2 = vec![0.0f32; end * hd];
+                base.dequantize_head(&ctx, 0, 0, end, &mut kb2, &mut vb2).unwrap();
+                rolled.dequantize_head(&ctx, 0, 0, end, &mut kr2, &mut vr2).unwrap();
+                assert_eq!(kb2, kr2, "K mismatch after continuation {dtype:?} keep={n_keep}");
+                assert_eq!(vb2, vr2, "V mismatch after continuation {dtype:?} keep={n_keep}");
+            }
+        }
+    }
+
 }

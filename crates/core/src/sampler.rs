@@ -129,6 +129,24 @@ fn logit_at(logits: &[f32], idx: u32) -> f32 {
     }
 }
 
+#[inline(never)]
+fn select_top_k_logits(logits: &[f32], idx: &mut [u32], k: usize) {
+    idx.select_nth_unstable_by(k - 1, |&a, &b| {
+        logit_at(logits, b)
+            .partial_cmp(&logit_at(logits, a))
+            .unwrap_or(core::cmp::Ordering::Equal)
+    });
+}
+
+#[inline(never)]
+fn sort_candidates_desc(probs: &[f32], cand: &mut [u32]) {
+    cand.sort_unstable_by(|&a, &b| {
+        probs[b as usize]
+            .partial_cmp(&probs[a as usize])
+            .unwrap_or(core::cmp::Ordering::Equal)
+    });
+}
+
 /// Sample one token id from `logits` without any history penalties.
 ///
 /// Numerically stable softmax is computed over the top-k candidates only,
@@ -292,11 +310,7 @@ fn sample_impl(
         *slot = i as u32;
     }
     if k < n {
-        idx.select_nth_unstable_by(k - 1, |&a, &b| {
-            logit_at(logits, b)
-                .partial_cmp(&logit_at(logits, a))
-                .unwrap_or(core::cmp::Ordering::Equal)
-        });
+        select_top_k_logits(logits, idx, k);
     }
     let cand = &mut idx[..k];
 
@@ -389,11 +403,7 @@ fn sample_impl(
 
     if k <= 256 {
         // Small candidate sets: sorting is cheap and gives exact nucleus order.
-        cand.sort_unstable_by(|&a, &b| {
-            probs[b as usize]
-                .partial_cmp(&probs[a as usize])
-                .unwrap_or(core::cmp::Ordering::Equal)
-        });
+        sort_candidates_desc(probs, cand);
         let mut cum = 0.0f32;
         let mut keep = 0usize;
         while keep < k {
@@ -502,6 +512,312 @@ fn sample_impl(
         target -= p;
     }
     last
+}
+
+/// Fill `out[..logits.len()]` with the exact normalized sampling
+/// distribution implied by `logits`, optional history penalties and
+/// `params` (same temperature/top-k/min-p/top-p semantics as
+/// [`sample_token_with_history`]). Performs zero heap allocations.
+/// Returns a deterministic fallback token when the distribution degenerates
+/// to a single point (greedy/top_k=1/top_p<=0/invalid mass); otherwise returns
+/// `u32::MAX` and the caller can sample via [`sample_from_distribution`].
+pub fn fill_sampling_distribution(
+    logits: &[f32],
+    history: Option<&[u32]>,
+    params: &SampleParams,
+    scratch: &mut SamplingScratch,
+    out: &mut [f32],
+) -> u32 {
+    let n = logits.len();
+    assert!(n > 0 && out.len() >= n);
+    for v in out[..n].iter_mut() {
+        *v = 0.0;
+    }
+    let SamplingScratch { indices, probs, buckets, adjusted } = scratch;
+    let penalties_active = matches!(history, Some(h) if !h.is_empty())
+        && params.repeat_last_n > 0
+        && ((params.repeat_penalty.is_finite()
+            && params.repeat_penalty > 0.0
+            && params.repeat_penalty != 1.0)
+            || (params.presence_penalty.is_finite() && params.presence_penalty != 0.0)
+            || (params.frequency_penalty.is_finite() && params.frequency_penalty != 0.0));
+    let src = if penalties_active {
+        apply_history_penalties(logits, history.unwrap(), params, &mut adjusted[..n]);
+        &adjusted[..n]
+    } else {
+        logits
+    };
+    if params.temperature <= 0.0 || params.top_k == 1 {
+        let mut best = 0u32;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &raw) in src.iter().enumerate() {
+            let v = if raw.is_nan() { f32::NEG_INFINITY } else { raw };
+            if v > best_v {
+                best_v = v;
+                best = i as u32;
+            }
+        }
+        if best_v == f32::NEG_INFINITY {
+            best = 0;
+        }
+        out[best as usize] = 1.0;
+        return best;
+    }
+    let inv_temp = 1.0 / params.temperature.max(1e-6);
+    let mut max_logit = f32::NEG_INFINITY;
+    for &raw in src.iter() {
+        let v = if raw.is_nan() { f32::NEG_INFINITY } else { raw };
+        if v > max_logit {
+            max_logit = v;
+        }
+    }
+    if !max_logit.is_finite() {
+        out[0] = 1.0;
+        return 0;
+    }
+    let k = if params.top_k == 0 || params.top_k >= n {
+        n
+    } else {
+        params.top_k
+    };
+    for (i, slot) in indices[..n].iter_mut().enumerate() {
+        *slot = i as u32;
+    }
+    if k < n {
+        select_top_k_logits(src, &mut indices[..n], k);
+    }
+    let mut total = 0.0f32;
+    for i in 0..k {
+        let t = indices[i];
+        let v = logit_at(src, t);
+        let p = if v == f32::NEG_INFINITY {
+            0.0
+        } else {
+            ((v - max_logit) * inv_temp).exp()
+        };
+        probs[t as usize] = p;
+        total += p;
+    }
+    if !(total > 0.0) || !total.is_finite() {
+        let t = indices[0];
+        out[t as usize] = 1.0;
+        return t;
+    }
+    let min_p = if params.min_p.is_finite() {
+        params.min_p.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if min_p > 0.0 {
+        let mut max_p = 0.0f32;
+        let mut best_t = indices[0];
+        for i in 0..k {
+            let t = indices[i];
+            let p = probs[t as usize];
+            if p > max_p {
+                max_p = p;
+                best_t = t;
+            }
+        }
+        let threshold = min_p * max_p;
+        if threshold > 0.0 {
+            let mut kept_total = 0.0f32;
+            for i in 0..k {
+                let t = indices[i];
+                let p = probs[t as usize];
+                if p < threshold {
+                    probs[t as usize] = 0.0;
+                } else {
+                    kept_total += p;
+                }
+            }
+            if kept_total > 0.0 && kept_total.is_finite() {
+                total = kept_total;
+            } else {
+                out[best_t as usize] = 1.0;
+                return best_t;
+            }
+        }
+    }
+    let top_p = params.top_p.clamp(0.0, 1.0);
+    if top_p <= 0.0 {
+        let mut best = indices[0];
+        let mut best_p = -1.0f32;
+        for i in 0..k {
+            let t = indices[i];
+            let p = probs[t as usize];
+            if p > best_p {
+                best_p = p;
+                best = t;
+            }
+        }
+        out[best as usize] = 1.0;
+        return best;
+    }
+    if top_p >= 1.0 {
+        for i in 0..k {
+            let t = indices[i] as usize;
+            out[t] = probs[t] / total;
+        }
+        return u32::MAX;
+    }
+    let mass_target = top_p * total;
+    if k <= 256 {
+        sort_candidates_desc(probs, &mut indices[..k]);
+        let mut cum = 0.0f32;
+        let mut keep = 0usize;
+        while keep < k {
+            cum += probs[indices[keep] as usize];
+            keep += 1;
+            if cum >= mass_target {
+                break;
+            }
+        }
+        keep = keep.max(1);
+        for i in 0..keep {
+            let t = indices[i] as usize;
+            out[t] = probs[t] / cum;
+        }
+        return u32::MAX;
+    }
+    const RADIX: usize = 2048;
+    let radix_buckets = &mut buckets[..RADIX];
+    radix_buckets.fill(0.0);
+    for i in 0..k {
+        let t = indices[i];
+        let p = probs[t as usize];
+        if p > 0.0 {
+            radix_buckets[(p.to_bits() >> 20) as usize] += p;
+        }
+    }
+    let mut acc = 0.0f32;
+    let mut cut_bucket = RADIX - 1;
+    loop {
+        let m = radix_buckets[cut_bucket];
+        if acc + m >= mass_target || cut_bucket == 0 {
+            break;
+        }
+        acc += m;
+        cut_bucket -= 1;
+    }
+    let remaining = (mass_target - acc).max(0.0);
+    radix_buckets.fill(0.0);
+    for i in 0..k {
+        let t = indices[i];
+        let p = probs[t as usize];
+        if p > 0.0 && (p.to_bits() >> 20) as usize == cut_bucket {
+            radix_buckets[((p.to_bits() >> 9) & 0x7ff) as usize] += p;
+        }
+    }
+    let mut acc2 = 0.0f32;
+    let mut cut_sub = RADIX - 1;
+    loop {
+        let m = radix_buckets[cut_sub];
+        if acc2 + m >= remaining || cut_sub == 0 {
+            break;
+        }
+        acc2 += m;
+        cut_sub -= 1;
+    }
+    let threshold_key = ((cut_bucket as u32) << 20) | ((cut_sub as u32) << 9);
+    let mut kept_total = 0.0f32;
+    for i in 0..k {
+        let t = indices[i];
+        let p = probs[t as usize];
+        if p > 0.0 && (p.to_bits() & !0x1ff) >= threshold_key {
+            kept_total += p;
+        }
+    }
+    if !(kept_total > 0.0) {
+        let mut best = indices[0];
+        let mut best_p = -1.0f32;
+        for i in 0..k {
+            let t = indices[i];
+            let p = probs[t as usize];
+            if p > best_p {
+                best = t;
+                best_p = p;
+            }
+        }
+        out[best as usize] = 1.0;
+        return best;
+    }
+    for i in 0..k {
+        let t = indices[i] as usize;
+        let p = probs[t];
+        if p > 0.0 && (p.to_bits() & !0x1ff) >= threshold_key {
+            out[t] = p / kept_total;
+        }
+    }
+    u32::MAX
+}
+
+/// Draw one token from a precomputed normalized distribution (zero-alloc,
+/// O(vocab) scan).
+pub fn sample_from_distribution(dist: &[f32], rng: &mut Rng) -> u32 {
+    let mut total = 0.0f64;
+    for &p in dist {
+        if p > 0.0 {
+            total += p as f64;
+        }
+    }
+    if !(total > 0.0) {
+        return 0;
+    }
+    let mut target = (rng.next_f32() as f64) * total;
+    let mut last = 0u32;
+    for (i, &p) in dist.iter().enumerate() {
+        if p <= 0.0 {
+            continue;
+        }
+        last = i as u32;
+        if target < p as f64 {
+            return last;
+        }
+        target -= p as f64;
+    }
+    last
+}
+
+/// Sample `x` from normalized distribution `dist` if not greedy; helper
+/// combining `fill_sampling_distribution` + deterministic fallback.
+pub fn sample_from_filled(
+    dist: &[f32],
+    fallback: u32,
+    rng: &mut Rng,
+) -> u32 {
+    if fallback != u32::MAX {
+        fallback
+    } else {
+        sample_from_distribution(dist, rng)
+    }
+}
+
+/// Build the normalized residual distribution `max(0, p - q)` into `out`
+/// and sample a correction token from it (zero-alloc). Falls back to
+/// sampling `p` if the residual has zero mass (numerical edge case).
+pub fn sample_residual(
+    p: &[f32],
+    q: &[f32],
+    out: &mut [f32],
+    rng: &mut Rng,
+) -> u32 {
+    let n = p.len();
+    let mut total = 0.0f64;
+    for i in 0..n {
+        let r = p[i] - q[i];
+        let r = if r > 0.0 { r } else { 0.0 };
+        out[i] = r;
+        total += r as f64;
+    }
+    if total > 0.0 && total.is_finite() {
+        let inv = 1.0 / total as f32;
+        for v in out[..n].iter_mut() {
+            *v *= inv;
+        }
+        return sample_from_distribution(&out[..n], rng);
+    }
+    sample_from_distribution(&p[..n], rng)
 }
 
 #[cfg(test)]

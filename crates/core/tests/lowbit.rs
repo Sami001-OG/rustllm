@@ -31,7 +31,7 @@ fn kv_begin(buf: &mut Vec<u8>, key: &str, ty: u32) {
 }
 
 fn align_up(v: usize, a: usize) -> usize {
-    (v + a - 1) / a * a
+    v.div_ceil(a) * a
 }
 
 fn lcg(state: &mut u64) -> u32 {

@@ -39,7 +39,7 @@ pub fn default_pack_path(model_path: &Path) -> PathBuf {
 }
 
 fn align_up(v: usize, a: usize) -> usize {
-    (v + a - 1) / a * a
+    v.div_ceil(a) * a
 }
 
 fn source_fingerprint(model_path: &Path) -> Result<(u64, u64), CoreError> {
@@ -69,9 +69,9 @@ pub(crate) fn eligible_jobs(gguf: &GgufFile) -> Vec<(String, TensorType, usize, 
         let rows = view.dims()[1] as usize;
         let block_ok = match ty {
             TensorType::Q4_K | TensorType::Q6_K | TensorType::TQ1_0 | TensorType::TQ2_0 => {
-                cols > 0 && cols % QK_K == 0
+                cols > 0 && cols.is_multiple_of(QK_K)
             }
-            TensorType::Q5_0 => cols > 0 && cols % QK8_0 == 0,
+            TensorType::Q5_0 => cols > 0 && cols.is_multiple_of(QK8_0),
             _ => false,
         };
         if rows > 0 && block_ok {
@@ -334,7 +334,7 @@ pub(crate) fn try_map_pack_file(
         let Ok(expected) = packed_bytes_for(ty, rows, cols) else {
             return Ok(None);
         };
-        if expected != len || off % 2 != 0 || off.checked_add(len).map_or(true, |e| e > buf.len()) {
+        if expected != len || off % 2 != 0 || off.checked_add(len).is_none_or(|e| e > buf.len()) {
             return Ok(None);
         }
         let Some(view) = gguf.tensor(&name) else {

@@ -1,3 +1,18 @@
+#![allow(
+    clippy::needless_range_loop,
+    clippy::field_reassign_with_default,
+    clippy::vec_init_then_push,
+    clippy::manual_clamp,
+    clippy::len_without_is_empty,
+    clippy::manual_checked_ops,
+    clippy::manual_memcpy,
+    clippy::large_enum_variant,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::if_same_then_else,
+    clippy::too_many_arguments,
+    clippy::unnecessary_cast
+)]
 //! Shared synthetic GGUF builders and an independent FP32 reference forward
 //! pass for MoE parity tests. No external model downloads are used.
 #![allow(dead_code)]
@@ -45,7 +60,7 @@ pub fn kv_f32(buf: &mut Vec<u8>, key: &str, v: f32) {
 }
 
 pub fn align_up(v: usize, a: usize) -> usize {
-    (v + a - 1) / a * a
+    v.div_ceil(a) * a
 }
 
 pub fn lcg(state: &mut u64) -> u32 {
@@ -624,7 +639,7 @@ pub fn reference_logits(gguf: &GgufFile, tokens: &[u32]) -> Vec<f32> {
         let mut weights: Vec<f32> = selected.iter().map(|&e| logits[e]).collect();
         if cfg.moe_norm_topk {
             let sum: f32 = weights.iter().sum();
-            let denom = sum.max(6.103515625e-5);
+            let denom = sum.max(6.103_515_6e-5);
             for w in weights.iter_mut() {
                 *w /= denom;
             }
@@ -671,4 +686,136 @@ pub fn reference_logits(gguf: &GgufFile, tokens: &[u32]) -> Vec<f32> {
     let out_w = load_f32_tensor(gguf, "output.weight");
     let last = rmsnorm(&x[n - 1], &out_norm, eps);
     matvec(&out_w, cfg.n_vocab, ne, &last)
+}
+
+/// Build a tiny synthetic dense F32 Llama-architecture GGUF fixture (for
+/// speculative decoding / KV rollback tests without external tokenizers).
+pub fn dense_model_bytes(
+    seed: u64,
+    n_embd: usize,
+    n_ffn: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    vocab: usize,
+    zero_output: bool,
+) -> Vec<u8> {
+    let hd = n_embd / n_head;
+    let kv_dim = n_head_kv * hd;
+    let mut state = seed;
+    let norm = |n: usize| f32_vec(&vec![1.0f32; n]);
+    let mat = |rows: usize, cols: usize, state: &mut u64| f32_vec(&(0..rows * cols).map(|_| rand_f32(state, 0.35)).collect::<Vec<_>>());
+    let mut tensors: Vec<(String, Vec<u64>, TensorType, Vec<u8>)> = Vec::new();
+    tensors.push((
+        "token_embd.weight".into(),
+        vec![n_embd as u64, vocab as u64],
+        TensorType::F32,
+        mat(vocab, n_embd, &mut state),
+    ));
+    tensors.push(("blk.0.attn_norm.weight".into(), vec![n_embd as u64], TensorType::F32, norm(n_embd)));
+    tensors.push((
+        "blk.0.attn_q.weight".into(),
+        vec![n_embd as u64, n_embd as u64],
+        TensorType::F32,
+        mat(n_embd, n_embd, &mut state),
+    ));
+    tensors.push((
+        "blk.0.attn_k.weight".into(),
+        vec![n_embd as u64, kv_dim as u64],
+        TensorType::F32,
+        mat(kv_dim, n_embd, &mut state),
+    ));
+    tensors.push((
+        "blk.0.attn_v.weight".into(),
+        vec![n_embd as u64, kv_dim as u64],
+        TensorType::F32,
+        mat(kv_dim, n_embd, &mut state),
+    ));
+    tensors.push((
+        "blk.0.attn_output.weight".into(),
+        vec![n_embd as u64, n_embd as u64],
+        TensorType::F32,
+        mat(n_embd, n_embd, &mut state),
+    ));
+    tensors.push(("blk.0.ffn_norm.weight".into(), vec![n_embd as u64], TensorType::F32, norm(n_embd)));
+    tensors.push((
+        "blk.0.ffn_gate.weight".into(),
+        vec![n_embd as u64, n_ffn as u64],
+        TensorType::F32,
+        mat(n_ffn, n_embd, &mut state),
+    ));
+    tensors.push((
+        "blk.0.ffn_up.weight".into(),
+        vec![n_embd as u64, n_ffn as u64],
+        TensorType::F32,
+        mat(n_ffn, n_embd, &mut state),
+    ));
+    tensors.push((
+        "blk.0.ffn_down.weight".into(),
+        vec![n_ffn as u64, n_embd as u64],
+        TensorType::F32,
+        mat(n_embd, n_ffn, &mut state),
+    ));
+    tensors.push(("output_norm.weight".into(), vec![n_embd as u64], TensorType::F32, norm(n_embd)));
+    let out = if zero_output {
+        vec![0u8; vocab * n_embd * 4]
+    } else {
+        mat(vocab, n_embd, &mut state)
+    };
+    tensors.push((
+        "output.weight".into(),
+        vec![n_embd as u64, vocab as u64],
+        TensorType::F32,
+        out,
+    ));
+    let meta: Vec<(String, u32, Vec<u8>)> = vec![
+        ("general.architecture".into(), 8, {
+            let mut b = Vec::new();
+            put_str(&mut b, "llama");
+            b
+        }),
+        ("llama.block_count".into(), 4, 1u32.to_le_bytes().to_vec()),
+        (
+            "llama.embedding_length".into(),
+            4,
+            (n_embd as u32).to_le_bytes().to_vec(),
+        ),
+        (
+            "llama.feed_forward_length".into(),
+            4,
+            (n_ffn as u32).to_le_bytes().to_vec(),
+        ),
+        (
+            "llama.attention.head_count".into(),
+            4,
+            (n_head as u32).to_le_bytes().to_vec(),
+        ),
+        (
+            "llama.attention.head_count_kv".into(),
+            4,
+            (n_head_kv as u32).to_le_bytes().to_vec(),
+        ),
+        (
+            "llama.rope.dimension_count".into(),
+            4,
+            (hd as u32).to_le_bytes().to_vec(),
+        ),
+        (
+            "llama.rope.freq_base".into(),
+            6,
+            10_000.0f32.to_le_bytes().to_vec(),
+        ),
+        (
+            "llama.attention.layer_norm_rms_epsilon".into(),
+            6,
+            1e-5f32.to_le_bytes().to_vec(),
+        ),
+        ("llama.context_length".into(), 4, 128u32.to_le_bytes().to_vec()),
+        ("general.alignment".into(), 4, 32u32.to_le_bytes().to_vec()),
+    ];
+    build_gguf(&meta, &tensors)
+}
+
+fn rand_f32(state: &mut u64, amp: f32) -> f32 {
+    let u = lcg(state) as f32 / u32::MAX as f32;
+    (u * 2.0 - 1.0) * amp
 }

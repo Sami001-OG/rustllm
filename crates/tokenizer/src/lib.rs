@@ -1,3 +1,18 @@
+#![allow(
+    clippy::needless_range_loop,
+    clippy::field_reassign_with_default,
+    clippy::vec_init_then_push,
+    clippy::manual_clamp,
+    clippy::len_without_is_empty,
+    clippy::manual_checked_ops,
+    clippy::manual_memcpy,
+    clippy::large_enum_variant,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::if_same_then_else,
+    clippy::too_many_arguments,
+    clippy::unnecessary_cast
+)]
 //! Byte-level BPE tokenizer loaded directly from GGUF metadata.
 //!
 //! Supports GPT-2, Qwen2, Llama-3 and SmolLM pre-tokenization rules and the
@@ -309,7 +324,7 @@ impl Tokenizer {
         let mut special_flag = vec![false; vocab_size];
         if let Some(tt) = &token_types {
             for (i, &ty) in tt.iter().enumerate() {
-                if matches!(ty, 2 | 3 | 4) {
+                if matches!(ty, 2..=4) {
                     specials.push(SpecialToken {
                         text: tokens[i].to_string(),
                         id: i as u32,
@@ -357,6 +372,25 @@ impl Tokenizer {
     }
 
     #[inline]
+    /// Whether two tokenizers share identical vocabulary byte mapping and
+    /// special tokens (required for draft/target speculative decoding).
+    pub fn compatible_with(&self, other: &Self) -> bool {
+        if self.vocab_size != other.vocab_size
+            || self.token_bytes != other.token_bytes
+            || self.token_offsets != other.token_offsets
+            || self.byte_to_id != other.byte_to_id
+            || self.specials.len() != other.specials.len()
+        {
+            return false;
+        }
+        for (a, b) in self.specials.iter().zip(other.specials.iter()) {
+            if a.id != b.id || a.text != b.text {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn vocab_size(&self) -> usize {
         self.vocab_size
     }

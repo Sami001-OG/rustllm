@@ -414,7 +414,7 @@ pub fn dequantize_q8_k(blocks: &[BlockQ8_K], out: &mut [f32]) {
 /// Quantize a row to Q8_0 blocks, matching `quantize_row_q8_0_ref` in ggml.
 pub fn quantize_row_q8_0(x: &[f32], y: &mut [BlockQ8_0]) {
     debug_assert_eq!(x.len(), y.len() * QK8_0);
-    for (xb, yb) in x.chunks_exact(QK8_0).zip(y.iter_mut()) {
+    for (xb, yb) in x.as_chunks::<QK8_0>().0.iter().zip(y.iter_mut()) {
         let mut amax = 0.0f32;
         for &v in xb {
             amax = amax.max(v.abs());
@@ -431,7 +431,7 @@ pub fn quantize_row_q8_0(x: &[f32], y: &mut [BlockQ8_0]) {
 /// Quantize a row to Q8_K blocks, matching `quantize_row_q8_K_ref` in ggml.
 pub fn quantize_row_q8_k(x: &[f32], y: &mut [BlockQ8_K]) {
     debug_assert_eq!(x.len(), y.len() * QK_K);
-    for (xb, yb) in x.chunks_exact(QK_K).zip(y.iter_mut()) {
+    for (xb, yb) in x.as_chunks::<QK_K>().0.iter().zip(y.iter_mut()) {
         let mut amax = 0.0f32;
         let mut max = 0.0f32;
         for &v in xb {

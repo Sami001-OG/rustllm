@@ -2,6 +2,9 @@ use crate::config::ModelConfig;
 use crate::error::CoreError;
 use rustllm_kernels::QuantScratch;
 
+/// Fixed number of per-worker scratch lanes for cross-expert MoE decode.
+pub const MOE_WORKERS: usize = 4;
+
 /// All activation scratchpads, allocated once when the engine is created.
 ///
 /// Buffers are sized for the maximum prefill batch and full context so the
@@ -76,6 +79,16 @@ pub struct Scratch {
     /// Gathered normalized activations for batched expert matmuls
     /// `[max_batch, n_embd]`.
     pub moe_xbatch: Vec<f32>,
+    /// Cached expert status for parallel decode dispatch
+    /// `[max_batch * n_expert_used]` (`slot >= 0` hit, `-1` miss no admit,
+    /// `-2` miss admit).
+    pub moe_expert_status: Vec<i32>,
+    /// Per-worker gate/SwiGLU hidden buffers `[MOE_WORKERS, moe_width]`.
+    pub moe_worker_hidden: Vec<f32>,
+    /// Per-worker up buffers `[MOE_WORKERS, moe_width]`.
+    pub moe_worker_up: Vec<f32>,
+    /// Per-worker quantized-activation scratch for serial expert matmuls.
+    pub moe_worker_quant: Vec<QuantScratch>,
 }
 
 /// YaRN correction dimension for `n_rot` rotations (ggml `rope_yarn_corr_dim`).
@@ -180,7 +193,11 @@ impl Scratch {
             moe_hidden: alloc_f32(max_batch * moe_width, "moe_hidden")?,
             moe_up: alloc_f32(max_batch * moe_width, "moe_up")?,
             moe_down: alloc_f32(
-                if cfg.n_expert > 0 { max_batch * n_embd } else { 0 },
+                if cfg.n_expert > 0 {
+                    max_batch.max(cfg.n_expert_used) * n_embd
+                } else {
+                    0
+                },
                 "moe_down",
             )?,
             moe_unique_experts: crate::error::zeroed_vec(
@@ -202,6 +219,33 @@ impl Scratch {
                 if cfg.n_expert > 0 { max_batch * n_embd } else { 0 },
                 "moe_xbatch",
             )?,
+            moe_expert_status: crate::error::zeroed_vec(
+                if cfg.n_expert > 0 { max_batch * cfg.n_expert_used } else { 0 },
+                "moe_expert_status",
+            )?,
+            moe_worker_hidden: alloc_f32(
+                if cfg.n_expert > 0 { MOE_WORKERS * moe_width } else { 0 },
+                "moe_worker_hidden",
+            )?,
+            moe_worker_up: alloc_f32(
+                if cfg.n_expert > 0 { MOE_WORKERS * moe_width } else { 0 },
+                "moe_worker_up",
+            )?,
+            moe_worker_quant: {
+                let mut v = Vec::new();
+                if cfg.n_expert > 0 {
+                    v.try_reserve_exact(MOE_WORKERS).map_err(|_| {
+                        CoreError::Config("failed to reserve MoE worker quant scratch".into())
+                    })?;
+                    for _ in 0..MOE_WORKERS {
+                        v.push(
+                            QuantScratch::try_new(quant_cols, 1)
+                                .map_err(CoreError::Kernel)?,
+                        );
+                    }
+                }
+                v
+            },
         })
     }
 
@@ -224,28 +268,37 @@ impl Scratch {
             0
         };
         let quant_cols = n_embd.max(n_ffn).max(q_dim).max(kv_dim).max(moe_width);
-        let f32_count = max_batch
-            * (2 * n_embd
-                + proj_cols
-                + 2 * q_dim
-                + 2 * kv_dim
-                + 2 * n_ffn
-                + 2 * cfg.n_expert_used
-                + 2 * moe_width
-                + if cfg.n_expert > 0 {
-                    cfg.n_expert + 3 * n_embd + cfg.n_expert_used + 2
-                } else {
-                    0
-                })
+        let mut f32_count = max_batch
+            * (2 * n_embd + proj_cols + 2 * q_dim + 2 * kv_dim + 2 * n_ffn)
             + hd.max(q_dim).max(kv_dim)
             + 2 * max_seq * hd
             + max_seq
             + 3 * rope_half;
+        if cfg.n_expert > 0 {
+            // logits, selected/weights/unique/status, gather tokens+weights,
+            // hidden/up, xbatch
+            f32_count += max_batch
+                * (cfg.n_expert
+                    + 4 * cfg.n_expert_used
+                    + 2
+                    + 2 * moe_width
+                    + n_embd);
+            // per-expert down outputs (indexed by unique expert slot)
+            f32_count += max_batch.max(cfg.n_expert_used) * n_embd;
+            // per-worker hidden/up
+            f32_count += 2 * MOE_WORKERS * moe_width;
+        }
         let nb0 = quant_cols.div_ceil(32).max(1);
         let nbk = quant_cols.div_ceil(256).max(1);
-        let quant_bytes = nb0 * max_batch * core::mem::size_of::<rustllm_kernels::BlockQ8_0>()
+        let mut quant_bytes = nb0 * max_batch * core::mem::size_of::<rustllm_kernels::BlockQ8_0>()
             + nbk * max_batch * core::mem::size_of::<rustllm_kernels::BlockQ8_K>()
             + quant_cols.max(1) * core::mem::size_of::<f32>();
+        if cfg.n_expert > 0 {
+            let worker_bytes = nb0 * core::mem::size_of::<rustllm_kernels::BlockQ8_0>()
+                + nbk * core::mem::size_of::<rustllm_kernels::BlockQ8_K>()
+                + quant_cols.max(1) * core::mem::size_of::<f32>();
+            quant_bytes += MOE_WORKERS * worker_bytes;
+        }
         f32_count * core::mem::size_of::<f32>() + quant_bytes
     }
 
@@ -274,10 +327,18 @@ impl Scratch {
             + v(&self.moe_down)
             + v(&self.moe_gather_weights)
             + v(&self.moe_xbatch)
+            + v(&self.moe_worker_hidden)
+            + v(&self.moe_worker_up)
             + self.moe_selected.len() * core::mem::size_of::<u32>()
             + self.moe_unique_experts.len() * core::mem::size_of::<u32>()
-            + self.moe_gather_tokens.len() * core::mem::size_of::<u32>())
+            + self.moe_gather_tokens.len() * core::mem::size_of::<u32>()
+            + self.moe_expert_status.len() * core::mem::size_of::<i32>())
             + self.quant.bytes()
+            + self
+                .moe_worker_quant
+                .iter()
+                .map(|q| q.bytes())
+                .sum::<usize>()
     }
 }
 
@@ -375,6 +436,16 @@ mod tests {
         for (seq, batch) in [(16usize, 1usize), (64, 7), (2048, 32)] {
             let sc = Scratch::new(&cfg, seq, batch).unwrap();
             assert_eq!(Scratch::estimate_bytes(&cfg, seq, batch), sc.bytes());
+        }
+        let mut moe = cfg.clone();
+        moe.n_expert = 8;
+        moe.n_expert_used = 3;
+        moe.n_expert_shared = 1;
+        moe.n_ff_exp = 48;
+        moe.n_ff_shexp = 40;
+        for (seq, batch) in [(16usize, 1usize), (64, 7), (128, 16)] {
+            let sc = Scratch::new(&moe, seq, batch).unwrap();
+            assert_eq!(Scratch::estimate_bytes(&moe, seq, batch), sc.bytes());
         }
     }
 

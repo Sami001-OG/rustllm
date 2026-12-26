@@ -170,7 +170,7 @@ pub fn route_token(
         }
         // Match ggml's clamp of the selected-weight sum to the smallest F16
         // normal to avoid division by zero.
-        let denom = sum.max(6.103515625e-5);
+        let denom = sum.max(6.103_515_6e-5);
         for w in weights[..k].iter_mut() {
             *w /= denom;
         }

@@ -432,3 +432,38 @@ fn olmoe_full_projection_qk_norm_parity() {
     drop(model);
     let _ = fs::remove_file(&path);
 }
+
+#[test]
+fn parallel_decode_experts_matches_sequential_threads() {
+    for kv in [KvCacheDtype::F16, KvCacheDtype::Q8_0] {
+        let bytes = qwen2moe_bytes(false);
+        let path = write_model(&bytes, "parallel_decode");
+        let model = Model::load_with_repack(&path, AlignmentPolicy::Gguf, rustllm_core::RepackMode::Off).unwrap();
+        let mut cfg1 = engine_cfg(KernelBackend::Auto, 8 * EXPERT_BYTES);
+        cfg1.threads = 1;
+        cfg1.kv_dtype = kv;
+        let mut cfg2 = cfg1.clone();
+        cfg2.threads = 2;
+        let mut e1 = Engine::new(&model, cfg1).unwrap();
+        let mut e2 = Engine::new(&model, cfg2).unwrap();
+        let vocab = model.config().n_vocab;
+        let mut l1 = vec![0.0f32; vocab];
+        let mut l2 = vec![0.0f32; vocab];
+        e1.prefill(&[1, 2, 3, 4], &mut l1).unwrap();
+        e2.prefill(&[1, 2, 3, 4], &mut l2).unwrap();
+        assert!(max_abs(&l1, &l2) < 1e-4);
+        for tok in [5u32, 6, 7] {
+            e1.decode(tok, &mut l1).unwrap();
+            e2.decode(tok, &mut l2).unwrap();
+            assert!(max_abs(&l1, &l2) < 1e-4, "parallel decode mismatch kv={kv:?} tok={tok}");
+            assert!(cosine(&l1, &l2) >= 0.9999);
+        }
+        let s1 = e1.moe_cache_stats().unwrap();
+        let s2 = e2.moe_cache_stats().unwrap();
+        assert_eq!(s1.capacity, s2.capacity);
+        drop(e1);
+        drop(e2);
+        drop(model);
+        let _ = fs::remove_file(&path);
+    }
+}

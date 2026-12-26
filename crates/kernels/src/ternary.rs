@@ -22,6 +22,7 @@ pub const TERNARY_BLOCK_BYTES: usize = 10;
 /// F16 group scale. 10 bytes, alignment 2.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Default)]
 pub struct TernaryBlock {
     pub packed: [u8; 8],
     pub d: u16,
@@ -32,11 +33,6 @@ const _: () = {
     assert!(core::mem::align_of::<TernaryBlock>() == 2);
 };
 
-impl Default for TernaryBlock {
-    fn default() -> Self {
-        Self { packed: [0; 8], d: 0 }
-    }
-}
 
 /// Pack 32 ternary values (`-1`, `0`, `+1`) with an F16 scale into one block.
 pub fn pack_ternary_block(vals: &[i8], scale: f32) -> Result<TernaryBlock, String> {
@@ -85,7 +81,7 @@ pub struct TernaryMatrix<'a> {
 
 impl<'a> TernaryMatrix<'a> {
     pub fn new(blocks: &'a [TernaryBlock], nrows: usize, ncols: usize) -> Result<Self, String> {
-        if ncols == 0 || ncols % TERNARY_BLOCK != 0 {
+        if ncols == 0 || !ncols.is_multiple_of(TERNARY_BLOCK) {
             return Err(format!("ternary ncols must be a positive multiple of 32 (got {ncols})"));
         }
         let need = nrows
@@ -305,7 +301,7 @@ pub fn ternary_matvec(
                 let active = if nrows * nb >= 4096 { threads } else { 1 };
                 if active <= 1 {
                     unsafe {
-                        neon_ternary::gemv_row(&matrix.blocks, x, nb, y);
+                        neon_ternary::gemv_row(matrix.blocks, x, nb, y);
                     }
                     return Ok(());
                 }

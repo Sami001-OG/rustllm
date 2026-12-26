@@ -273,7 +273,7 @@ pub unsafe fn gemv_tq2_0_q8_0_avx2(
     nb_q8: usize,
     out: &mut [f32],
 ) {
-    debug_assert!(nb_q8 > 0 && nb_q8 % 8 == 0);
+    debug_assert!(nb_q8 > 0 && nb_q8.is_multiple_of(8));
     let nb_w = nb_q8 / 8;
     let nrows = out.len();
     debug_assert!(x.len() >= nrows * nb_w);
@@ -283,7 +283,7 @@ pub unsafe fn gemv_tq2_0_q8_0_avx2(
     for row in 0..nrows {
         let mut acc = _mm256_setzero_ps();
         for bi in 0..nb_w {
-            let xb = &*x.get_unchecked(row * nb_w + bi);
+            let xb = x.get_unchecked(row * nb_w + bi);
             let dw = f16_to_f32(xb.d);
             for group in 0..2 {
                 let q = _mm256_loadu_si256(xb.qs.as_ptr().add(group * 32) as *const __m256i);
@@ -296,7 +296,7 @@ pub unsafe fn gemv_tq2_0_q8_0_avx2(
                     };
                     let codes = _mm256_and_si256(shifted, m2);
                     let trits = _mm256_sub_epi8(codes, one);
-                    let yb = &*y.get_unchecked(bi * 8 + group * 4 + l);
+                    let yb = y.get_unchecked(bi * 8 + group * 4 + l);
                     let yv = _mm256_loadu_si256(yb.qs.as_ptr() as *const __m256i);
                     let p = dot_trits32_avx2(trits, yv, ones16);
                     let scale = dw * f16_to_f32(yb.d);
@@ -316,7 +316,7 @@ pub unsafe fn gemv_tq1_0_q8_0_avx2(
     nb_q8: usize,
     out: &mut [f32],
 ) {
-    debug_assert!(nb_q8 > 0 && nb_q8 % 8 == 0);
+    debug_assert!(nb_q8 > 0 && nb_q8.is_multiple_of(8));
     let nb_w = nb_q8 / 8;
     let nrows = out.len();
     debug_assert!(x.len() >= nrows * nb_w);
@@ -328,7 +328,7 @@ pub unsafe fn gemv_tq1_0_q8_0_avx2(
     for row in 0..nrows {
         let mut acc = _mm256_setzero_ps();
         for bi in 0..nb_w {
-            let xb = &*x.get_unchecked(row * nb_w + bi);
+            let xb = x.get_unchecked(row * nb_w + bi);
             let dw = f16_to_f32(xb.d);
             let qlo = _mm_loadu_si128(xb.qs.as_ptr() as *const __m128i);
             let qhi = _mm_loadu_si128(xb.qs.as_ptr().add(16) as *const __m128i);
@@ -337,7 +337,7 @@ pub unsafe fn gemv_tq1_0_q8_0_avx2(
                 let tlo = tq1_trits16_avx2(qlo, p3);
                 let thi = tq1_trits16_avx2(qhi, p3);
                 let trits = pair128_to_256(tlo, thi);
-                let yb = &*y.get_unchecked(bi * 8 + n);
+                let yb = y.get_unchecked(bi * 8 + n);
                 let yv = _mm256_loadu_si256(yb.qs.as_ptr() as *const __m256i);
                 let p = dot_trits32_avx2(trits, yv, ones16);
                 let scale = dw * f16_to_f32(yb.d);
@@ -348,7 +348,7 @@ pub unsafe fn gemv_tq1_0_q8_0_avx2(
                 let p3 = _mm256_set1_epi16(TQ_POW3_X86[n] as i16);
                 let t16 = tq1_trits16_avx2(qtail, p3);
                 let trits = pair128_to_256(t16, _mm_setzero_si128());
-                let yb = &*y.get_unchecked(bi * 8 + 5 + n / 2);
+                let yb = y.get_unchecked(bi * 8 + 5 + n / 2);
                 let y16 = _mm_loadu_si128(
                     yb.qs.as_ptr().add((n % 2) * 16) as *const __m128i
                 );
@@ -361,7 +361,7 @@ pub unsafe fn gemv_tq1_0_q8_0_avx2(
             let qh_rep = _mm_set1_epi32(qh_word as i32);
             let t16 = tq1_trits16_avx2(qh_rep, qh_pow3);
             let trits = pair128_to_256(t16, _mm_setzero_si128());
-            let yb = &*y.get_unchecked(bi * 8 + 7);
+            let yb = y.get_unchecked(bi * 8 + 7);
             let y16 = _mm_loadu_si128(yb.qs.as_ptr().add(16) as *const __m128i);
             let yv = pair128_to_256(y16, _mm_setzero_si128());
             let p = dot_trits32_avx2(trits, yv, ones16);
@@ -382,7 +382,7 @@ pub unsafe fn gemv_tq2_0_q8_0_avx512_vnni(
     nb_q8: usize,
     out: &mut [f32],
 ) {
-    debug_assert!(nb_q8 > 0 && nb_q8 % 8 == 0);
+    debug_assert!(nb_q8 > 0 && nb_q8.is_multiple_of(8));
     let nb_w = nb_q8 / 8;
     let nrows = out.len();
     debug_assert!(x.len() >= nrows * nb_w);
@@ -392,7 +392,7 @@ pub unsafe fn gemv_tq2_0_q8_0_avx512_vnni(
     for row in 0..nrows {
         let mut acc = _mm512_setzero_ps();
         for bi in 0..nb_w {
-            let xb = &*x.get_unchecked(row * nb_w + bi);
+            let xb = x.get_unchecked(row * nb_w + bi);
             let dw = f16_to_f32(xb.d);
             let q = _mm512_loadu_si512(xb.qs.as_ptr() as *const __m512i);
             for l in 0..4 {
@@ -406,8 +406,8 @@ pub unsafe fn gemv_tq2_0_q8_0_avx512_vnni(
                 let trits = _mm512_sub_epi8(codes, one);
                 let pos = _mm512_max_epi8(trits, zero_i);
                 let neg = _mm512_max_epi8(_mm512_sub_epi8(zero_i, trits), zero_i);
-                let ylo = &*y.get_unchecked(bi * 8 + l);
-                let yhi = &*y.get_unchecked(bi * 8 + 4 + l);
+                let ylo = y.get_unchecked(bi * 8 + l);
+                let yhi = y.get_unchecked(bi * 8 + 4 + l);
                 let vlo = _mm256_loadu_si256(ylo.qs.as_ptr() as *const __m256i);
                 let vhi = _mm256_loadu_si256(yhi.qs.as_ptr() as *const __m256i);
                 let yv = _mm512_inserti64x4(_mm512_castsi256_si512(vlo), vhi, 1);
@@ -552,7 +552,7 @@ pub unsafe fn gemv_tq2_0_packed4_avx2(
                         };
                         let codes = _mm256_and_si256(shifted, m2);
                         let trits = _mm256_sub_epi8(codes, one);
-                        let yb = &*y.get_unchecked(bi * 8 + group * 4 + l);
+                        let yb = y.get_unchecked(bi * 8 + group * 4 + l);
                         let yv = _mm256_loadu_si256(yb.qs.as_ptr() as *const __m256i);
                         let p = dot_trits32_avx2(trits, yv, ones16);
                         let scale = dw * f16_to_f32(yb.d);
@@ -601,7 +601,7 @@ pub unsafe fn gemv_tq1_0_packed4_avx2(
                     let tlo = tq1_trits16_avx2(qlo, p3);
                     let thi = tq1_trits16_avx2(qhi, p3);
                     let trits = pair128_to_256(tlo, thi);
-                    let yb = &*y.get_unchecked(bi * 8 + n);
+                    let yb = y.get_unchecked(bi * 8 + n);
                     let yv = _mm256_loadu_si256(yb.qs.as_ptr() as *const __m256i);
                     let p = dot_trits32_avx2(trits, yv, ones16);
                     let scale = dw * f16_to_f32(yb.d);
@@ -612,7 +612,7 @@ pub unsafe fn gemv_tq1_0_packed4_avx2(
                     let p3 = _mm256_set1_epi16(TQ_POW3_X86[n] as i16);
                     let t16 = tq1_trits16_avx2(qtail, p3);
                     let trits = pair128_to_256(t16, _mm_setzero_si128());
-                    let yb = &*y.get_unchecked(bi * 8 + 5 + n / 2);
+                    let yb = y.get_unchecked(bi * 8 + 5 + n / 2);
                     let y16 = _mm_loadu_si128(
                         yb.qs.as_ptr().add((n % 2) * 16) as *const __m128i
                     );
@@ -625,7 +625,7 @@ pub unsafe fn gemv_tq1_0_packed4_avx2(
                 let qh_rep = _mm_set1_epi32(qh_word as i32);
                 let t16 = tq1_trits16_avx2(qh_rep, qh_pow3);
                 let trits = pair128_to_256(t16, _mm_setzero_si128());
-                let yb = &*y.get_unchecked(bi * 8 + 7);
+                let yb = y.get_unchecked(bi * 8 + 7);
                 let y16 = _mm_loadu_si128(yb.qs.as_ptr().add(16) as *const __m128i);
                 let yv = pair128_to_256(y16, _mm_setzero_si128());
                 let p = dot_trits32_avx2(trits, yv, ones16);
@@ -673,8 +673,8 @@ pub unsafe fn gemv_tq2_0_packed4_avx512_vnni(
                     let trits = _mm512_sub_epi8(codes, one);
                     let pos = _mm512_max_epi8(trits, zero_i);
                     let neg = _mm512_max_epi8(_mm512_sub_epi8(zero_i, trits), zero_i);
-                    let ylo = &*y.get_unchecked(bi * 8 + l);
-                    let yhi = &*y.get_unchecked(bi * 8 + 4 + l);
+                    let ylo = y.get_unchecked(bi * 8 + l);
+                    let yhi = y.get_unchecked(bi * 8 + 4 + l);
                     let vlo = _mm256_loadu_si256(ylo.qs.as_ptr() as *const __m256i);
                     let vhi = _mm256_loadu_si256(yhi.qs.as_ptr() as *const __m256i);
                     let yv = _mm512_inserti64x4(_mm512_castsi256_si512(vlo), vhi, 1);
@@ -704,4 +704,633 @@ pub unsafe fn gemv_tq1_0_packed4_avx512(
     out: &mut [f32],
 ) {
     gemv_tq1_0_packed4_avx2(blocks, nb_w, y, out);
+}
+
+// ---------------------------------------------------------------------------
+// Native AVX2+FMA raw (unpacked) quantized kernels
+// ---------------------------------------------------------------------------
+//
+// These kernels execute directly on zero-copy mmap GGUF slices (Q4_K, Q6_K,
+// Q5_0, Q8_0) so MoE experts do not need load-time repacking RAM. Each GEMM
+// tile is weight-stationary across up to four tokens: weight bytes are decoded
+// once per block and dotted against all tokens in the tile.
+
+#[inline]
+pub fn avx2_fma_available() -> bool {
+    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+}
+
+#[inline]
+pub fn avx512f_bw_available() -> bool {
+    is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw")
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn hsum256_i32(v: __m256i) -> i32 {
+    let mut lanes = [0i32; 8];
+    _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, v);
+    lanes[0] + lanes[1] + lanes[2] + lanes[3] + lanes[4] + lanes[5] + lanes[6] + lanes[7]
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn load_i8x16(ptr: *const i8) -> __m256i {
+    _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr as *const __m128i))
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn madd16_acc(acc: __m256i, a: __m256i, b: __m256i, scale: i32) -> __m256i {
+    let p = _mm256_madd_epi16(a, b);
+    _mm256_add_epi32(acc, _mm256_mullo_epi32(p, _mm256_set1_epi32(scale)))
+}
+
+/// Q4_K x Q8_K GEMV/4-token GEMM directly over raw block slices.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn gemm_q4_k_q8_k_avx2(
+    x: &[BlockQ4_K],
+    y: &[BlockQ8_K],
+    nb: usize,
+    nrows: usize,
+    batch: usize,
+    out: *mut f32,
+    out_stride: usize,
+) {
+    debug_assert!(x.len() >= nrows * nb && y.len() >= batch * nb);
+    let m4 = _mm256_set1_epi8(0x0f);
+    let xp = x.as_ptr();
+    for row in 0..nrows {
+        let xrow = xp.add(row * nb);
+        let mut tb = 0usize;
+        while tb < batch {
+            let bt = (batch - tb).min(4);
+            let mut acc = [_mm256_setzero_si256(); 4];
+            let mut fsum = [0.0f32; 4];
+            for b in 0..nb {
+                let xb = &*xrow.add(b);
+                let dx = f16_to_f32(xb.d);
+                let dmin = f16_to_f32(xb.dmin);
+                let mut sc = [0i32; 8];
+                let mut mn = [0i32; 8];
+                for s in 0..8 {
+                    let (a, m) = get_scale_min_k4(s, &xb.scales);
+                    sc[s] = a as i32;
+                    mn[s] = m as i32;
+                }
+                for chunk in 0..4 {
+                    let q = _mm256_loadu_si256(
+                        xb.qs.as_ptr().add(chunk * 32) as *const __m256i
+                    );
+                    let lo = _mm256_and_si256(q, m4);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
+                    let lo0 = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(lo));
+                    let lo1 = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(lo, 1));
+                    let hi0 = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(hi));
+                    let hi1 = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(hi, 1));
+                    let s0 = sc[2 * chunk];
+                    let s1 = sc[2 * chunk + 1];
+                    for t in 0..bt {
+                        let yb = &*y.as_ptr().add((tb + t) * nb + b);
+                        let yp = yb.qs.as_ptr();
+                        let ylo = _mm256_add_epi32(
+                            _mm256_madd_epi16(
+                                lo0,
+                                load_i8x16(yp.add(chunk * 64)),
+                            ),
+                            _mm256_madd_epi16(
+                                lo1,
+                                load_i8x16(yp.add(chunk * 64 + 16)),
+                            ),
+                        );
+                        acc[t] = _mm256_add_epi32(
+                            acc[t],
+                            _mm256_mullo_epi32(ylo, _mm256_set1_epi32(s0)),
+                        );
+                        let yhi = _mm256_add_epi32(
+                            _mm256_madd_epi16(
+                                hi0,
+                                load_i8x16(yp.add(chunk * 64 + 32)),
+                            ),
+                            _mm256_madd_epi16(
+                                hi1,
+                                load_i8x16(yp.add(chunk * 64 + 48)),
+                            ),
+                        );
+                        acc[t] = _mm256_add_epi32(
+                            acc[t],
+                            _mm256_mullo_epi32(yhi, _mm256_set1_epi32(s1)),
+                        );
+                    }
+                }
+                for t in 0..bt {
+                    let yb = &*y.as_ptr().add((tb + t) * nb + b);
+                    let mut minsum = 0i32;
+                    for s in 0..8 {
+                        minsum += (yb.bsums[2 * s] as i32 + yb.bsums[2 * s + 1] as i32)
+                            * mn[s];
+                    }
+                    let sumi = hsum256_i32(acc[t]);
+                    fsum[t] += dx * yb.d * sumi as f32 - dmin * yb.d * minsum as f32;
+                    acc[t] = _mm256_setzero_si256();
+                }
+            }
+            for t in 0..bt {
+                *out.add((tb + t) * out_stride + row) = fsum[t];
+            }
+            tb += bt;
+        }
+    }
+}
+
+
+/// Q5_0 high-bit byte-mask for 8 bits: byte j = 0x10 if bit j is set.
+#[inline]
+fn spread8_mask(b: u8) -> u64 {
+    let b = b as u64;
+    let x = (b & 1)
+        | ((b & 2) << 7)
+        | ((b & 4) << 14)
+        | ((b & 8) << 21)
+        | ((b & 16) << 28)
+        | ((b & 32) << 35)
+        | ((b & 64) << 42)
+        | ((b & 128) << 49);
+    x << 4
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn q5_0_decode_vec(xb: &BlockQ5_0) -> __m256i {
+    let qh = u32::from_le_bytes(xb.qh);
+    let m_lo = _mm_set_epi64x(
+        spread8_mask((qh >> 8) as u8) as i64,
+        spread8_mask(qh as u8) as i64,
+    );
+    let m_hi = _mm_set_epi64x(
+        spread8_mask((qh >> 24) as u8) as i64,
+        spread8_mask((qh >> 16) as u8) as i64,
+    );
+    let hmask = _mm256_inserti128_si256(_mm256_castsi128_si256(m_lo), m_hi, 1);
+    let q = _mm_loadu_si128(xb.qs.as_ptr() as *const __m128i);
+    let m4 = _mm_set1_epi8(0x0f);
+    let lo = _mm_and_si128(q, m4);
+    let hi = _mm_and_si128(_mm_srli_epi16(q, 4), m4);
+    let vals = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+    _mm256_add_epi8(vals, hmask)
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn gemm_q5_0_q8_0_avx2(
+    x: &[BlockQ5_0],
+    y: &[BlockQ8_0],
+    nb: usize,
+    nrows: usize,
+    batch: usize,
+    out: *mut f32,
+    out_stride: usize,
+) {
+    debug_assert!(x.len() >= nrows * nb && y.len() >= batch * nb);
+    let ones = _mm256_set1_epi8(1);
+    let ones16 = _mm256_set1_epi16(1);
+    let xp = x.as_ptr();
+    for row in 0..nrows {
+        let xrow = xp.add(row * nb);
+        let mut tb = 0usize;
+        while tb < batch {
+            let bt = (batch - tb).min(4);
+            let mut fsum = [0.0f32; 4];
+            for b in 0..nb {
+                let xb = &*xrow.add(b);
+                let dx = f16_to_f32(xb.d);
+                let vals = q5_0_decode_vec(xb);
+                for t in 0..bt {
+                    let yb = &*y.as_ptr().add((tb + t) * nb + b);
+                    let yv = _mm256_loadu_si256(yb.qs.as_ptr() as *const __m256i);
+                    let products = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(vals, yv),
+                        ones16,
+                    );
+                    let ysum = hsum256_i32(_mm256_madd_epi16(
+                        _mm256_maddubs_epi16(ones, yv),
+                        ones16,
+                    ));
+                    let sumi = hsum256_i32(products) - 16 * ysum;
+                    fsum[t] += sumi as f32 * dx * f16_to_f32(yb.d);
+                }
+            }
+            for t in 0..bt {
+                *out.add((tb + t) * out_stride + row) = fsum[t];
+            }
+            tb += bt;
+        }
+    }
+}
+
+
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn gemm_q8_0_q8_0_avx2(
+    x: &[BlockQ8_0],
+    y: &[BlockQ8_0],
+    nb: usize,
+    nrows: usize,
+    batch: usize,
+    out: *mut f32,
+    out_stride: usize,
+) {
+    debug_assert!(x.len() >= nrows * nb && y.len() >= batch * nb);
+    let xp = x.as_ptr();
+    for row in 0..nrows {
+        let xrow = xp.add(row * nb);
+        let mut tb = 0usize;
+        while tb < batch {
+            let bt = (batch - tb).min(4);
+            let mut fsum = [0.0f32; 4];
+            for b in 0..nb {
+                let xb = &*xrow.add(b);
+                let dx = f16_to_f32(xb.d);
+                let xlo = load_i8x16(xb.qs.as_ptr());
+                let xhi = load_i8x16(xb.qs.as_ptr().add(16));
+                for t in 0..bt {
+                    let yb = &*y.as_ptr().add((tb + t) * nb + b);
+                    let p = _mm256_add_epi32(
+                        _mm256_madd_epi16(xlo, load_i8x16(yb.qs.as_ptr())),
+                        _mm256_madd_epi16(xhi, load_i8x16(yb.qs.as_ptr().add(16))),
+                    );
+                    fsum[t] += hsum256_i32(p) as f32 * dx * f16_to_f32(yb.d);
+                }
+            }
+            for t in 0..bt {
+                *out.add((tb + t) * out_stride + row) = fsum[t];
+            }
+            tb += bt;
+        }
+    }
+}
+
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn q6_k_chunk(ql: __m128i, qh: __m128i, shift: i32, nibble_hi: bool) -> __m128i {
+    let m4 = _mm_set1_epi8(0x0f);
+    let m3 = _mm_set1_epi8(0x03);
+    let low = if nibble_hi {
+        _mm_and_si128(_mm_srli_epi16(ql, 4), m4)
+    } else {
+        _mm_and_si128(ql, m4)
+    };
+    let qbits = match shift {
+        0 => qh,
+        2 => _mm_srli_epi16(qh, 2),
+        4 => _mm_srli_epi16(qh, 4),
+        _ => _mm_srli_epi16(qh, 6),
+    };
+    let high = _mm_and_si128(
+        _mm_slli_epi16(_mm_and_si128(qbits, m3), 4),
+        _mm_set1_epi8(0x30),
+    );
+    _mm_or_si128(low, high)
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn gemm_q6_k_q8_k_avx2(
+    x: &[BlockQ6_K],
+    y: &[BlockQ8_K],
+    nb: usize,
+    nrows: usize,
+    batch: usize,
+    out: *mut f32,
+    out_stride: usize,
+) {
+    debug_assert!(x.len() >= nrows * nb && y.len() >= batch * nb);
+    let sub32 = _mm_set1_epi8(32);
+    let xp = x.as_ptr();
+    for row in 0..nrows {
+        let xrow = xp.add(row * nb);
+        let mut tb = 0usize;
+        while tb < batch {
+            let bt = (batch - tb).min(4);
+            let mut fsum = [0.0f32; 4];
+            for b in 0..nb {
+                let xb = &*xrow.add(b);
+                let dx = f16_to_f32(xb.d);
+                let mut acc = [_mm256_setzero_si256(); 4];
+                for half in 0..2 {
+                    let qh_off = half * 32;
+                    let ql_off = half * 64;
+                    let qh0 = _mm_loadu_si128(xb.qh.as_ptr().add(qh_off) as *const __m128i);
+                    let qh1 = _mm_loadu_si128(xb.qh.as_ptr().add(qh_off + 16) as *const __m128i);
+                    let ql0 = _mm_loadu_si128(xb.ql.as_ptr().add(ql_off) as *const __m128i);
+                    let ql1 = _mm_loadu_si128(xb.ql.as_ptr().add(ql_off + 16) as *const __m128i);
+                    let ql2 = _mm_loadu_si128(xb.ql.as_ptr().add(ql_off + 32) as *const __m128i);
+                    let ql3 = _mm_loadu_si128(xb.ql.as_ptr().add(ql_off + 48) as *const __m128i);
+                    let chunks = [
+                        q6_k_chunk(ql0, qh0, 0, false),
+                        q6_k_chunk(ql1, qh1, 0, false),
+                        q6_k_chunk(ql2, qh0, 2, false),
+                        q6_k_chunk(ql3, qh1, 2, false),
+                        q6_k_chunk(ql0, qh0, 4, true),
+                        q6_k_chunk(ql1, qh1, 4, true),
+                        q6_k_chunk(ql2, qh0, 6, true),
+                        q6_k_chunk(ql3, qh1, 6, true),
+                    ];
+                    let scale_base = half * 8;
+                    for t in 0..bt {
+                        let yb = &*y.as_ptr().add((tb + t) * nb + b);
+                        let yp = yb.qs.as_ptr().add(half * 128);
+                        for c in 0..8 {
+                            let v = _mm_sub_epi8(chunks[c], sub32);
+                            let v16 = _mm256_cvtepi8_epi16(v);
+                            let y16 = load_i8x16(yp.add(c * 16));
+                            acc[t] = madd16_acc(
+                                acc[t],
+                                v16,
+                                y16,
+                                xb.scales[scale_base + c] as i32,
+                            );
+                        }
+                    }
+                }
+                for t in 0..bt {
+                    let yb = &*y.as_ptr().add((tb + t) * nb + b);
+                    fsum[t] += dx * yb.d * hsum256_i32(acc[t]) as f32;
+                    acc[t] = _mm256_setzero_si256();
+                }
+            }
+            for t in 0..bt {
+                *out.add((tb + t) * out_stride + row) = fsum[t];
+            }
+            tb += bt;
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// AVX-512F + AVX-512BW raw kernels (no VNNI required)
+// ---------------------------------------------------------------------------
+
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn hsum512_i32(v: __m512i) -> i32 {
+    let mut lanes = [0i32; 16];
+    _mm512_storeu_si512(lanes.as_mut_ptr() as *mut __m512i, v);
+    let mut s = 0i32;
+    for i in 0..16 {
+        s += lanes[i];
+    }
+    s
+}
+
+#[target_feature(enable = "avx512f,avx512bw,fma")]
+pub unsafe fn gemm_q4_k_q8_k_avx512(
+    x: &[BlockQ4_K],
+    y: &[BlockQ8_K],
+    nb: usize,
+    nrows: usize,
+    batch: usize,
+    out: *mut f32,
+    out_stride: usize,
+) {
+    debug_assert!(x.len() >= nrows * nb && y.len() >= batch * nb);
+    let m4 = _mm256_set1_epi8(0x0f);
+    let xp = x.as_ptr();
+    for row in 0..nrows {
+        let xrow = xp.add(row * nb);
+        let mut tb = 0usize;
+        while tb < batch {
+            let bt = (batch - tb).min(4);
+            let mut acc = [_mm512_setzero_si512(); 4];
+            let mut fsum = [0.0f32; 4];
+            for b in 0..nb {
+                let xb = &*xrow.add(b);
+                let dx = f16_to_f32(xb.d);
+                let dmin = f16_to_f32(xb.dmin);
+                let mut sc = [0i32; 8];
+                let mut mn = [0i32; 8];
+                for s in 0..8 {
+                    let (a, m) = get_scale_min_k4(s, &xb.scales);
+                    sc[s] = a as i32;
+                    mn[s] = m as i32;
+                }
+                for chunk in 0..4 {
+                    let q = _mm256_loadu_si256(
+                        xb.qs.as_ptr().add(chunk * 32) as *const __m256i
+                    );
+                    let lo = _mm256_and_si256(q, m4);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
+                    let lo16 = _mm512_cvtepu8_epi16(lo);
+                    let hi16 = _mm512_cvtepu8_epi16(hi);
+                    let s0 = sc[2 * chunk];
+                    let s1 = sc[2 * chunk + 1];
+                    for t in 0..bt {
+                        let yb = &*y.as_ptr().add((tb + t) * nb + b);
+                        let yp = yb.qs.as_ptr();
+                        let ylo = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+                            yp.add(chunk * 64) as *const __m256i,
+                        ));
+                        let p0 = _mm512_madd_epi16(lo16, ylo);
+                        acc[t] = _mm512_add_epi32(
+                            acc[t],
+                            _mm512_mullo_epi32(p0, _mm512_set1_epi32(s0)),
+                        );
+                        let yhi = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+                            yp.add(chunk * 64 + 32) as *const __m256i,
+                        ));
+                        let p1 = _mm512_madd_epi16(hi16, yhi);
+                        acc[t] = _mm512_add_epi32(
+                            acc[t],
+                            _mm512_mullo_epi32(p1, _mm512_set1_epi32(s1)),
+                        );
+                    }
+                }
+                for t in 0..bt {
+                    let yb = &*y.as_ptr().add((tb + t) * nb + b);
+                    let mut minsum = 0i32;
+                    for s in 0..8 {
+                        minsum += (yb.bsums[2 * s] as i32 + yb.bsums[2 * s + 1] as i32)
+                            * mn[s];
+                    }
+                    let sumi = hsum512_i32(acc[t]);
+                    fsum[t] += dx * yb.d * sumi as f32 - dmin * yb.d * minsum as f32;
+                    acc[t] = _mm512_setzero_si512();
+                }
+            }
+            for t in 0..bt {
+                *out.add((tb + t) * out_stride + row) = fsum[t];
+            }
+            tb += bt;
+        }
+    }
+}
+
+
+#[target_feature(enable = "avx512f,avx512bw,fma")]
+pub unsafe fn gemm_q5_0_q8_0_avx512(
+    x: &[BlockQ5_0],
+    y: &[BlockQ8_0],
+    nb: usize,
+    nrows: usize,
+    batch: usize,
+    out: *mut f32,
+    out_stride: usize,
+) {
+    debug_assert!(x.len() >= nrows * nb && y.len() >= batch * nb);
+    let xp = x.as_ptr();
+    for row in 0..nrows {
+        let xrow = xp.add(row * nb);
+        let mut tb = 0usize;
+        while tb < batch {
+            let bt = (batch - tb).min(4);
+            let mut fsum = [0.0f32; 4];
+            for b in 0..nb {
+                let xb = &*xrow.add(b);
+                let dx = f16_to_f32(xb.d);
+                let vals = _mm512_cvtepu8_epi16(q5_0_decode_vec(xb));
+                for t in 0..bt {
+                    let yb = &*y.as_ptr().add((tb + t) * nb + b);
+                    let yv = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+                        yb.qs.as_ptr() as *const __m256i,
+                    ));
+                    let p = _mm512_madd_epi16(vals, yv);
+                    fsum[t] += hsum512_i32(p) as f32 * dx * f16_to_f32(yb.d);
+                }
+            }
+            for t in 0..bt {
+                *out.add((tb + t) * out_stride + row) = fsum[t];
+            }
+            tb += bt;
+        }
+    }
+}
+
+
+#[target_feature(enable = "avx512f,avx512bw,fma")]
+pub unsafe fn gemm_q8_0_q8_0_avx512(
+    x: &[BlockQ8_0],
+    y: &[BlockQ8_0],
+    nb: usize,
+    nrows: usize,
+    batch: usize,
+    out: *mut f32,
+    out_stride: usize,
+) {
+    debug_assert!(x.len() >= nrows * nb && y.len() >= batch * nb);
+    let xp = x.as_ptr();
+    for row in 0..nrows {
+        let xrow = xp.add(row * nb);
+        let mut tb = 0usize;
+        while tb < batch {
+            let bt = (batch - tb).min(4);
+            let mut fsum = [0.0f32; 4];
+            for b in 0..nb {
+                let xb = &*xrow.add(b);
+                let dx = f16_to_f32(xb.d);
+                let xv = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+                    xb.qs.as_ptr() as *const __m256i,
+                ));
+                for t in 0..bt {
+                    let yb = &*y.as_ptr().add((tb + t) * nb + b);
+                    let yv = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+                        yb.qs.as_ptr() as *const __m256i,
+                    ));
+                    let p = _mm512_madd_epi16(xv, yv);
+                    fsum[t] += hsum512_i32(p) as f32 * dx * f16_to_f32(yb.d);
+                }
+            }
+            for t in 0..bt {
+                *out.add((tb + t) * out_stride + row) = fsum[t];
+            }
+            tb += bt;
+        }
+    }
+}
+
+
+#[target_feature(enable = "avx512f,avx512bw,fma")]
+pub unsafe fn gemm_q6_k_q8_k_avx512(
+    x: &[BlockQ6_K],
+    y: &[BlockQ8_K],
+    nb: usize,
+    nrows: usize,
+    batch: usize,
+    out: *mut f32,
+    out_stride: usize,
+) {
+    debug_assert!(x.len() >= nrows * nb && y.len() >= batch * nb);
+    let sub32 = _mm256_set1_epi8(32);
+    let xp = x.as_ptr();
+    for row in 0..nrows {
+        let xrow = xp.add(row * nb);
+        let mut tb = 0usize;
+        while tb < batch {
+            let bt = (batch - tb).min(4);
+            let mut fsum = [0.0f32; 4];
+            for b in 0..nb {
+                let xb = &*xrow.add(b);
+                let dx = f16_to_f32(xb.d);
+                let mut acc = [_mm512_setzero_si512(); 4];
+                for half in 0..2 {
+                    let qh_off = half * 32;
+                    let ql_off = half * 64;
+                    let qh0 = _mm_loadu_si128(xb.qh.as_ptr().add(qh_off) as *const __m128i);
+                    let qh1 = _mm_loadu_si128(xb.qh.as_ptr().add(qh_off + 16) as *const __m128i);
+                    let ql0 = _mm_loadu_si128(xb.ql.as_ptr().add(ql_off) as *const __m128i);
+                    let ql1 = _mm_loadu_si128(xb.ql.as_ptr().add(ql_off + 16) as *const __m128i);
+                    let ql2 = _mm_loadu_si128(xb.ql.as_ptr().add(ql_off + 32) as *const __m128i);
+                    let ql3 = _mm_loadu_si128(xb.ql.as_ptr().add(ql_off + 48) as *const __m128i);
+                    let chunks = [
+                        q6_k_chunk(ql0, qh0, 0, false),
+                        q6_k_chunk(ql1, qh1, 0, false),
+                        q6_k_chunk(ql2, qh0, 2, false),
+                        q6_k_chunk(ql3, qh1, 2, false),
+                        q6_k_chunk(ql0, qh0, 4, true),
+                        q6_k_chunk(ql1, qh1, 4, true),
+                        q6_k_chunk(ql2, qh0, 6, true),
+                        q6_k_chunk(ql3, qh1, 6, true),
+                    ];
+                    let scale_base = half * 8;
+                    for t in 0..bt {
+                        let yb = &*y.as_ptr().add((tb + t) * nb + b);
+                        let yp = yb.qs.as_ptr().add(half * 128);
+                        for pair in 0..4 {
+                            let c0 = chunks[2 * pair];
+                            let c1 = chunks[2 * pair + 1];
+                            let combined = _mm256_inserti128_si256(
+                                _mm256_castsi128_si256(c0),
+                                c1,
+                                1,
+                            );
+                            let signed = _mm256_sub_epi8(combined, sub32);
+                            let v16 = _mm512_cvtepi8_epi16(signed);
+                            let y16 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+                                yp.add(pair * 32) as *const __m256i,
+                            ));
+                            let p = _mm512_madd_epi16(v16, y16);
+                            let s0 = xb.scales[scale_base + 2 * pair] as i32;
+                            let s1 = xb.scales[scale_base + 2 * pair + 1] as i32;
+                            let sv = _mm512_inserti64x4(
+                                _mm512_castsi256_si512(_mm256_set1_epi32(s0)),
+                                _mm256_set1_epi32(s1),
+                                1,
+                            );
+                            acc[t] = _mm512_add_epi32(
+                                acc[t],
+                                _mm512_mullo_epi32(p, sv),
+                            );
+                        }
+                    }
+                }
+                for t in 0..bt {
+                    let yb = &*y.as_ptr().add((tb + t) * nb + b);
+                    fsum[t] += dx * yb.d * hsum512_i32(acc[t]) as f32;
+                    acc[t] = _mm512_setzero_si512();
+                }
+            }
+            for t in 0..bt {
+                *out.add((tb + t) * out_stride + row) = fsum[t];
+            }
+            tb += bt;
+        }
+    }
 }

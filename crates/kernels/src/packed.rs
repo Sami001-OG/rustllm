@@ -218,19 +218,19 @@ pub fn packed_block_count_for(ty: TensorType, nrows: usize, ncols: usize) -> Res
     let groups = nrows.div_ceil(Q4K_PACK_GROUP);
     match ty {
         TensorType::Q4_K => {
-            if ncols % QK_K != 0 { return Err(format!("packed Q4_K requires ncols multiple of {QK_K} (got {ncols})")); }
+            if !ncols.is_multiple_of(QK_K) { return Err(format!("packed Q4_K requires ncols multiple of {QK_K} (got {ncols})")); }
             groups.checked_mul(ncols / QK_K).ok_or_else(|| "packed Q4_K block count overflow".into())
         }
         TensorType::Q6_K => {
-            if ncols % QK_K != 0 { return Err(format!("packed Q6_K requires ncols multiple of {QK_K} (got {ncols})")); }
+            if !ncols.is_multiple_of(QK_K) { return Err(format!("packed Q6_K requires ncols multiple of {QK_K} (got {ncols})")); }
             groups.checked_mul(ncols / QK_K).ok_or_else(|| "packed Q6_K block count overflow".into())
         }
         TensorType::Q5_0 => {
-            if ncols % QK8_0 != 0 { return Err(format!("packed Q5_0 requires ncols multiple of {QK8_0} (got {ncols})")); }
+            if !ncols.is_multiple_of(QK8_0) { return Err(format!("packed Q5_0 requires ncols multiple of {QK8_0} (got {ncols})")); }
             groups.checked_mul(ncols / QK8_0).ok_or_else(|| "packed Q5_0 block count overflow".into())
         }
         TensorType::TQ1_0 | TensorType::TQ2_0 => {
-            if ncols % QK_K != 0 { return Err(format!("packed {} requires ncols multiple of {QK_K} (got {ncols})", ty.name())); }
+            if !ncols.is_multiple_of(QK_K) { return Err(format!("packed {} requires ncols multiple of {QK_K} (got {ncols})", ty.name())); }
             groups.checked_mul(ncols / QK_K).ok_or_else(|| "packed ternary block count overflow".into())
         }
         other => Err(format!("no packed format for tensor type {}", other.name())),
@@ -270,7 +270,7 @@ pub fn pack_tensor(
 
 /// Pack Q6_K matrix rows into 4-row interleaved blocks.
 pub fn pack_q6_k(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<PackedQ6KBlock4>, String> {
-    if ncols == 0 || ncols % QK_K != 0 {
+    if ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err(format!("packed Q6_K requires ncols multiple of {QK_K} (got {ncols})"));
     }
     let nb = ncols / QK_K;
@@ -303,7 +303,7 @@ pub fn pack_q6_k(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<PackedQ6
 
 /// Pack Q5_0 matrix rows into 4-row interleaved blocks (raw 22-byte blocks).
 pub fn pack_q5_0(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<PackedQ5_0Block4>, String> {
-    if ncols == 0 || ncols % QK8_0 != 0 {
+    if ncols == 0 || !ncols.is_multiple_of(QK8_0) {
         return Err(format!("packed Q5_0 requires ncols multiple of {QK8_0} (got {ncols})"));
     }
     let nb = ncols / QK8_0;
@@ -335,7 +335,7 @@ pub fn packed_q4k_block_count(nrows: usize, ncols: usize) -> Result<usize, Strin
     if nrows == 0 || ncols == 0 {
         return Err("packed Q4_K matrix dimensions must be non-zero".into());
     }
-    if ncols % QK_K != 0 {
+    if !ncols.is_multiple_of(QK_K) {
         return Err(format!(
             "packed Q4_K requires ncols to be a multiple of {QK_K} (got {ncols})"
         ));
@@ -362,7 +362,7 @@ pub fn pack_q4_k(
     ncols: usize,
 ) -> Result<Vec<PackedQ4KBlock4>, String> {
     let nb = ncols / QK_K;
-    if ncols == 0 || ncols % QK_K != 0 {
+    if ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err(format!(
             "packed Q4_K requires ncols to be a multiple of {QK_K} (got {ncols})"
         ));
@@ -416,7 +416,7 @@ pub fn pack_q4_k(
 
 /// Pack TQ1_0 matrix rows into 4-row interleaved blocks.
 pub fn pack_tq1_0(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<PackedTQ1_0Block4>, String> {
-    if ncols == 0 || ncols % QK_K != 0 {
+    if ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err(format!("packed TQ1_0 requires ncols multiple of {QK_K} (got {ncols})"));
     }
     let nb = ncols / QK_K;
@@ -448,7 +448,7 @@ pub fn pack_tq1_0(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<PackedT
 
 /// Pack TQ2_0 matrix rows into 4-row interleaved blocks.
 pub fn pack_tq2_0(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<PackedTQ2_0Block4>, String> {
-    if ncols == 0 || ncols % QK_K != 0 {
+    if ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err(format!("packed TQ2_0 requires ncols multiple of {QK_K} (got {ncols})"));
     }
     let nb = ncols / QK_K;

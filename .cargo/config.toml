@@ -1,0 +1,9 @@
+# Release binaries use panic=abort. Disabling unwind tables and dropping the
+# build ID saves binary size on the supported CPU targets (AArch64 Android and
+# x86_64 Linux) without affecting numerical behavior or linker portability
+# (GNU ld, gold and lld all accept -Wl,--build-id=none).
+[target.'cfg(any(target_os = "android", target_os = "linux"))']
+rustflags = [
+    "-C", "force-unwind-tables=no",
+    "-C", "link-arg=-Wl,--build-id=none",
+]

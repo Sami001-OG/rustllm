@@ -38,12 +38,12 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
-fn run_mode(model: &Model, cache_bytes: usize) {
+fn run_mode(model: &Model, cache_bytes: usize, threads: usize) {
     let cfg = EngineConfig {
         max_seq: 64,
         kv_dtype: KvCacheDtype::F16,
         backend: KernelBackend::Auto,
-        threads: 1,
+        threads,
         prefill_batch: 8,
         rope_layout_override: None,
         moe_cache_bytes: cache_bytes,
@@ -77,7 +77,7 @@ fn run_mode(model: &Model, cache_bytes: usize) {
     assert_eq!(
         after - before,
         0,
-        "MoE prefill/decode/sampling (cache_bytes={cache_bytes}) allocated {} time(s)",
+        "MoE prefill/decode/sampling (cache_bytes={cache_bytes}, threads={threads}) allocated {} time(s)",
         after - before
     );
     assert!(tok < vocab as u32);
@@ -100,8 +100,10 @@ fn moe_prefill_decode_and_sampling_are_zero_allocation() {
     let path = std::env::temp_dir().join(format!("rustllm_moe_zero_{}.gguf", std::process::id()));
     fs::write(&path, &bytes).unwrap();
     let model = Model::load(&path, AlignmentPolicy::Gguf).unwrap();
-    run_mode(&model, 2 * common::EXPERT_BYTES);
-    run_mode(&model, 0);
+    for threads in [1usize, 2] {
+        run_mode(&model, 2 * common::EXPERT_BYTES, threads);
+        run_mode(&model, 0, threads);
+    }
     drop(model);
     let _ = fs::remove_file(&path);
 }

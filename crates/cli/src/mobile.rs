@@ -1,3 +1,18 @@
+#![allow(
+    clippy::needless_range_loop,
+    clippy::field_reassign_with_default,
+    clippy::vec_init_then_push,
+    clippy::manual_clamp,
+    clippy::len_without_is_empty,
+    clippy::manual_checked_ops,
+    clippy::manual_memcpy,
+    clippy::large_enum_variant,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::if_same_then_else,
+    clippy::too_many_arguments,
+    clippy::unnecessary_cast
+)]
 //! Optional UniFFI mobile bindings (`--features uniffi`).
 //!
 //! Exposes an owned `MobileLlm` session object (model + tokenizer + engine)

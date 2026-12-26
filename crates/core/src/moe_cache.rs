@@ -151,7 +151,7 @@ impl MoeHotCache {
             return false;
         }
         let key = Self::key(layer, expert);
-        self.keys.iter().any(|&k| k == key)
+        self.keys.contains(&key)
     }
 
     #[inline]
@@ -176,7 +176,7 @@ impl MoeHotCache {
             return CacheAccess::Hit(slot);
         }
         self.misses = self.misses.saturating_add(1);
-        if self.keys.iter().any(|&k| k == u64::MAX) {
+        if self.keys.contains(&u64::MAX) {
             // Warm up free slots eagerly.
             return CacheAccess::Miss { admit: true };
         }

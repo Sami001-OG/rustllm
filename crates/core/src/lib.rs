@@ -1,3 +1,18 @@
+#![allow(
+    clippy::needless_range_loop,
+    clippy::field_reassign_with_default,
+    clippy::vec_init_then_push,
+    clippy::manual_clamp,
+    clippy::len_without_is_empty,
+    clippy::manual_checked_ops,
+    clippy::manual_memcpy,
+    clippy::large_enum_variant,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::if_same_then_else,
+    clippy::too_many_arguments,
+    clippy::unnecessary_cast
+)]
 //! Core runtime for rustllm: zero-copy GGUF v3 loader, quantization layouts,
 //! KV cache, pre-allocated scratch memory, transformer forward pass and
 //! sampling.
@@ -25,10 +40,12 @@ pub mod packfile;
 pub mod prefetch;
 pub mod sampler;
 pub mod scratch;
+pub mod speculative;
 
 pub use backend::{Backend, CpuBackend};
 pub use budget::{
-    kv_cache_bytes, plan_model, plan_model_path, plan_model_with, query_gpu_vram,
+    kv_cache_bytes, plan_model, plan_model_path, plan_model_path_with_draft, plan_model_with,
+    query_gpu_vram,
     query_system_memory, BudgetConfig, GpuLayersMode, GpuMemoryInfo, MemoryPlan, MoePlan,
     PlannedRepack, SystemMemory,
 };
@@ -44,8 +61,16 @@ pub use model::{LayerWeights, Model, ModelWeights, MoeWeights, RepackMode, Stack
 pub use moe_cache::{CacheAccess, MoeCacheStats, MoeHotCache};
 pub use prefetch::MmapPrefetcher;
 pub use packfile::{default_pack_path, write_pack_file, PackFileStats};
-pub use sampler::{sample_token, sample_token_with_history, Rng, SampleParams, SamplingScratch};
+pub use sampler::{
+    fill_sampling_distribution, sample_from_distribution, sample_from_filled, sample_residual,
+    sample_token, sample_token_with_history, Rng, SampleParams, SamplingScratch,
+};
 pub use scratch::Scratch;
+pub use speculative::{
+    argmax_logits, verify_draft_stochastic_step, verify_greedy_logits,
+    verify_greedy_penalized_step, verify_ngram_stochastic_step, NgramIndex, SpeculativeStats,
+    VerifyResult,
+};
 
 // Re-export quantization layouts so downstream crates only need `rustllm-core`.
 pub use rustllm_kernels::quant::{

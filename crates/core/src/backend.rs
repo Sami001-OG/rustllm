@@ -16,13 +16,13 @@
 
 use crate::config::ModelConfig;
 use crate::error::CoreError;
-use crate::kv_cache::KvCache;
+use crate::kv_cache::{KvCache, KvCacheDtype};
 use rustllm_kernels::{
     self as kernels, ComputeContext, KernelBackend, MatWeight, QuantScratch, Resolved, RopeLayout,
 };
 
 /// Static-dispatch execution backend used by [`crate::Engine`].
-pub trait Backend {
+pub trait Backend: Sync {
     /// Quantized matrix multiply over one or more weight matrices sharing the
     /// same activation batch.
     fn matmul_quant(
@@ -32,7 +32,34 @@ pub trait Backend {
         batch: usize,
         ys: &mut [&mut [f32]],
         quant: &mut QuantScratch,
+        exact_batch: bool,
     ) -> Result<(), CoreError>;
+
+    /// Serial variant for use inside an outer thread-pool dispatch.
+    fn matmul_quant_serial(
+        &self,
+        weights: &[MatWeight<'_>],
+        xs: &[f32],
+        batch: usize,
+        ys: &mut [&mut [f32]],
+        quant: &mut QuantScratch,
+    ) -> Result<(), CoreError> {
+        self.matmul_quant(weights, xs, batch, ys, quant, false)
+    }
+
+    /// Run `f(worker_id, task)` using at most `max_threads` workers, without
+    /// nesting thread-pool jobs. Default is sequential for non-CPU backends.
+    fn parallel_for(
+        &self,
+        n_tasks: usize,
+        max_threads: usize,
+        f: &(dyn Fn(usize, usize) + Sync),
+    ) {
+        let _ = max_threads;
+        for task in 0..n_tasks {
+            f(0, task);
+        }
+    }
 
     /// RMSNorm: `out = x / rms(x) * w`.
     fn rmsnorm(&self, x: &[f32], w: &[f32], out: &mut [f32], eps: f32);
@@ -65,6 +92,7 @@ pub trait Backend {
         attn_v: &mut [f32],
         scores: &mut [f32],
         out: &mut [f32],
+        prefix_exact_q8_k: bool,
     ) -> Result<(), CoreError>;
 
     /// Fused SiLU-gated linear unit: `gate[i] = silu(gate[i]) * up[i]`.
@@ -126,8 +154,36 @@ impl Backend for CpuBackend {
         batch: usize,
         ys: &mut [&mut [f32]],
         quant: &mut QuantScratch,
+        exact_batch: bool,
     ) -> Result<(), CoreError> {
-        kernels::matmul_multi(&self.ctx, weights, xs, batch, ys, quant).map_err(CoreError::Kernel)
+        let r = if exact_batch {
+            kernels::matmul_multi_verify(&self.ctx, weights, xs, batch, ys, quant)
+        } else {
+            kernels::matmul_multi(&self.ctx, weights, xs, batch, ys, quant)
+        };
+        r.map_err(CoreError::Kernel)
+    }
+
+    fn matmul_quant_serial(
+        &self,
+        weights: &[MatWeight<'_>],
+        xs: &[f32],
+        batch: usize,
+        ys: &mut [&mut [f32]],
+        quant: &mut QuantScratch,
+    ) -> Result<(), CoreError> {
+        kernels::matmul_multi_serial(&self.ctx, weights, xs, batch, ys, quant)
+            .map_err(CoreError::Kernel)
+    }
+
+    fn parallel_for(
+        &self,
+        n_tasks: usize,
+        max_threads: usize,
+        f: &(dyn Fn(usize, usize) + Sync),
+    ) {
+        self.ctx
+            .parallel_for_limited(n_tasks, max_threads, f);
     }
 
     #[inline]
@@ -163,6 +219,7 @@ impl Backend for CpuBackend {
         attn_v: &mut [f32],
         scores: &mut [f32],
         out: &mut [f32],
+        prefix_exact_q8_k: bool,
     ) -> Result<(), CoreError> {
         let hd = cfg.head_dim;
         let qd = cfg.q_dim;
@@ -174,6 +231,8 @@ impl Backend for CpuBackend {
         debug_assert!(attn_k.len() >= total_len * hd && attn_v.len() >= total_len * hd);
         debug_assert!(scores.len() >= start_pos + n_tokens);
         let attn_scale = 1.0f32 / (hd as f32).sqrt();
+        let prefix_q8 = prefix_exact_q8_k && kv.dtype() == KvCacheDtype::Q8_0;
+        let active_start = start_pos - (start_pos % crate::kv_cache::KV_K_GROUP);
         for h in 0..n_kv {
             kv.dequantize_head(
                 &self.ctx,
@@ -183,27 +242,62 @@ impl Backend for CpuBackend {
                 &mut attn_k[..total_len * hd],
                 &mut attn_v[..total_len * hd],
             )?;
-            for g in 0..group {
-                let qh = h * group + g;
+            if prefix_q8 {
                 for t in 0..n_tokens {
                     let valid = start_pos + t + 1;
-                    let q_off = t * qd + qh * hd;
-                    let q_slice = &q[q_off..q_off + hd];
-                    let row_scores = &mut scores[..valid];
-                    for p in 0..valid {
-                        let k_slice = &attn_k[p * hd..(p + 1) * hd];
-                        row_scores[p] = kernels::dot_f32(&self.ctx, q_slice, k_slice) * attn_scale;
-                    }
-                    self.softmax(row_scores);
-                    let out_slice = &mut out[q_off..q_off + hd];
-                    kernels::weighted_sum(
-                        &self.ctx,
-                        row_scores,
-                        &attn_v[..valid * hd],
-                        out_slice,
+                    let _ = kv.dequantize_k_prefix_q8(
+                        layer,
+                        h,
+                        active_start,
                         valid,
-                        hd,
+                        &mut attn_k[..total_len * hd],
                     );
+                    for g in 0..group {
+                        let qh = h * group + g;
+                        let q_off = t * qd + qh * hd;
+                        let q_slice = &q[q_off..q_off + hd];
+                        let row_scores = &mut scores[..valid];
+                        for p in 0..valid {
+                            let k_slice = &attn_k[p * hd..(p + 1) * hd];
+                            row_scores[p] =
+                                kernels::dot_f32(&self.ctx, q_slice, k_slice) * attn_scale;
+                        }
+                        self.softmax(row_scores);
+                        let out_slice = &mut out[q_off..q_off + hd];
+                        kernels::weighted_sum(
+                            &self.ctx,
+                            row_scores,
+                            &attn_v[..valid * hd],
+                            out_slice,
+                            valid,
+                            hd,
+                        );
+                    }
+                }
+            } else {
+                for g in 0..group {
+                    let qh = h * group + g;
+                    for t in 0..n_tokens {
+                        let valid = start_pos + t + 1;
+                        let q_off = t * qd + qh * hd;
+                        let q_slice = &q[q_off..q_off + hd];
+                        let row_scores = &mut scores[..valid];
+                        for p in 0..valid {
+                            let k_slice = &attn_k[p * hd..(p + 1) * hd];
+                            row_scores[p] =
+                                kernels::dot_f32(&self.ctx, q_slice, k_slice) * attn_scale;
+                        }
+                        self.softmax(row_scores);
+                        let out_slice = &mut out[q_off..q_off + hd];
+                        kernels::weighted_sum(
+                            &self.ctx,
+                            row_scores,
+                            &attn_v[..valid * hd],
+                            out_slice,
+                            valid,
+                            hd,
+                        );
+                    }
                 }
             }
         }

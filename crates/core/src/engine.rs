@@ -7,8 +7,8 @@ use crate::model::{FfnWeights, Model, ModelWeights, MoeWeights};
 use crate::moe;
 use crate::moe_cache::{CacheAccess, MoeCacheStats, MoeHotCache};
 use crate::prefetch::MmapPrefetcher;
-use crate::scratch::Scratch;
-use rustllm_kernels::{self as kernels, KernelBackend, MatWeight, Resolved};
+use crate::scratch::{Scratch, MOE_WORKERS};
+use rustllm_kernels::{self as kernels, KernelBackend, MatWeight, QuantScratch, Resolved};
 
 /// Default byte budget for the adaptive MoE hot-expert cache.
 pub const DEFAULT_MOE_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -89,6 +89,108 @@ pub fn default_threads() -> usize {
     }
 }
 
+/// Non-generic ownership bundle created once during engine construction.
+/// Keeping setup/validation here prevents cold initialization code from being
+/// duplicated for every `Backend` monomorphization.
+struct EngineParts<'m> {
+    cfg: ModelConfig,
+    weights: ModelWeights<'m>,
+    kv: KvCache,
+    scratch: Scratch,
+    moe_cache: MoeHotCache,
+    prefetcher: MmapPrefetcher,
+    max_seq: usize,
+    prefill_batch: usize,
+}
+
+#[inline(never)]
+fn build_engine_parts<'m>(
+    model: &'m Model,
+    config: &EngineConfig,
+) -> Result<EngineParts<'m>, CoreError> {
+    let mut cfg = model.config().clone();
+    if let Some(layout) = config.rope_layout_override {
+        cfg.rope_layout = layout;
+    }
+    if config.max_seq == 0 {
+        return Err(CoreError::Config("max_seq must be greater than zero".into()));
+    }
+    let max_seq = config.max_seq;
+    let prefill_batch = config.prefill_batch.clamp(1, 128);
+    let weights = model.weights()?;
+    let kv = KvCache::for_config(&cfg, max_seq, config.kv_dtype)?;
+    let scratch = Scratch::new(&cfg, max_seq, prefill_batch)?;
+    let mut slot_stride = 0usize;
+    let mut expert_instances = 0usize;
+    if cfg.n_expert > 0 {
+        for lw in &weights.layers {
+            if let FfnWeights::Moe(m) = &lw.ffn {
+                slot_stride = slot_stride.max(m.experts.expert_total_bytes());
+                expert_instances = expert_instances.saturating_add(m.experts.n_expert);
+            }
+        }
+    }
+    let cache_capacity = if cfg.n_expert > 0 && slot_stride > 0 && config.moe_cache_bytes > 0 {
+        (config.moe_cache_bytes / slot_stride).min(expert_instances)
+    } else {
+        0
+    };
+    let moe_cache = MoeHotCache::try_new(cache_capacity, slot_stride.max(1))?;
+    let prefetcher = if cfg.n_expert > 0 {
+        let gguf = model.gguf();
+        MmapPrefetcher::new(gguf.base_addr(), gguf.bytes().len())?
+    } else {
+        MmapPrefetcher::disabled()
+    };
+    Ok(EngineParts {
+        cfg,
+        weights,
+        kv,
+        scratch,
+        moe_cache,
+        prefetcher,
+        max_seq,
+        prefill_batch,
+    })
+}
+
+#[inline(never)]
+fn validate_logits_buffer(cfg: &ModelConfig, logits_out: &[f32]) -> Result<(), CoreError> {
+    if logits_out.len() != cfg.n_vocab {
+        return Err(CoreError::Format(format!(
+            "logits buffer length {} != vocab size {}",
+            logits_out.len(),
+            cfg.n_vocab
+        )));
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn validate_token_ids(cfg: &ModelConfig, tokens: &[u32]) -> Result<(), CoreError> {
+    for &tok in tokens {
+        if tok as usize >= cfg.n_vocab {
+            return Err(CoreError::InvalidToken {
+                token: tok,
+                vocab: cfg.n_vocab,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn validate_context_room(pos: usize, requested: usize, capacity: usize) -> Result<(), CoreError> {
+    if pos.checked_add(requested).is_none_or(|end| end > capacity) {
+        return Err(CoreError::ContextOverflow {
+            used: pos,
+            requested,
+            capacity,
+        });
+    }
+    Ok(())
+}
+
 /// Transformer inference engine: owns resolved weight handles, statically
 /// dispatched execution backend, KV cache, and pre-allocated scratch buffers.
 /// After construction, prefill and decode perform zero heap allocations.
@@ -126,42 +228,16 @@ impl<'m, B: Backend> Engine<'m, B> {
         config: EngineConfig,
         backend: B,
     ) -> Result<Self, CoreError> {
-        let mut cfg = model.config().clone();
-        if let Some(layout) = config.rope_layout_override {
-            cfg.rope_layout = layout;
-        }
-        if config.max_seq == 0 {
-            return Err(CoreError::Config("max_seq must be greater than zero".into()));
-        }
-        let max_seq = config.max_seq;
-        let prefill_batch = config.prefill_batch.clamp(1, 128);
-        let weights = model.weights()?;
-        let kv = KvCache::for_config(&cfg, max_seq, config.kv_dtype)?;
-        let scratch = Scratch::new(&cfg, max_seq, prefill_batch)?;
-        // Pre-allocate the MoE hot-expert cache once. Capacity is derived
-        // from the largest per-expert gate+up+down footprint across layers.
-        let mut slot_stride = 0usize;
-        let mut expert_instances = 0usize;
-        if cfg.n_expert > 0 {
-            for lw in &weights.layers {
-                if let FfnWeights::Moe(m) = &lw.ffn {
-                    slot_stride = slot_stride.max(m.experts.expert_total_bytes());
-                    expert_instances = expert_instances.saturating_add(m.experts.n_expert);
-                }
-            }
-        }
-        let cache_capacity = if cfg.n_expert > 0 && slot_stride > 0 && config.moe_cache_bytes > 0 {
-            (config.moe_cache_bytes / slot_stride).min(expert_instances)
-        } else {
-            0
-        };
-        let moe_cache = MoeHotCache::try_new(cache_capacity, slot_stride.max(1))?;
-        let prefetcher = if cfg.n_expert > 0 {
-            let gguf = model.gguf();
-            MmapPrefetcher::new(gguf.base_addr(), gguf.bytes().len())?
-        } else {
-            MmapPrefetcher::disabled()
-        };
+        let EngineParts {
+            cfg,
+            weights,
+            kv,
+            scratch,
+            moe_cache,
+            prefetcher,
+            max_seq,
+            prefill_batch,
+        } = build_engine_parts(model, &config)?;
         Ok(Self {
             model,
             cfg,
@@ -256,6 +332,21 @@ impl<'m, B: Backend> Engine<'m, B> {
     /// new appends overwrite old entries).
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.kv.reset();
+    }
+
+    /// Roll the KV cache and logical position back to `new_len` tokens
+    /// (zero heap allocations; exact F16/Q8_0 metadata restoration).
+    pub fn truncate(&mut self, new_len: usize) -> Result<(), CoreError> {
+        if new_len > self.pos {
+            return Err(CoreError::Format(format!(
+                "engine truncate to {new_len} beyond current position {}",
+                self.pos
+            )));
+        }
+        self.kv.truncate(new_len)?;
+        self.pos = new_len;
+        Ok(())
     }
 
     /// Run batched prefill over `tokens` starting at the current position and
@@ -267,33 +358,11 @@ impl<'m, B: Backend> Engine<'m, B> {
         if tokens.is_empty() {
             return Err(CoreError::Config("prefill requires at least one token".into()));
         }
-        if logits_out.len() != self.cfg.n_vocab {
-            return Err(CoreError::Format(format!(
-                "logits buffer length {} != vocab size {}",
-                logits_out.len(),
-                self.cfg.n_vocab
-            )));
-        }
+        validate_logits_buffer(&self.cfg, logits_out)?;
         let start = self.pos;
         let total = tokens.len();
-        if start
-            .checked_add(total)
-            .map_or(true, |end| end > self.max_seq)
-        {
-            return Err(CoreError::ContextOverflow {
-                used: start,
-                requested: total,
-                capacity: self.max_seq,
-            });
-        }
-        for &tok in tokens {
-            if tok as usize >= self.cfg.n_vocab {
-                return Err(CoreError::InvalidToken {
-                    token: tok,
-                    vocab: self.cfg.n_vocab,
-                });
-            }
-        }
+        validate_context_room(start, total, self.max_seq)?;
+        validate_token_ids(&self.cfg, tokens)?;
 
         // In offline-sidecar mode, release any resident packed sidecar pages
         // before prefill reads the raw GGUF matrix rows (prefill still uses
@@ -319,6 +388,9 @@ impl<'m, B: Backend> Engine<'m, B> {
                     start + off,
                     chunk,
                     true,
+                    false,
+                    true,
+                    false,
                     logits_out,
                 )?;
             } else {
@@ -334,6 +406,9 @@ impl<'m, B: Backend> Engine<'m, B> {
                     start + off,
                     chunk,
                     false,
+                    false,
+                    true,
+                    false,
                     &mut [],
                 )?;
             }
@@ -344,28 +419,65 @@ impl<'m, B: Backend> Engine<'m, B> {
         Ok(())
     }
 
-    /// Decode a single token at the current position. Zero heap allocations.
-    pub fn decode(&mut self, token: u32, logits_out: &mut [f32]) -> Result<(), CoreError> {
-        if token as usize >= self.cfg.n_vocab {
-            return Err(CoreError::InvalidToken {
-                token,
-                vocab: self.cfg.n_vocab,
-            });
+    /// Append `tokens` at the current position and run one batched forward
+    /// pass, writing full-vocabulary logits for EVERY token into `logits_all`
+    /// (`tokens.len() * n_vocab` floats, token-major). Used by speculative
+    /// verification; zero heap allocations.
+    pub fn verify_tokens(
+        &mut self,
+        tokens: &[u32],
+        logits_all: &mut [f32],
+    ) -> Result<(), CoreError> {
+        if tokens.is_empty() {
+            return Err(CoreError::Config("verify_tokens requires at least one token".into()));
         }
-        if logits_out.len() != self.cfg.n_vocab {
+        let vocab = self.cfg.n_vocab;
+        if logits_all.len() != tokens.len() * vocab {
             return Err(CoreError::Format(format!(
-                "logits buffer length {} != vocab size {}",
-                logits_out.len(),
-                self.cfg.n_vocab
+                "verify logits length {} != tokens {} * vocab {vocab}",
+                logits_all.len(),
+                tokens.len()
             )));
         }
-        if self.pos >= self.max_seq {
-            return Err(CoreError::ContextOverflow {
-                used: self.pos,
-                requested: 1,
-                capacity: self.max_seq,
-            });
+        let start = self.pos;
+        let total = tokens.len();
+        validate_context_room(start, total, self.max_seq)?;
+        validate_token_ids(&self.cfg, tokens)?;
+        self.model.release_sidecar_pages();
+        let mut off = 0usize;
+        while off < total {
+            let n = (total - off).min(self.prefill_batch);
+            let chunk = &tokens[off..off + n];
+            let out = &mut logits_all[off * vocab..(off + n) * vocab];
+            forward_chunk(
+                &self.cfg,
+                &self.weights,
+                &self.backend,
+                &mut self.kv,
+                &mut self.scratch,
+                &mut self.moe_cache,
+                &self.prefetcher,
+                self.model.gguf(),
+                start + off,
+                chunk,
+                true,
+                true,
+                true,
+                true,
+                out,
+            )?;
+            off += n;
         }
+        self.model.release_raw_packed_pages();
+        self.pos = start + total;
+        Ok(())
+    }
+
+    /// Decode a single token at the current position. Zero heap allocations.
+    pub fn decode(&mut self, token: u32, logits_out: &mut [f32]) -> Result<(), CoreError> {
+        validate_logits_buffer(&self.cfg, logits_out)?;
+        validate_token_ids(&self.cfg, &[token])?;
+        validate_context_room(self.pos, 1, self.max_seq)?;
         forward_chunk(
             &self.cfg,
             &self.weights,
@@ -378,6 +490,9 @@ impl<'m, B: Backend> Engine<'m, B> {
             self.pos,
             &[token],
             true,
+            false,
+            true,
+            false,
             logits_out,
         )?;
         self.pos += 1;
@@ -417,6 +532,9 @@ fn forward_chunk<B: Backend>(
     start_pos: usize,
     tokens: &[u32],
     want_logits: bool,
+    all_logits: bool,
+    prefix_exact_q8_k: bool,
+    exact_batch: bool,
     logits_out: &mut [f32],
 ) -> Result<(), CoreError> {
     let n = tokens.len();
@@ -436,8 +554,11 @@ fn forward_chunk<B: Backend>(
             capacity: kv.max_seq(),
         });
     }
-    if want_logits && logits_out.len() != cfg.n_vocab {
-        return Err(CoreError::Format("logits buffer size mismatch".into()));
+    if want_logits {
+        let need = if all_logits { n * cfg.n_vocab } else { cfg.n_vocab };
+        if logits_out.len() != need {
+            return Err(CoreError::Format("logits buffer size mismatch".into()));
+        }
     }
 
     // ---- Token embeddings (dequantize one row per token into the arena) ----
@@ -475,7 +596,7 @@ fn forward_chunk<B: Backend>(
                 &mut sc.v[..n * kvd],
             ];
             let ws = [lw.attn_q, lw.attn_k, lw.attn_v];
-            backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant)?;
+            backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
         }
 
         // ---- Optional Q/K RMSNorm before RoPE ----
@@ -571,13 +692,14 @@ fn forward_chunk<B: Backend>(
             &mut sc.attn_v,
             &mut sc.attn_scores,
             &mut sc.attn_out[..n * qd],
+            prefix_exact_q8_k,
         )?;
 
         // ---- Attention output projection + residual ----
         {
             let mut ys: [&mut [f32]; 1] = [&mut sc.proj[..n * ne]];
             let ws = [lw.attn_output];
-            backend.matmul_quant(&ws, &sc.attn_out[..n * qd], n, &mut ys, &mut sc.quant)?;
+            backend.matmul_quant(&ws, &sc.attn_out[..n * qd], n, &mut ys, &mut sc.quant, exact_batch)?;
         }
         for t in 0..n {
             let (_, x_after) = sc.x.split_at_mut(t * ne);
@@ -600,7 +722,7 @@ fn forward_chunk<B: Backend>(
                     let mut ys: [&mut [f32]; 2] =
                         [&mut sc.gate[..n * ffn], &mut sc.up[..n * ffn]];
                     let ws = [*gate, *up];
-                    backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant)?;
+                    backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
                 }
                 for t in 0..n {
                     let (_, gate_after) = sc.gate.split_at_mut(t * ffn);
@@ -612,12 +734,13 @@ fn forward_chunk<B: Backend>(
                     let xs: &[f32] = &sc.gate[..n * ffn];
                     let mut ys: [&mut [f32]; 1] = [&mut sc.proj[..n * ne]];
                     let ws = [*down];
-                    backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant)?;
+                    backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
                 }
             }
             FfnWeights::Moe(m) => {
                 forward_moe_into_proj(
                     cfg, m, backend, sc, moe_cache, prefetcher, gguf, l as u32, n,
+                    exact_batch,
                 )?;
             }
         }
@@ -627,16 +750,28 @@ fn forward_chunk<B: Backend>(
         }
     }
 
-    // ---- Final norm + LM head for the last token in the chunk ----
+    // ---- Final norm + LM head for the last token (or all tokens) ----
     if want_logits {
-        let last = n - 1;
-        {
-            let x_last = &sc.x[last * ne..(last + 1) * ne];
-            backend.rmsnorm(x_last, w.output_norm, &mut sc.xb[..ne], cfg.rms_eps);
+        if all_logits {
+            debug_assert_eq!(logits_out.len(), n * cfg.n_vocab);
+            for t in 0..n {
+                let x_t = &sc.x[ne * t..ne * (t + 1)];
+                let (_, xb_after) = sc.xb.split_at_mut(ne * t);
+                backend.rmsnorm(x_t, w.output_norm, &mut xb_after[..ne], cfg.rms_eps);
+            }
+            let mut ys: [&mut [f32]; 1] = [logits_out];
+            let ws = [w.output];
+            backend.matmul_quant(&ws, &sc.xb[..ne * n], n, &mut ys, &mut sc.quant, exact_batch)?;
+        } else {
+            let last = n - 1;
+            {
+                let x_last = &sc.x[last * ne..(last + 1) * ne];
+                backend.rmsnorm(x_last, w.output_norm, &mut sc.xb[..ne], cfg.rms_eps);
+            }
+            let mut ys: [&mut [f32]; 1] = [logits_out];
+            let ws = [w.output];
+            backend.matmul_quant(&ws, &sc.xb[..ne], 1, &mut ys, &mut sc.quant, exact_batch)?;
         }
-        let mut ys: [&mut [f32]; 1] = [logits_out];
-        let ws = [w.output];
-        backend.matmul_quant(&ws, &sc.xb[..ne], 1, &mut ys, &mut sc.quant)?;
     }
 
     Ok(())
@@ -657,6 +792,7 @@ fn forward_moe_into_proj<B: Backend>(
     gguf: &GgufFile,
     layer: u32,
     n: usize,
+    exact_batch: bool,
 ) -> Result<(), CoreError> {
     let ne = cfg.n_embd;
     let n_exp = cfg.n_expert;
@@ -673,7 +809,7 @@ fn forward_moe_into_proj<B: Backend>(
         let xs: &[f32] = &sc.xb[..n * ne];
         let mut ys: [&mut [f32]; 1] = [&mut sc.moe_logits[..n * n_exp]];
         let ws = [moe.router];
-        backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant)?;
+        backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
     }
 
     // 2. Gating + deterministic top-k selection per token.
@@ -749,98 +885,233 @@ fn forward_moe_into_proj<B: Backend>(
         }
     }
 
-    // 5. Routed experts: group tokens by expert, run batched gate/up/down
-    //    matmuls (reusing Q4_K/Q5_K/Q6_K weight rows across the token group),
-    //    then scatter-accumulate the weighted expert outputs into `proj`.
-    for ui in 0..unique {
-        let e = sc.moe_unique_experts[ui] as usize;
-        let mut batch_t = 0usize;
-        for idx in 0..max_pairs {
-            if sc.moe_selected[idx] as usize == e && sc.moe_weights[idx] != 0.0 {
-                let t = idx / k;
-                sc.moe_gather_tokens[batch_t] = t as u32;
-                sc.moe_gather_weights[batch_t] = sc.moe_weights[idx];
-                batch_t += 1;
-            }
-        }
-        if batch_t == 0 {
-            continue;
-        }
-        for i in 0..batch_t {
-            let t = sc.moe_gather_tokens[i] as usize;
-            sc.moe_xbatch[i * ne..(i + 1) * ne]
-                .copy_from_slice(&sc.xb[t * ne..(t + 1) * ne]);
-        }
-        let ex = &moe.experts;
-        let gate_src = ex.gate_expert_slice(e);
-        let up_src = ex.up_expert_slice(e);
-        let down_src = ex.down_expert_slice(e);
-        let access = cache.access(layer, e as u32);
-        {
-            let (gate_bytes, up_bytes, down_bytes) = match access {
-                CacheAccess::Hit(s) => {
-                    let g = ex.gate_expert_bytes;
-                    let u = ex.up_expert_bytes;
-                    let d = ex.down_expert_bytes;
-                    (
-                        cache.slot_slice(s, 0, g),
-                        cache.slot_slice(s, g, u),
-                        cache.slot_slice(s, g + u, d),
-                    )
-                }
-                CacheAccess::Miss { .. } => (gate_src, up_src, down_src),
+    // 5. Routed experts. Single-token decode parallelizes all active experts
+    //    in ONE thread-pool dispatch (each task runs serial gate+up/down with
+    //    a private pre-allocated scratch lane, eliminating per-expert
+    //    barriers). Batched prefill/verification groups tokens per unique
+    //    expert and runs the 4-token SIMD GEMM tile inside matmul_multi.
+    let parallel_decode = n == 1 && unique > 1 && backend.threads() > 1;
+    if parallel_decode {
+        let max_workers = backend.threads().min(MOE_WORKERS).max(1);
+        for ui in 0..unique {
+            let e = sc.moe_unique_experts[ui] as usize;
+            let status = match cache.access(layer, e as u32) {
+                CacheAccess::Hit(slot) => slot as i32,
+                CacheAccess::Miss { admit: false } => -1,
+                CacheAccess::Miss { admit: true } => -2,
             };
-            let gate_mw = MatWeight::new(ex.gate.ty, gate_bytes, width, ne)
-                .map_err(CoreError::Kernel)?;
-            let up_mw =
-                MatWeight::new(ex.up.ty, up_bytes, width, ne).map_err(CoreError::Kernel)?;
-            let down_mw =
-                MatWeight::new(ex.down.ty, down_bytes, ne, width).map_err(CoreError::Kernel)?;
-
-            {
-                let mut ys: [&mut [f32]; 2] = [
-                    &mut sc.moe_hidden[..batch_t * width],
-                    &mut sc.moe_up[..batch_t * width],
-                ];
-                backend.matmul_quant(
-                    &[gate_mw, up_mw],
-                    &sc.moe_xbatch[..batch_t * ne],
-                    batch_t,
-                    &mut ys,
-                    &mut sc.quant,
-                )?;
-            }
-            for i in 0..batch_t {
-                let off = i * width;
-                backend.swiglu(
-                    &mut sc.moe_hidden[off..off + width],
-                    &sc.moe_up[off..off + width],
+            sc.moe_expert_status[ui] = status;
+        }
+        let xb_ptr = sc.xb.as_ptr() as usize;
+        let hidden_ptr = sc.moe_worker_hidden.as_mut_ptr() as usize;
+        let up_ptr = sc.moe_worker_up.as_mut_ptr() as usize;
+        let down_ptr = sc.moe_down.as_mut_ptr() as usize;
+        let quant_ptr = sc.moe_worker_quant.as_mut_ptr() as usize;
+        let unique_ptr = sc.moe_unique_experts.as_ptr() as usize;
+        let status_ptr = sc.moe_expert_status.as_ptr() as usize;
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        {
+            let cache_ref: &MoeHotCache = cache;
+            let failed_ref = &failed;
+            let backend_ref = backend;
+            backend.parallel_for(unique, max_workers, &|wid, ui| {
+                // SAFETY: each task writes its own `ui` down slot and its
+                // worker id maps to a private hidden/up/quant scratch lane.
+                // Cache slots and mmap expert slices are immutable here;
+                // admitted misses are inserted after the barrier completes.
+                unsafe {
+                    let e = *(unique_ptr as *const u32).add(ui) as usize;
+                    let status = *(status_ptr as *const i32).add(ui);
+                    let ex = &moe.experts;
+                    let gate_src = ex.gate_expert_slice(e);
+                    let up_src = ex.up_expert_slice(e);
+                    let down_src = ex.down_expert_slice(e);
+                    let (gate_bytes, up_bytes, down_bytes) = if status >= 0 {
+                        let slot = status as usize;
+                        let g = ex.gate_expert_bytes;
+                        let u = ex.up_expert_bytes;
+                        let d = ex.down_expert_bytes;
+                        (
+                            cache_ref.slot_slice(slot, 0, g),
+                            cache_ref.slot_slice(slot, g, u),
+                            cache_ref.slot_slice(slot, g + u, d),
+                        )
+                    } else {
+                        (gate_src, up_src, down_src)
+                    };
+                    let gate_mw = match MatWeight::new(ex.gate.ty, gate_bytes, width, ne) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            failed_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    };
+                    let up_mw = match MatWeight::new(ex.up.ty, up_bytes, width, ne) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            failed_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    };
+                    let down_mw = match MatWeight::new(ex.down.ty, down_bytes, ne, width) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            failed_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    };
+                    let lane = wid.min(MOE_WORKERS - 1);
+                    let hidden = core::slice::from_raw_parts_mut(
+                        (hidden_ptr as *mut f32).add(lane * width),
+                        width,
+                    );
+                    let upbuf = core::slice::from_raw_parts_mut(
+                        (up_ptr as *mut f32).add(lane * width),
+                        width,
+                    );
+                    let down = core::slice::from_raw_parts_mut(
+                        (down_ptr as *mut f32).add(ui * ne),
+                        ne,
+                    );
+                    let quant = &mut *(quant_ptr as *mut QuantScratch).add(lane);
+                    let x = core::slice::from_raw_parts(xb_ptr as *const f32, ne);
+                    let mut ys: [&mut [f32]; 2] = [hidden, upbuf];
+                    if backend_ref
+                        .matmul_quant_serial(&[gate_mw, up_mw], x, 1, &mut ys, quant)
+                        .is_err()
+                    {
+                        failed_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                    backend_ref.swiglu(hidden, upbuf);
+                    let mut yd: [&mut [f32]; 1] = [down];
+                    if backend_ref
+                        .matmul_quant_serial(&[down_mw], hidden, 1, &mut yd, quant)
+                        .is_err()
+                    {
+                        failed_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(CoreError::Kernel("parallel MoE expert dispatch failed".into()));
+        }
+        for ui in 0..unique {
+            let e = sc.moe_unique_experts[ui] as usize;
+            let status = sc.moe_expert_status[ui];
+            let ex = &moe.experts;
+            if status == -2 {
+                cache.insert(
+                    layer,
+                    e as u32,
+                    ex.gate_expert_slice(e),
+                    ex.up_expert_slice(e),
+                    ex.down_expert_slice(e),
                 );
             }
-            {
-                let mut ys: [&mut [f32]; 1] = [&mut sc.moe_down[..batch_t * ne]];
-                backend.matmul_quant(
-                    &[down_mw],
-                    &sc.moe_hidden[..batch_t * width],
-                    batch_t,
-                    &mut ys,
-                    &mut sc.quant,
-                )?;
+            let mut w = 0.0f32;
+            for j in 0..k {
+                if sc.moe_selected[j] as usize == e {
+                    w = sc.moe_weights[j];
+                    break;
+                }
             }
+            let cell = ui * ne;
+            let (_, src_after) = sc.moe_down.split_at(cell);
+            backend.axpy(&mut sc.proj[..ne], &src_after[..ne], w);
         }
-        if let CacheAccess::Miss { admit: true } = access {
-            cache.insert(layer, e as u32, gate_src, up_src, down_src);
-        }
-        for i in 0..batch_t {
-            let t = sc.moe_gather_tokens[i] as usize;
-            let w = sc.moe_gather_weights[i];
-            let cell = t * ne;
-            let (_, out) = sc.proj.split_at_mut(cell);
-            // `out` starts at `t * ne`; use only the token's slice for axpy.
-            // Split to keep immutable alias discipline simple.
-            let (src_before, src_after) = sc.moe_down.split_at(i * ne);
-            let _ = src_before;
-            backend.axpy(&mut out[..ne], &src_after[..ne], w);
+    } else {
+        for ui in 0..unique {
+            let e = sc.moe_unique_experts[ui] as usize;
+            let mut batch_t = 0usize;
+            for idx in 0..max_pairs {
+                if sc.moe_selected[idx] as usize == e && sc.moe_weights[idx] != 0.0 {
+                    let t = idx / k;
+                    sc.moe_gather_tokens[batch_t] = t as u32;
+                    sc.moe_gather_weights[batch_t] = sc.moe_weights[idx];
+                    batch_t += 1;
+                }
+            }
+            if batch_t == 0 {
+                continue;
+            }
+            for i in 0..batch_t {
+                let t = sc.moe_gather_tokens[i] as usize;
+                sc.moe_xbatch[i * ne..(i + 1) * ne]
+                    .copy_from_slice(&sc.xb[t * ne..(t + 1) * ne]);
+            }
+            let ex = &moe.experts;
+            let gate_src = ex.gate_expert_slice(e);
+            let up_src = ex.up_expert_slice(e);
+            let down_src = ex.down_expert_slice(e);
+            let access = cache.access(layer, e as u32);
+            {
+                let (gate_bytes, up_bytes, down_bytes) = match access {
+                    CacheAccess::Hit(s) => {
+                        let g = ex.gate_expert_bytes;
+                        let u = ex.up_expert_bytes;
+                        let d = ex.down_expert_bytes;
+                        (
+                            cache.slot_slice(s, 0, g),
+                            cache.slot_slice(s, g, u),
+                            cache.slot_slice(s, g + u, d),
+                        )
+                    }
+                    CacheAccess::Miss { .. } => (gate_src, up_src, down_src),
+                };
+                let gate_mw = MatWeight::new(ex.gate.ty, gate_bytes, width, ne)
+                    .map_err(CoreError::Kernel)?;
+                let up_mw =
+                    MatWeight::new(ex.up.ty, up_bytes, width, ne).map_err(CoreError::Kernel)?;
+                let down_mw =
+                    MatWeight::new(ex.down.ty, down_bytes, ne, width).map_err(CoreError::Kernel)?;
+
+                {
+                    let mut ys: [&mut [f32]; 2] = [
+                        &mut sc.moe_hidden[..batch_t * width],
+                        &mut sc.moe_up[..batch_t * width],
+                    ];
+                    backend.matmul_quant(
+                        &[gate_mw, up_mw],
+                        &sc.moe_xbatch[..batch_t * ne],
+                        batch_t,
+                        &mut ys,
+                        &mut sc.quant,
+                        exact_batch,
+                    )?;
+                }
+                for i in 0..batch_t {
+                    let off = i * width;
+                    backend.swiglu(
+                        &mut sc.moe_hidden[off..off + width],
+                        &sc.moe_up[off..off + width],
+                    );
+                }
+                {
+                    let mut ys: [&mut [f32]; 1] = [&mut sc.moe_down[..batch_t * ne]];
+                    backend.matmul_quant(
+                        &[down_mw],
+                        &sc.moe_hidden[..batch_t * width],
+                        batch_t,
+                        &mut ys,
+                        &mut sc.quant,
+                        exact_batch,
+                    )?;
+                }
+            }
+            if let CacheAccess::Miss { admit: true } = access {
+                cache.insert(layer, e as u32, gate_src, up_src, down_src);
+            }
+            for i in 0..batch_t {
+                let t = sc.moe_gather_tokens[i] as usize;
+                let w = sc.moe_gather_weights[i];
+                let cell = t * ne;
+                let (_, out) = sc.proj.split_at_mut(cell);
+                let (src_before, src_after) = sc.moe_down.split_at(i * ne);
+                let _ = src_before;
+                backend.axpy(&mut out[..ne], &src_after[..ne], w);
+            }
         }
     }
 
@@ -860,7 +1131,7 @@ fn forward_moe_into_proj<B: Backend>(
                 &mut sc.moe_hidden[..n * sw],
                 &mut sc.moe_up[..n * sw],
             ];
-            backend.matmul_quant(&[sgate, sup], xs, n, &mut ys, &mut sc.quant)?;
+            backend.matmul_quant(&[sgate, sup], xs, n, &mut ys, &mut sc.quant, exact_batch)?;
         }
         for t in 0..n {
             let off = t * sw;
@@ -877,6 +1148,7 @@ fn forward_moe_into_proj<B: Backend>(
                 n,
                 &mut ys,
                 &mut sc.quant,
+                exact_batch,
             )?;
         }
         for t in 0..n {

@@ -196,6 +196,9 @@ pub struct MemoryPlan {
     pub gpu_layer_bytes_total: u64,
     pub gpu_kv_bytes_per_token: u64,
     pub moe: Option<MoePlan>,
+    /// Additional CPU memory required by an optional draft model (weights +
+    /// KV cache + scratch + runtime overhead at the planned context).
+    pub draft_model_bytes: u64,
     pub warnings: Vec<String>,
 }
 
@@ -434,12 +437,12 @@ fn kv_cache_bytes_for_layers(
         }
         KvCacheDtype::Q8_0 => {
             // Per-token V blocks require head_dim % 32 == 0 (KvCache::new check).
-            if cfg.head_dim % 32 != 0 {
+            if !cfg.head_dim.is_multiple_of(32) {
                 return None;
             }
             // K: int8 codes + f16 per-channel scale per 32-token group.
             let k_codes = ctx64.checked_mul(values_one_set)?;
-            let groups = (ctx64 + 31) / 32;
+            let groups = ctx64.div_ceil(32);
             let k_scales = groups
                 .checked_mul(layers)?
                 .checked_mul(kv_heads)?
@@ -451,7 +454,19 @@ fn kv_cache_bytes_for_layers(
                 .checked_mul(kv_heads)?
                 .checked_mul(hd / 32)?;
             let v_bytes = v_blocks.checked_mul(34)?;
-            Some(k_codes.checked_add(k_scales)?.checked_add(v_bytes)?)
+            // Recent f32 K rollback ring: min(ctx, 64) vectors per head/layer.
+            let ring = ctx64.min(64);
+            let ring_bytes = ring
+                .checked_mul(layers)?
+                .checked_mul(kv_heads)?
+                .checked_mul(hd)?
+                .checked_mul(4)?;
+            Some(
+                k_codes
+                    .checked_add(k_scales)?
+                    .checked_add(v_bytes)?
+                    .checked_add(ring_bytes)?,
+            )
         }
     }
 }
@@ -634,7 +649,7 @@ fn max_fit_ctx(
     let mut lo = 1usize;
     let mut hi = ctx_cap;
     while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
+        let mid = lo + (hi - lo).div_ceil(2);
         match mem_fit_at(cfg, weights_peak, dtype, mid, prefill_batch, usable) {
             Some(m) if m.fits => lo = mid,
             _ => hi = mid - 1,
@@ -841,10 +856,10 @@ fn plan_inventory(
     }
     let gpu_layers_total = cfg.n_layers;
     let mut gpu_layers_pinned = 0usize;
-    let gpu_weights_bytes;
-    let gpu_kv_bytes;
+
+
     let gpu_kv_bytes_per_token;
-    if gpu_planned && gpu_usable_vram > 0 {
+    let (gpu_weights_bytes, gpu_kv_bytes) = if gpu_planned && gpu_usable_vram > 0 {
         let per_layer_kv = kv_cache_bytes_for_layers(cfg, chosen_fit.dtype, chosen_fit.ctx, 1)
             .unwrap_or(0);
         gpu_kv_bytes_per_token =
@@ -876,8 +891,7 @@ fn plan_inventory(
             }
         }
         let pinned_raw: u64 = inv.per_layer_raw_bytes[..gpu_layers_pinned].iter().sum();
-        gpu_weights_bytes = pinned_raw;
-        gpu_kv_bytes = per_layer_kv.saturating_mul(gpu_layers_pinned as u64);
+        (pinned_raw, per_layer_kv.saturating_mul(gpu_layers_pinned as u64))
     } else {
         gpu_kv_bytes_per_token = 0;
         if let GpuLayersMode::Fixed(n) = budget.gpu_layers {
@@ -888,9 +902,8 @@ fn plan_inventory(
                 ));
             }
         }
-        gpu_weights_bytes = 0;
-        gpu_kv_bytes = 0;
-    }
+        (0, 0)
+    };
     let gpu_layer_bytes_total = gpu_weights_bytes.saturating_add(gpu_kv_bytes);
 
     // ---- CPU footprint after optional GPU offload ------------------------
@@ -986,8 +999,53 @@ fn plan_inventory(
         gpu_layer_bytes_total,
         gpu_kv_bytes_per_token,
         moe,
+        draft_model_bytes: 0,
         warnings,
     }
+}
+
+/// Plan memory for a target model plus an optional draft model used for
+/// speculative decoding. The draft model's weights, KV cache, scratch and
+/// runtime overhead at the planned target context are added to the CPU
+/// footprint so `rustllm plan --draft-model ...` stays accurate.
+pub fn plan_model_path_with_draft(
+    target_path: &Path,
+    draft_path: &Path,
+    policy: AlignmentPolicy,
+    budget: &BudgetConfig,
+) -> Result<MemoryPlan, CoreError> {
+    let mut plan = plan_model_path(target_path, policy, budget)?;
+    let draft_gguf = GgufFile::open(draft_path, policy)?;
+    let draft_cfg = ModelConfig::from_gguf(&draft_gguf)?;
+    let draft_inv = build_inventory(&draft_cfg, &draft_gguf);
+    let ctx = plan.planned_ctx.max(1);
+    let draft_kv = kv_cache_bytes(&draft_cfg, plan.kv_dtype, ctx).ok_or_else(|| {
+        CoreError::Config(format!(
+            "draft model cannot use planned KV dtype {:?} at context {ctx}",
+            plan.kv_dtype
+        ))
+    })?;
+    let draft_scratch =
+        Scratch::estimate_bytes(&draft_cfg, ctx, budget.prefill_batch.max(1)) as u64;
+    let draft_repack = match plan.repack {
+        PlannedRepack::Off => PlannedRepack::Off,
+        _ => PlannedRepack::InMemory,
+    };
+    let draft_weights = cpu_weights_peak(&draft_inv, draft_repack, 0);
+    let draft_bytes = draft_weights
+        .saturating_add(draft_kv)
+        .saturating_add(draft_scratch)
+        .saturating_add(runtime_overhead_bytes(&draft_cfg));
+    plan.draft_model_bytes = draft_bytes;
+    plan.planned_cpu_bytes = plan.planned_cpu_bytes.saturating_add(draft_bytes);
+    plan.fits_cpu = plan.planned_cpu_bytes <= plan.usable_cpu_budget_bytes;
+    if !plan.fits_cpu {
+        plan.warnings.push(format!(
+            "draft model adds {:.1} MiB at context {ctx}; combined plan exceeds usable CPU budget",
+            draft_bytes as f64 / MIB as f64
+        ));
+    }
+    Ok(plan)
 }
 
 /// Plan memory for a model with explicit live/GPU readings (deterministic
@@ -1135,7 +1193,8 @@ mod tests {
         // K codes + K scales (2 groups of 32) + V Q8_0 blocks.
         let expected = 64 * vals32
             + 2 * cfg32.n_layers as u64 * cfg32.n_head_kv as u64 * 32 * 2
-            + 64 * cfg32.n_layers as u64 * cfg32.n_head_kv as u64 * 1 * 34;
+            + (64 * cfg32.n_layers as u64 * cfg32.n_head_kv as u64) * 34
+            + 64 * cfg32.n_layers as u64 * cfg32.n_head_kv as u64 * 32 * 4;
         assert_eq!(q8, expected);
     }
 

@@ -100,7 +100,7 @@ impl MmapPrefetcher {
                 return false;
             }
             let end = shared.region_len;
-            if offset >= end || offset.checked_add(len).map_or(true, |e| e > end) {
+            if offset >= end || offset.checked_add(len).is_none_or(|e| e > end) {
                 return false;
             }
             let tail = st.tail;

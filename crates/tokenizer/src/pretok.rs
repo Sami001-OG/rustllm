@@ -178,8 +178,8 @@ fn split_qwen_or_llama(chars: &[char], ini: usize, end: usize, llama3: bool, out
         }
 
         // [^\r\n\p{L}\p{N}]?\p{L}+
-        if !(cpt == '\r' || cpt == '\n' || (flags & FLAG_NUMBER) != 0) {
-            if (flags & FLAG_LETTER) != 0 || (flags_at(chars, pos + 1, end) & FLAG_LETTER) != 0 {
+        if !(cpt == '\r' || cpt == '\n' || (flags & FLAG_NUMBER) != 0)
+            && ((flags & FLAG_LETTER) != 0 || (flags_at(chars, pos + 1, end) & FLAG_LETTER) != 0) {
                 pos += 1;
                 while pos < end && (char_flags(chars[pos]) & FLAG_LETTER) != 0 {
                     pos += 1;
@@ -187,7 +187,6 @@ fn split_qwen_or_llama(chars: &[char], ini: usize, end: usize, llama3: bool, out
                 add_range(out, &mut prev_end, pos);
                 continue;
             }
-        }
 
         // \p{N}{1,3} (Llama-3) or \p{N} (Qwen2)
         if (flags & FLAG_NUMBER) != 0 {

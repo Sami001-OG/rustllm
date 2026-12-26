@@ -223,7 +223,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 fn format_chat(tok: &Tokenizer, model_name: &str, prompt: &str) -> String {
     let specials: Vec<&str> = tok.special_tokens().map(|(s, _)| s).collect();
-    if specials.iter().any(|&s| s == "<|im_start|>") {
+    if specials.contains(&"<|im_start|>") {
         let lower = model_name.to_ascii_lowercase();
         let default_sys = if lower.contains("qwen") {
             Some("You are Qwen, created by Alibaba Cloud. You are a helpful assistant.")
@@ -242,7 +242,7 @@ fn format_chat(tok: &Tokenizer, model_name: &str, prompt: &str) -> String {
         s.push_str(prompt);
         s.push_str("<|im_end|>\n<|im_start|>assistant\n");
         s
-    } else if specials.iter().any(|&s| s == "<|start_header_id|>") {
+    } else if specials.contains(&"<|start_header_id|>") {
         let bos = if tok.add_bos() { "" } else { "<|begin_of_text|>" };
         format!(
             "{bos}<|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"

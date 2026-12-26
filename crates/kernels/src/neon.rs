@@ -41,17 +41,11 @@ unsafe fn dot16_base(a: int8x16_t, b: int8x16_t, acc: int32x4_t) -> int32x4_t {
     vpadalq_s16(vpadalq_s16(acc, lo), hi)
 }
 
-#[inline]
-#[target_feature(enable = "neon,dotprod")]
-unsafe fn dot16_dp(a: int8x16_t, b: int8x16_t) -> int32x4_t {
-    vdotq_s32(vdupq_n_s32(0), a, b)
-}
-
 // ---------------------------------------------------------------------------
 // Vector math (shared by RMSNorm / SiLU / Softmax)
 // ---------------------------------------------------------------------------
 
-const LOG2E: f32 = 1.442_695;
+const LOG2E: f32 = core::f32::consts::LOG2_E;
 const LN2_HI: f32 = 0.693_145_75;
 const LN2_LO: f32 = 1.428_606_8e-6;
 
@@ -841,42 +835,23 @@ unsafe fn q5_0_high_bits_table(qh: u32) -> [u64; 4] {
 pub unsafe fn dot_q5_0_q8_0_table(x: &[BlockQ5_0], y: &[BlockQ8_0]) -> f32 {
     debug_assert_eq!(x.len(), y.len());
     let m4b = vdupq_n_u8(0x0f);
-    let mut acc0 = vdupq_n_f32(0.0);
-    let mut acc1 = vdupq_n_f32(0.0);
-    let nb = x.len();
-    let mut i = 0usize;
-    while i + 1 < nb {
-        let xb0 = &x[i]; let yb0 = &y[i]; let xb1 = &x[i + 1]; let yb1 = &y[i + 1];
-        let t0 = q5_0_high_bits_table(u32::from_le_bytes(xb0.qh));
-        let t1 = q5_0_high_bits_table(u32::from_le_bytes(xb1.qh));
-        let q0 = vld1q_u8(xb0.qs.as_ptr());
-        let q1 = vld1q_u8(xb1.qs.as_ptr());
-        let qhl0 = vld1q_s8(t0.as_ptr() as *const i8);
-        let qhh0 = vld1q_s8((t0.as_ptr() as *const i8).add(16));
-        let qhl1 = vld1q_s8(t1.as_ptr() as *const i8);
-        let qhh1 = vld1q_s8((t1.as_ptr() as *const i8).add(16));
-        let lo0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q0, m4b)), qhl0);
-        let hi0 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q0, 4)), qhh0);
-        let lo1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q1, m4b)), qhl1);
-        let hi1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)), qhh1);
-        let p0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo0, vld1q_s8(yb0.qs.as_ptr())), hi0, vld1q_s8(yb0.qs.as_ptr().add(16)));
-        let p1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo1, vld1q_s8(yb1.qs.as_ptr())), hi1, vld1q_s8(yb1.qs.as_ptr().add(16)));
-        acc0 = vfmaq_n_f32(acc0, vcvtq_f32_s32(p0), h2f(xb0.d) * h2f(yb0.d));
-        acc1 = vfmaq_n_f32(acc1, vcvtq_f32_s32(p1), h2f(xb1.d) * h2f(yb1.d));
-        i += 2;
-    }
-    if i < nb {
-        let xb = &x[i]; let yb = &y[i];
+    let zero = vdupq_n_s32(0);
+    let mut acc = vdupq_n_f32(0.0);
+    for (xb, yb) in x.iter().zip(y.iter()) {
         let t = q5_0_high_bits_table(u32::from_le_bytes(xb.qh));
-        let q = vld1q_u8(xb.qs.as_ptr());
         let qhl = vld1q_s8(t.as_ptr() as *const i8);
         let qhh = vld1q_s8((t.as_ptr() as *const i8).add(16));
+        let q = vld1q_u8(xb.qs.as_ptr());
         let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, m4b)), qhl);
         let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), qhh);
-        let p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo, vld1q_s8(yb.qs.as_ptr())), hi, vld1q_s8(yb.qs.as_ptr().add(16)));
-        acc0 = vfmaq_n_f32(acc0, vcvtq_f32_s32(p), h2f(xb.d) * h2f(yb.d));
+        let p = vdotq_s32(
+            vdotq_s32(zero, lo, vld1q_s8(yb.qs.as_ptr())),
+            hi,
+            vld1q_s8(yb.qs.as_ptr().add(16)),
+        );
+        acc = vfmaq_n_f32(acc, vcvtq_f32_s32(p), h2f(xb.d) * h2f(yb.d));
     }
-    hsum_f32(vaddq_f32(acc0, acc1))
+    hsum_f32(acc)
 }
 
 #[target_feature(enable = "neon")]
@@ -1038,7 +1013,7 @@ pub unsafe fn gemv_q5_0_q8_0(x: &[BlockQ5_0], y: &[BlockQ8_0], nb: usize, out: &
     }
     while r < nrows {
         let xb = &*xp.add(r * nb);
-        out[r] = dot_q5_0_q8_0_table(&*core::slice::from_raw_parts(xb, nb), y);
+        out[r] = dot_q5_0_q8_0_table(core::slice::from_raw_parts(xb, nb), y);
         r += 1;
     }
 }
@@ -1387,49 +1362,20 @@ pub unsafe fn dot_q4_0_q8_0(x: &[BlockQ4_0], y: &[BlockQ8_0]) -> f32 {
     debug_assert_eq!(x.len(), y.len());
     let m4b = vdupq_n_u8(0x0f);
     let eight = vdupq_n_s8(8);
-    let mut acc0 = vdupq_n_f32(0.0);
-    let mut acc1 = vdupq_n_f32(0.0);
-    let nb = x.len();
-    let mut i = 0usize;
-    while i + 1 < nb {
-        let xb0 = &x[i];
-        let yb0 = &y[i];
-        let xb1 = &x[i + 1];
-        let yb1 = &y[i + 1];
-        let q0 = vld1q_u8(xb0.qs.as_ptr());
-        let q1 = vld1q_u8(xb1.qs.as_ptr());
-        let lo0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q0, m4b)), eight);
-        let hi0 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q0, 4)), eight);
-        let lo1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q1, m4b)), eight);
-        let hi1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)), eight);
-        let p0 = vdotq_s32(
-            vdotq_s32(vdupq_n_s32(0), lo0, vld1q_s8(yb0.qs.as_ptr())),
-            hi0,
-            vld1q_s8(yb0.qs.as_ptr().add(16)),
-        );
-        let p1 = vdotq_s32(
-            vdotq_s32(vdupq_n_s32(0), lo1, vld1q_s8(yb1.qs.as_ptr())),
-            hi1,
-            vld1q_s8(yb1.qs.as_ptr().add(16)),
-        );
-        acc0 = vfmaq_n_f32(acc0, vcvtq_f32_s32(p0), h2f(xb0.d) * h2f(yb0.d));
-        acc1 = vfmaq_n_f32(acc1, vcvtq_f32_s32(p1), h2f(xb1.d) * h2f(yb1.d));
-        i += 2;
-    }
-    if i < nb {
-        let xb = &x[i];
-        let yb = &y[i];
+    let zero = vdupq_n_s32(0);
+    let mut acc = vdupq_n_f32(0.0);
+    for (xb, yb) in x.iter().zip(y.iter()) {
         let q = vld1q_u8(xb.qs.as_ptr());
         let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, m4b)), eight);
         let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), eight);
         let p = vdotq_s32(
-            vdotq_s32(vdupq_n_s32(0), lo, vld1q_s8(yb.qs.as_ptr())),
+            vdotq_s32(zero, lo, vld1q_s8(yb.qs.as_ptr())),
             hi,
             vld1q_s8(yb.qs.as_ptr().add(16)),
         );
-        acc0 = vfmaq_n_f32(acc0, vcvtq_f32_s32(p), h2f(xb.d) * h2f(yb.d));
+        acc = vfmaq_n_f32(acc, vcvtq_f32_s32(p), h2f(xb.d) * h2f(yb.d));
     }
-    hsum_f32(vaddq_f32(acc0, acc1))
+    hsum_f32(acc)
 }
 
 #[target_feature(enable = "neon,dotprod")]
@@ -1440,52 +1386,21 @@ pub unsafe fn dot_q5_0_q8_0(x: &[BlockQ5_0], y: &[BlockQ8_0]) -> f32 {
 #[target_feature(enable = "neon,dotprod")]
 pub unsafe fn dot_q8_0_q8_0(x: &[BlockQ8_0], y: &[BlockQ8_0]) -> f32 {
     debug_assert_eq!(x.len(), y.len());
-    let mut acc0 = vdupq_n_f32(0.0);
-    let mut acc1 = vdupq_n_f32(0.0);
-    let nb = x.len();
-    let mut i = 0usize;
-    while i + 1 < nb {
-        let xb0 = &x[i];
-        let yb0 = &y[i];
-        let xb1 = &x[i + 1];
-        let yb1 = &y[i + 1];
-        let p0 = dot16_dp(
-            vld1q_s8(xb0.qs.as_ptr().add(16)),
-            vld1q_s8(yb0.qs.as_ptr().add(16)),
-        )
-        .add(dot16_dp(vld1q_s8(xb0.qs.as_ptr()), vld1q_s8(yb0.qs.as_ptr())));
-        let p1 = dot16_dp(
-            vld1q_s8(xb1.qs.as_ptr().add(16)),
-            vld1q_s8(yb1.qs.as_ptr().add(16)),
-        )
-        .add(dot16_dp(vld1q_s8(xb1.qs.as_ptr()), vld1q_s8(yb1.qs.as_ptr())));
-        acc0 = vfmaq_n_f32(acc0, vcvtq_f32_s32(p0), h2f(xb0.d) * h2f(yb0.d));
-        acc1 = vfmaq_n_f32(acc1, vcvtq_f32_s32(p1), h2f(xb1.d) * h2f(yb1.d));
-        i += 2;
-    }
-    if i < nb {
-        let xb = &x[i];
-        let yb = &y[i];
-        let p = dot16_dp(
+    let zero = vdupq_n_s32(0);
+    let mut acc = vdupq_n_f32(0.0);
+    for (xb, yb) in x.iter().zip(y.iter()) {
+        let p = vdotq_s32(
+            vdotq_s32(
+                zero,
+                vld1q_s8(xb.qs.as_ptr()),
+                vld1q_s8(yb.qs.as_ptr()),
+            ),
             vld1q_s8(xb.qs.as_ptr().add(16)),
             vld1q_s8(yb.qs.as_ptr().add(16)),
-        )
-        .add(dot16_dp(vld1q_s8(xb.qs.as_ptr()), vld1q_s8(yb.qs.as_ptr())));
-        acc0 = vfmaq_n_f32(acc0, vcvtq_f32_s32(p), h2f(xb.d) * h2f(yb.d));
+        );
+        acc = vfmaq_n_f32(acc, vcvtq_f32_s32(p), h2f(xb.d) * h2f(yb.d));
     }
-    hsum_f32(vaddq_f32(acc0, acc1))
-}
-
-/// Trait-free helper for adding two int32x4 vectors (kept explicit to avoid
-/// relying on `std::ops` for intrinsic vector types).
-trait SimdAdd {
-    unsafe fn add(self, other: Self) -> Self;
-}
-impl SimdAdd for int32x4_t {
-    #[inline(always)]
-    unsafe fn add(self, other: Self) -> Self {
-        vaddq_s32(self, other)
-    }
+    hsum_f32(acc)
 }
 
 #[inline(always)]
@@ -1961,7 +1876,7 @@ pub unsafe fn gemm_tq1_0_q8_0_dotprod(
     out: *mut f32,
     out_stride: usize,
 ) {
-    debug_assert!(nb_q8 > 0 && nb_q8 % 8 == 0);
+    debug_assert!(nb_q8 > 0 && nb_q8.is_multiple_of(8));
     let nb_w = nb_q8 / 8;
     debug_assert!(x.len() >= nrows * nb_w);
     debug_assert!(y.len() >= batch * nb_q8);
@@ -2042,7 +1957,7 @@ pub unsafe fn gemm_tq2_0_q8_0_dotprod(
     out: *mut f32,
     out_stride: usize,
 ) {
-    debug_assert!(nb_q8 > 0 && nb_q8 % 8 == 0);
+    debug_assert!(nb_q8 > 0 && nb_q8.is_multiple_of(8));
     let nb_w = nb_q8 / 8;
     debug_assert!(x.len() >= nrows * nb_w);
     debug_assert!(y.len() >= batch * nb_q8);

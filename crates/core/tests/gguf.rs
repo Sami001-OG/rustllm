@@ -417,12 +417,11 @@ fn minimal_llama_gguf(extra_kv: &[(&str, &str)]) -> Vec<u8> {
     for (k, v) in extra_kv {
         // Only string and F32 values are needed by the tests below.
         if let Ok(f) = v.parse::<f32>() {
-            if *v != "0" || k.contains("ctx") || k.contains("length") {
-                if f.is_finite() && v.contains('.') {
+            if (*v != "0" || k.contains("ctx") || k.contains("length"))
+                && f.is_finite() && v.contains('.') {
                     add_kv(k, 6, &f.to_le_bytes());
                     continue;
                 }
-            }
         }
         if let Ok(u) = v.parse::<u32>() {
             // Context lengths are U32 metadata in GGUF.
