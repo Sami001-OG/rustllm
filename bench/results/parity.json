@@ -1,0 +1,939 @@
+{
+  "tokenizer": [
+    {
+      "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "text": "Hello, world!",
+      "rustllm": [
+        19556,
+        28,
+        905,
+        17
+      ],
+      "match": true,
+      "llama_cpp": [
+        19556,
+        28,
+        905,
+        17
+      ]
+    },
+    {
+      "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "text": "I have 123 apples and 4567 oranges.",
+      "rustllm": [
+        57,
+        457,
+        216,
+        33,
+        34,
+        35,
+        13855,
+        284,
+        216,
+        36,
+        37,
+        38,
+        39,
+        27068,
+        30
+      ],
+      "match": true,
+      "llama_cpp": [
+        57,
+        457,
+        216,
+        33,
+        34,
+        35,
+        13855,
+        284,
+        216,
+        36,
+        37,
+        38,
+        39,
+        27068,
+        30
+      ]
+    },
+    {
+      "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "text": "It's 12:45, isn't it?",
+      "rustllm": [
+        1589,
+        506,
+        216,
+        33,
+        34,
+        42,
+        36,
+        37,
+        28,
+        3247,
+        982,
+        357,
+        47
+      ],
+      "match": true,
+      "llama_cpp": [
+        1589,
+        506,
+        216,
+        33,
+        34,
+        42,
+        36,
+        37,
+        28,
+        3247,
+        982,
+        357,
+        47
+      ]
+    },
+    {
+      "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "text": "  multiple   spaces\nand newline",
+      "rustllm": [
+        216,
+        2701,
+        256,
+        5600,
+        198,
+        397,
+        725,
+        1311
+      ],
+      "match": true,
+      "llama_cpp": [
+        216,
+        2701,
+        256,
+        5600,
+        198,
+        397,
+        725,
+        1311
+      ]
+    },
+    {
+      "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "text": "café naïve 🚀 日本語",
+      "rustllm": [
+        83,
+        1939,
+        2756,
+        15486,
+        46494,
+        15107,
+        244,
+        218,
+        17097,
+        241,
+        115,
+        40993,
+        179,
+        120,
+        248
+      ],
+      "match": true,
+      "llama_cpp": [
+        83,
+        1939,
+        2756,
+        15486,
+        46494,
+        15107,
+        244,
+        218,
+        17097,
+        241,
+        115,
+        40993,
+        179,
+        120,
+        248
+      ]
+    },
+    {
+      "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "text": "<|im_start|>user\nHi<|im_end|>\n",
+      "rustllm": [
+        1,
+        4093,
+        198,
+        26843,
+        2,
+        198
+      ],
+      "match": true,
+      "llama_cpp": [
+        1,
+        4093,
+        198,
+        26843,
+        2,
+        198
+      ]
+    },
+    {
+      "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "text": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>",
+      "rustllm": [
+        44,
+        108,
+        21083,
+        79,
+        1714,
+        79,
+        2692,
+        108,
+        21198,
+        108,
+        3738,
+        79,
+        12476,
+        79,
+        311,
+        108,
+        46,
+        4093,
+        44,
+        108,
+        486,
+        79,
+        12476,
+        79,
+        311,
+        108,
+        46,
+        198,
+        198,
+        26843,
+        44,
+        108,
+        85,
+        320,
+        79,
+        311,
+        108,
+        46
+      ],
+      "match": true,
+      "llama_cpp": [
+        44,
+        108,
+        21083,
+        79,
+        1714,
+        79,
+        2692,
+        108,
+        21198,
+        108,
+        3738,
+        79,
+        12476,
+        79,
+        311,
+        108,
+        46,
+        4093,
+        44,
+        108,
+        486,
+        79,
+        12476,
+        79,
+        311,
+        108,
+        46,
+        198,
+        198,
+        26843,
+        44,
+        108,
+        85,
+        320,
+        79,
+        311,
+        108,
+        46
+      ]
+    },
+    {
+      "model": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "text": "Hello, world!",
+      "rustllm": [
+        9707,
+        11,
+        1879,
+        0
+      ],
+      "match": true,
+      "llama_cpp": [
+        9707,
+        11,
+        1879,
+        0
+      ]
+    },
+    {
+      "model": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "text": "I have 123 apples and 4567 oranges.",
+      "rustllm": [
+        40,
+        614,
+        220,
+        16,
+        17,
+        18,
+        40676,
+        323,
+        220,
+        19,
+        20,
+        21,
+        22,
+        84038,
+        13
+      ],
+      "match": true,
+      "llama_cpp": [
+        40,
+        614,
+        220,
+        16,
+        17,
+        18,
+        40676,
+        323,
+        220,
+        19,
+        20,
+        21,
+        22,
+        84038,
+        13
+      ]
+    },
+    {
+      "model": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "text": "It's 12:45, isn't it?",
+      "rustllm": [
+        2132,
+        594,
+        220,
+        16,
+        17,
+        25,
+        19,
+        20,
+        11,
+        4436,
+        944,
+        432,
+        30
+      ],
+      "match": true,
+      "llama_cpp": [
+        2132,
+        594,
+        220,
+        16,
+        17,
+        25,
+        19,
+        20,
+        11,
+        4436,
+        944,
+        432,
+        30
+      ]
+    },
+    {
+      "model": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "text": "  multiple   spaces\nand newline",
+      "rustllm": [
+        220,
+        5248,
+        256,
+        12621,
+        198,
+        437,
+        39027
+      ],
+      "match": true,
+      "llama_cpp": [
+        220,
+        5248,
+        256,
+        12621,
+        198,
+        437,
+        39027
+      ]
+    },
+    {
+      "model": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "text": "café naïve 🚀 日本語",
+      "rustllm": [
+        924,
+        58858,
+        94880,
+        586,
+        11162,
+        248,
+        222,
+        75402,
+        21894,
+        102819
+      ],
+      "match": true,
+      "llama_cpp": [
+        924,
+        58858,
+        94880,
+        586,
+        11162,
+        248,
+        222,
+        75402,
+        21894,
+        102819
+      ]
+    },
+    {
+      "model": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "text": "<|im_start|>user\nHi<|im_end|>\n",
+      "rustllm": [
+        151644,
+        872,
+        198,
+        13048,
+        151645,
+        198
+      ],
+      "match": true,
+      "llama_cpp": [
+        151644,
+        872,
+        198,
+        13048,
+        151645,
+        198
+      ]
+    },
+    {
+      "model": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "text": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>",
+      "rustllm": [
+        27,
+        91,
+        7265,
+        3575,
+        4326,
+        91,
+        1784,
+        91,
+        2468,
+        8757,
+        842,
+        91,
+        29,
+        872,
+        27,
+        91,
+        408,
+        8757,
+        842,
+        91,
+        1339,
+        13048,
+        27,
+        91,
+        68,
+        354,
+        842,
+        91,
+        29
+      ],
+      "match": true,
+      "llama_cpp": [
+        27,
+        91,
+        7265,
+        3575,
+        4326,
+        91,
+        1784,
+        91,
+        2468,
+        8757,
+        842,
+        91,
+        29,
+        872,
+        27,
+        91,
+        408,
+        8757,
+        842,
+        91,
+        1339,
+        13048,
+        27,
+        91,
+        68,
+        354,
+        842,
+        91,
+        29
+      ]
+    }
+  ],
+  "logits": [
+    {
+      "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "prompt": "The capital of France is",
+      "tokens": [
+        504,
+        3575,
+        282,
+        4649,
+        314
+      ],
+      "n_tokens": 5,
+      "rustllm_f16": {
+        "sum": -114695.546875,
+        "mean": -2.333486795425415,
+        "std": 3.6701698303222656,
+        "top5": [
+          7042,
+          260,
+          3807,
+          1217,
+          1343
+        ],
+        "top5_values": [
+          16.898700714111328,
+          15.378600120544434,
+          14.773200035095215,
+          13.174400329589844,
+          12.56029987335205
+        ]
+      },
+      "rustllm_q8kv": {
+        "vs_canonical": {
+          "cosine": 0.9991087317466736,
+          "max_abs": 0.8239879608154297,
+          "mean_abs": 0.14629307389259338,
+          "top1_ref": 7042,
+          "top1_ours": 7042,
+          "top1_match": true,
+          "top5_overlap": 4,
+          "top5_ref": [
+            7042,
+            260,
+            3807,
+            1217,
+            1343
+          ],
+          "top5_ours": [
+            7042,
+            260,
+            3807,
+            1217,
+            2250
+          ]
+        },
+        "cosine_vs_f16": 0.9990466833114624
+      },
+      "llamacpp_canonical": {
+        "cosine": 0.9991757273674011,
+        "max_abs": 0.8263454437255859,
+        "mean_abs": 0.14579233527183533,
+        "top1_ref": 7042,
+        "top1_ours": 7042,
+        "top1_match": true,
+        "top5_overlap": 5,
+        "top5_ref": [
+          7042,
+          260,
+          3807,
+          1217,
+          1343
+        ],
+        "top5_ours": [
+          7042,
+          260,
+          3807,
+          1217,
+          1343
+        ]
+      },
+      "llamacpp_default_repack": {
+        "cosine": 0.9851705431938171,
+        "max_abs": 2.43316650390625,
+        "mean_abs": 0.9853453040122986,
+        "top1_ref": 7042,
+        "top1_ours": 7042,
+        "top1_match": true,
+        "top5_overlap": 5,
+        "top5_ref": [
+          7042,
+          260,
+          3807,
+          1217,
+          1343
+        ],
+        "top5_ours": [
+          7042,
+          260,
+          3807,
+          1217,
+          1343
+        ]
+      },
+      "llamacpp_default_vs_canonical_cos": 0.9817702174186707
+    },
+    {
+      "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "prompt": "The quick brown fox jumps over the lazy dog.",
+      "tokens": [
+        504,
+        2365,
+        6354,
+        16438,
+        27003,
+        690,
+        260,
+        23790,
+        2767,
+        30
+      ],
+      "n_tokens": 10,
+      "rustllm_f16": {
+        "sum": 162970.359375,
+        "mean": 3.315640449523926,
+        "std": 2.5186643600463867,
+        "top5": [
+          198,
+          2,
+          216,
+          378,
+          339
+        ],
+        "top5_values": [
+          19.371400833129883,
+          17.0393009185791,
+          16.92930030822754,
+          16.79509925842285,
+          16.50309944152832
+        ]
+      },
+      "rustllm_q8kv": {
+        "vs_canonical": {
+          "cosine": 0.999371349811554,
+          "max_abs": 0.6414546966552734,
+          "mean_abs": 0.1263260841369629,
+          "top1_ref": 198,
+          "top1_ours": 198,
+          "top1_match": true,
+          "top5_overlap": 5,
+          "top5_ref": [
+            198,
+            2,
+            216,
+            378,
+            339
+          ],
+          "top5_ours": [
+            198,
+            2,
+            216,
+            378,
+            339
+          ]
+        },
+        "cosine_vs_f16": 0.9995043873786926
+      },
+      "llamacpp_canonical": {
+        "cosine": 0.9993290901184082,
+        "max_abs": 0.7386131286621094,
+        "mean_abs": 0.14865775406360626,
+        "top1_ref": 198,
+        "top1_ours": 198,
+        "top1_match": true,
+        "top5_overlap": 5,
+        "top5_ref": [
+          198,
+          2,
+          216,
+          378,
+          339
+        ],
+        "top5_ours": [
+          198,
+          2,
+          216,
+          378,
+          339
+        ]
+      },
+      "llamacpp_default_repack": {
+        "cosine": 0.9880412220954895,
+        "max_abs": 1.7728850841522217,
+        "mean_abs": 0.8054831624031067,
+        "top1_ref": 198,
+        "top1_ours": 198,
+        "top1_match": true,
+        "top5_overlap": 5,
+        "top5_ref": [
+          198,
+          2,
+          216,
+          378,
+          339
+        ],
+        "top5_ours": [
+          198,
+          2,
+          216,
+          378,
+          339
+        ]
+      },
+      "llamacpp_default_vs_canonical_cos": 0.9907382130622864
+    },
+    {
+      "model": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "prompt": "The capital of France is",
+      "tokens": [
+        785,
+        6722,
+        315,
+        9625,
+        374
+      ],
+      "n_tokens": 5,
+      "rustllm_f16": {
+        "sum": -372655.875,
+        "mean": -2.452716112136841,
+        "std": 2.9365193843841553,
+        "top5": [
+          12095,
+          32671,
+          7407,
+          510,
+          279
+        ],
+        "top5_values": [
+          16.819799423217773,
+          16.215900421142578,
+          16.06049919128418,
+          15.586799621582031,
+          15.157500267028809
+        ]
+      },
+      "rustllm_q8kv": {
+        "vs_canonical": {
+          "cosine": 0.9993159174919128,
+          "max_abs": 0.6825599670410156,
+          "mean_abs": 0.11266277730464935,
+          "top1_ref": 12095,
+          "top1_ours": 12095,
+          "top1_match": true,
+          "top5_overlap": 4,
+          "top5_ref": [
+            12095,
+            32671,
+            7407,
+            510,
+            279
+          ],
+          "top5_ours": [
+            12095,
+            32671,
+            7407,
+            510,
+            1304
+          ]
+        },
+        "cosine_vs_f16": 0.9993609189987183
+      },
+      "llamacpp_canonical": {
+        "cosine": 0.9994466304779053,
+        "max_abs": 0.6255614757537842,
+        "mean_abs": 0.09979432076215744,
+        "top1_ref": 12095,
+        "top1_ours": 12095,
+        "top1_match": true,
+        "top5_overlap": 5,
+        "top5_ref": [
+          12095,
+          32671,
+          7407,
+          510,
+          279
+        ],
+        "top5_ours": [
+          12095,
+          32671,
+          7407,
+          510,
+          279
+        ]
+      },
+      "llamacpp_default_repack": {
+        "cosine": 0.9983727335929871,
+        "max_abs": 1.1249192953109741,
+        "mean_abs": 0.175717294216156,
+        "top1_ref": 12095,
+        "top1_ours": 12095,
+        "top1_match": true,
+        "top5_overlap": 4,
+        "top5_ref": [
+          12095,
+          32671,
+          7407,
+          510,
+          30743
+        ],
+        "top5_ours": [
+          12095,
+          32671,
+          7407,
+          510,
+          279
+        ]
+      },
+      "llamacpp_default_vs_canonical_cos": 0.9983428716659546
+    },
+    {
+      "model": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "prompt": "Write a short paragraph about the ocean.",
+      "tokens": [
+        7985,
+        264,
+        2805,
+        14311,
+        911,
+        279,
+        17951,
+        13
+      ],
+      "n_tokens": 8,
+      "rustllm_f16": {
+        "sum": -519091.03125,
+        "mean": -3.416511058807373,
+        "std": 3.110748529434204,
+        "top5": [
+          576,
+          21575,
+          4710,
+          1634,
+          758
+        ],
+        "top5_values": [
+          19.604700088500977,
+          14.826600074768066,
+          13.960700035095215,
+          13.922900199890137,
+          13.914999961853027
+        ]
+      },
+      "rustllm_q8kv": {
+        "vs_canonical": {
+          "cosine": 0.9991709589958191,
+          "max_abs": 0.8633899688720703,
+          "mean_abs": 0.19398508965969086,
+          "top1_ref": 576,
+          "top1_ours": 576,
+          "top1_match": true,
+          "top5_overlap": 4,
+          "top5_ref": [
+            576,
+            21575,
+            1634,
+            4710,
+            758
+          ],
+          "top5_ours": [
+            576,
+            21575,
+            3776,
+            1634,
+            758
+          ]
+        },
+        "cosine_vs_f16": 0.9986578226089478
+      },
+      "llamacpp_canonical": {
+        "cosine": 0.9993250966072083,
+        "max_abs": 0.858428955078125,
+        "mean_abs": 0.13375334441661835,
+        "top1_ref": 576,
+        "top1_ours": 576,
+        "top1_match": true,
+        "top5_overlap": 5,
+        "top5_ref": [
+          576,
+          21575,
+          1634,
+          4710,
+          758
+        ],
+        "top5_ours": [
+          576,
+          21575,
+          4710,
+          1634,
+          758
+        ]
+      },
+      "llamacpp_default_repack": {
+        "cosine": 0.9982460141181946,
+        "max_abs": 1.387932300567627,
+        "mean_abs": 0.21856732666492462,
+        "top1_ref": 576,
+        "top1_ours": 576,
+        "top1_match": true,
+        "top5_overlap": 4,
+        "top5_ref": [
+          576,
+          21575,
+          1634,
+          3776,
+          758
+        ],
+        "top5_ours": [
+          576,
+          21575,
+          4710,
+          1634,
+          758
+        ]
+      },
+      "llamacpp_default_vs_canonical_cos": 0.9979926943778992
+    }
+  ],
+  "e2e": [
+    {
+      "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "prompt": "What is the capital of France? Answer in one word.",
+      "expected_substring": "Paris",
+      "contains_expected": true,
+      "output": "The capital of France is Paris."
+    },
+    {
+      "model": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "prompt": "What is the capital of France? Answer in one word.",
+      "expected_substring": "Paris",
+      "contains_expected": true,
+      "output": "Paris"
+    }
+  ],
+  "llama_reference_available": true
+}

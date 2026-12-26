@@ -1,0 +1,264 @@
+use crate::config::ModelConfig;
+use crate::error::CoreError;
+use rustllm_kernels::QuantScratch;
+
+/// All activation scratchpads, allocated once when the engine is created.
+///
+/// Buffers are sized for the maximum prefill batch and full context so the
+/// decode loop (`batch == 1`) and prefill never resize or allocate. Every
+/// buffer is token-major: token `t` starts at `t * stride`.
+pub struct Scratch {
+    pub max_batch: usize,
+    pub max_seq: usize,
+    pub n_embd: usize,
+    pub q_dim: usize,
+    pub kv_dim: usize,
+    pub n_ffn: usize,
+    pub n_vocab: usize,
+    pub rope_half: usize,
+
+    /// Residual stream `[max_batch, n_embd]`.
+    pub x: Vec<f32>,
+    /// Normalized activations `[max_batch, n_embd]`.
+    pub xb: Vec<f32>,
+    /// Projection output / second residual buffer `[max_batch, max(n_embd, n_ffn)]`.
+    pub proj: Vec<f32>,
+    /// Query vectors `[max_batch, q_dim]`.
+    pub q: Vec<f32>,
+    /// Key vectors `[max_batch, kv_dim]`.
+    pub k: Vec<f32>,
+    /// Value vectors `[max_batch, kv_dim]`.
+    pub v: Vec<f32>,
+    /// Attention output before the `attn_output` projection `[max_batch, q_dim]`.
+    pub attn_out: Vec<f32>,
+    /// SwiGLU gate `[max_batch, n_ffn]`.
+    pub gate: Vec<f32>,
+    /// SwiGLU up `[max_batch, n_ffn]`.
+    pub up: Vec<f32>,
+
+    /// Dequantized K sequence for the current KV head `[max_seq, head_dim]`.
+    pub attn_k: Vec<f32>,
+    /// Dequantized V sequence for the current KV head `[max_seq, head_dim]`.
+    pub attn_v: Vec<f32>,
+    /// Attention scores `[max_seq]`.
+    pub attn_scores: Vec<f32>,
+    /// Precomputed RoPE inverse frequencies `[rope_dim/2]`.
+    pub rope_inv_freq: Vec<f32>,
+    /// RoPE cos table for the current position `[rope_dim/2]`.
+    pub rope_cos: Vec<f32>,
+    /// RoPE sin table for the current position `[rope_dim/2]`.
+    pub rope_sin: Vec<f32>,
+
+    /// Quantized activation blocks reused by every matmul.
+    pub quant: QuantScratch,
+}
+
+/// YaRN correction dimension for `n_rot` rotations (ggml `rope_yarn_corr_dim`).
+fn yarn_corr_dim(n_dims: usize, n_ctx_orig: usize, n_rot: f32, base: f32) -> f32 {
+    n_dims as f32 * (n_ctx_orig as f32 / (n_rot * 2.0 * core::f32::consts::PI)).ln()
+        / (2.0 * base.ln())
+}
+
+/// Truncated YaRN correction range `[start, end]` in dimension-pair indices,
+/// matching `ggml_rope_yarn_corr_dims(..., truncate=true)`.
+fn yarn_corr_dims(n_dims: usize, n_ctx_orig: usize, base: f32, beta_fast: f32, beta_slow: f32) -> [f32; 2] {
+    let start = yarn_corr_dim(n_dims, n_ctx_orig, beta_fast, base).floor().max(0.0);
+    let end = yarn_corr_dim(n_dims, n_ctx_orig, beta_slow, base)
+        .ceil()
+        .min((n_dims.saturating_sub(1)) as f32);
+    [start, end]
+}
+
+fn alloc_f32(len: usize, what: &str) -> Result<Vec<f32>, CoreError> {
+    crate::error::zeroed_vec(len, &format!("scratch buffer `{what}` ({len} f32)"))
+}
+
+impl Scratch {
+    pub fn new(cfg: &ModelConfig, max_seq: usize, max_batch: usize) -> Result<Self, CoreError> {
+        let max_batch = max_batch.max(1);
+        let n_embd = cfg.n_embd;
+        let q_dim = cfg.q_dim;
+        let kv_dim = cfg.kv_dim;
+        let n_ffn = cfg.n_ffn;
+        let n_vocab = cfg.n_vocab;
+        let hd = cfg.head_dim;
+        let rope_half = cfg.rope_dim / 2;
+        let proj_cols = n_embd.max(q_dim).max(n_ffn);
+        let quant_cols = n_embd.max(n_ffn).max(q_dim).max(kv_dim);
+        let yarn_corr = cfg.rope_yarn.as_ref().map(|y| {
+            yarn_corr_dims(cfg.rope_dim, y.orig_ctx, cfg.rope_theta, y.beta_fast, y.beta_slow)
+        });
+        let rope_inv_freq: Vec<f32> = (0..rope_half)
+            .map(|j| {
+                let exponent = -(2.0 * j as f32) / cfg.rope_dim as f32;
+                let factor = cfg
+                    .rope_freqs
+                    .as_ref()
+                    .and_then(|f| f.get(j).copied())
+                    .unwrap_or(1.0);
+                let base_inv = cfg.rope_theta.powf(exponent) / factor;
+                if let (Some(y), Some(dims)) = (cfg.rope_yarn.as_ref(), yarn_corr) {
+                    // ggml rope_yarn_ramp: dims beyond `high` are fully
+                    // interpolated (freq / factor), dims below `low` are
+                    // extrapolated (unchanged), with a linear ramp between.
+                    let denom = (dims[1] - dims[0]).max(0.001);
+                    let y_ramp = (j as f32 - dims[0]) / denom;
+                    let ramp = 1.0 - y_ramp.clamp(0.0, 1.0);
+                    let mix = ramp * y.ext_factor;
+                    let scale = cfg.rope_freq_scale * (1.0 - mix) + mix;
+                    base_inv * scale
+                } else {
+                    base_inv * cfg.rope_freq_scale
+                }
+            })
+            .collect();
+
+        let quant = QuantScratch::try_new(quant_cols, max_batch).map_err(CoreError::Kernel)?;
+        Ok(Self {
+            max_batch,
+            max_seq,
+            n_embd,
+            q_dim,
+            kv_dim,
+            n_ffn,
+            n_vocab,
+            rope_half,
+            x: alloc_f32(max_batch * n_embd, "x")?,
+            xb: alloc_f32(max_batch * n_embd, "xb")?,
+            proj: alloc_f32(max_batch * proj_cols, "proj")?,
+            q: alloc_f32(max_batch * q_dim, "q")?,
+            k: alloc_f32(max_batch * kv_dim, "k")?,
+            v: alloc_f32(max_batch * kv_dim, "v")?,
+            attn_out: alloc_f32(max_batch * q_dim, "attn_out")?,
+            gate: alloc_f32(max_batch * n_ffn, "gate")?,
+            up: alloc_f32(max_batch * n_ffn, "up")?,
+            attn_k: alloc_f32(max_seq * hd, "attn_k")?,
+            attn_v: alloc_f32(max_seq * hd, "attn_v")?,
+            attn_scores: alloc_f32(max_seq, "attn_scores")?,
+            rope_inv_freq,
+            rope_cos: alloc_f32(rope_half, "rope_cos")?,
+            rope_sin: alloc_f32(rope_half, "rope_sin")?,
+            quant,
+        })
+    }
+
+    pub fn bytes(&self) -> usize {
+        let v = |x: &Vec<f32>| x.len() * core::mem::size_of::<f32>();
+        (v(&self.x)
+            + v(&self.xb)
+            + v(&self.proj)
+            + v(&self.q)
+            + v(&self.k)
+            + v(&self.v)
+            + v(&self.attn_out)
+            + v(&self.gate)
+            + v(&self.up)
+            + v(&self.attn_k)
+            + v(&self.attn_v)
+            + v(&self.attn_scores)
+            + v(&self.rope_inv_freq)
+            + v(&self.rope_cos)
+            + v(&self.rope_sin))
+            + self.quant.bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Architecture, ModelConfig};
+    use rustllm_kernels::RopeLayout;
+
+    #[test]
+    fn rope_freqs_divide_inverse_frequencies() {
+        let cfg = ModelConfig {
+            arch: Architecture::Llama,
+            n_vocab: 32,
+            n_ctx_train: 128,
+            n_embd: 16,
+            n_layers: 1,
+            n_ffn: 32,
+            n_head: 4,
+            n_head_kv: 2,
+            head_dim: 4,
+            q_dim: 16,
+            kv_dim: 8,
+            rope_dim: 4,
+            rope_theta: 10_000.0,
+            rope_freq_scale: 1.0,
+            rope_attn_factor: 1.0,
+            rope_yarn: None,
+            rope_layout: RopeLayout::Adjacent,
+            rms_eps: 1e-5,
+            has_qkv_bias: false,
+            rope_freqs: Some(vec![4.0, 1.0]),
+        };
+        let sc = Scratch::new(&cfg, 16, 1).unwrap();
+        assert_eq!(sc.rope_inv_freq.len(), 2);
+        // j=0: theta^0 / 4.0 = 0.25; j=1: theta^(-0.5) / 1.0 = 0.01
+        assert!((sc.rope_inv_freq[0] - 0.25).abs() < 1e-7);
+        assert!((sc.rope_inv_freq[1] - 0.01).abs() < 1e-7);
+
+        let mut cfg_linear = cfg.clone();
+        cfg_linear.rope_freqs = None;
+        cfg_linear.rope_freq_scale = 0.25; // linear scaling factor 4
+        let sc2 = Scratch::new(&cfg_linear, 16, 1).unwrap();
+        assert!((sc2.rope_inv_freq[0] - 0.25).abs() < 1e-7);
+        assert!((sc2.rope_inv_freq[1] - 0.0025).abs() < 1e-7);
+
+        // llama3 tag without factors is rejected by config::from_gguf; here
+        // verify the frequency table maths matches ggml's YaRN formulas.
+    }
+
+    #[test]
+    fn yarn_scaling_matches_ggml_formula() {
+        use crate::config::RopeYarn;
+        let cfg = ModelConfig {
+            arch: Architecture::Llama,
+            n_vocab: 32,
+            n_ctx_train: 128,
+            n_embd: 16,
+            n_layers: 1,
+            n_ffn: 32,
+            n_head: 4,
+            n_head_kv: 2,
+            head_dim: 4,
+            q_dim: 16,
+            kv_dim: 8,
+            rope_dim: 8,
+            rope_theta: 10_000.0,
+            rope_freq_scale: 0.25,
+            rope_attn_factor: 1.0,
+            rope_yarn: Some(RopeYarn {
+                factor: 4.0,
+                orig_ctx: 128,
+                beta_fast: 32.0,
+                beta_slow: 1.0,
+                ext_factor: 1.0,
+            }),
+            rope_layout: RopeLayout::Adjacent,
+            rms_eps: 1e-5,
+            has_qkv_bias: false,
+            rope_freqs: None,
+        };
+        // n_dims=8, n_ctx_orig=128, base=10000, betas 32/1:
+        // corr_dim(32) = -0.196 -> floor -1 -> clamped 0;
+        // corr_dim(1) = 1.309 -> ceil 2 -> dims [0, 2].
+        assert_eq!(yarn_corr_dims(8, 128, 10_000.0, 32.0, 1.0), [0.0, 2.0]);
+        let sc = Scratch::new(&cfg, 16, 1).unwrap();
+        // base inv_freq = [1, 0.1, 0.01, 0.001]; ramp = [1, 0.5, 0, 0];
+        // mix = ramp; scale = 0.25*(1-mix)+mix = [1, 0.625, 0.25, 0.25].
+        let expected = [1.0f32, 0.0625, 0.0025, 0.00025];
+        for (j, e) in expected.iter().enumerate() {
+            assert!((sc.rope_inv_freq[j] - e).abs() < 1e-7, "j={j}: {} vs {e}", sc.rope_inv_freq[j]);
+        }
+        // ext_factor = 0 disables interpolation entirely.
+        let mut cfg_no_ext = cfg.clone();
+        cfg_no_ext.rope_yarn.as_mut().unwrap().ext_factor = 0.0;
+        let sc_no = Scratch::new(&cfg_no_ext, 16, 1).unwrap();
+        let expected_no = [0.25f32, 0.025, 0.0025, 0.00025];
+        for (j, e) in expected_no.iter().enumerate() {
+            assert!((sc_no.rope_inv_freq[j] - e).abs() < 1e-7, "noext j={j}");
+        }
+    }
+}

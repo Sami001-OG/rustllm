@@ -1,0 +1,11 @@
+/target
+/models/*.gguf
+/models/*.bin
+/reference
+__pycache__/
+*.pyc
+*.log
+*.bin
+.DS_Store
+/models/*.rustllm-pack
+/models/*.tmp

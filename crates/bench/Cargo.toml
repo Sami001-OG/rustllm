@@ -1,0 +1,15 @@
+[package]
+name = "rustllm-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Profiling and benchmark harness for rustllm"
+
+[[bin]]
+name = "rustllm-bench"
+path = "src/main.rs"
+
+[dependencies]
+rustllm-core = { path = "../core" }
+rustllm-kernels = { path = "../kernels" }
+rustllm-tokenizer = { path = "../tokenizer" }

@@ -1,0 +1,9 @@
+[package]
+name = "rustllm-tokenizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BPE tokenizer (GPT-2 / Qwen2 / Llama-3 / SmolLM) loaded directly from GGUF metadata"
+
+[dependencies]
+rustllm-core = { path = "../core" }

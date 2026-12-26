@@ -1,0 +1,41 @@
+//! Core runtime for rustllm: zero-copy GGUF v3 loader, quantization layouts,
+//! KV cache, pre-allocated scratch memory, transformer forward pass and
+//! sampling.
+//!
+//! Crate layout:
+//! * [`gguf`] — memmap2-backed GGUF v3 parser and typed tensor views
+//! * [`config`] — Llama / Qwen2 / SmolLM hyper-parameter extraction
+//! * [`kv_cache`] — pre-allocated FP16 and Q8_0 KV cache with GQA
+//! * [`scratch`] — reusable activation arena
+//! * [`model`] — validated zero-copy weight handles
+//! * [`engine`] — batched prefill + single-token decode transformer runtime
+//! * [`sampler`] — zero-allocation greedy / temperature / top-k / top-p / min-p sampler with penalties
+
+pub mod config;
+pub mod engine;
+pub mod error;
+pub mod gguf;
+pub mod kv_cache;
+pub mod model;
+pub mod packfile;
+pub mod sampler;
+pub mod scratch;
+
+pub use config::{Architecture, ModelConfig, RopeYarn};
+pub use engine::{default_threads, Engine, EngineConfig};
+pub use error::{CoreError, GgufError, TensorError};
+pub use gguf::{
+    AlignmentPolicy, GgufFile, TensorInfo, TensorView, ValueType, CACHE_LINE, DEFAULT_ALIGNMENT,
+    GGUF_MAGIC, GGUF_VERSION,
+};
+pub use kv_cache::{KvCache, KvCacheDtype};
+pub use model::{LayerWeights, Model, ModelWeights, RepackMode};
+pub use packfile::{default_pack_path, write_pack_file, PackFileStats};
+pub use sampler::{sample_token, sample_token_with_history, Rng, SampleParams, SamplingScratch};
+pub use scratch::Scratch;
+
+// Re-export quantization layouts so downstream crates only need `rustllm-core`.
+pub use rustllm_kernels::quant::{
+    BlockQ4_0, BlockQ4_1, BlockQ4_K, BlockQ5_0, BlockQ5_1, BlockQ5_K, BlockQ6_K, BlockQ8_0,
+    BlockQ8_K, TensorType,
+};

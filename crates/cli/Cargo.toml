@@ -1,0 +1,30 @@
+[package]
+name = "rustllm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Streaming CLI for rustllm"
+
+[lib]
+name = "rustllm_mobile"
+path = "src/mobile.rs"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "rustllm"
+path = "src/main.rs"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/uniffi_bindgen.rs"
+required-features = ["uniffi"]
+
+[features]
+default = []
+uniffi = ["dep:uniffi", "uniffi/cli"]
+
+[dependencies]
+rustllm-core = { path = "../core" }
+rustllm-kernels = { path = "../kernels" }
+rustllm-tokenizer = { path = "../tokenizer" }
+uniffi = { version = "0.33", optional = true }

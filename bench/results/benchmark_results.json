@@ -1,0 +1,112 @@
+{
+  "date": "2026-12-26 14:27:11 +06",
+  "device": "8 CPUs, Cortex-A76",
+  "threads": 2,
+  "decode_tokens": 32,
+  "prompt": "Write a short paragraph about the ocean.",
+  "repeat": 3,
+  "results": [
+    {
+      "engine": "rustllm",
+      "model": "SmolLM2-135M-Instruct Q4_K_M",
+      "model_file": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "threads": 2,
+      "prompt_tokens": 8,
+      "decode_tokens": 32,
+      "ttft_ms": 57.709,
+      "prefill_tok_s": 138.873,
+      "decode_tok_s": 71.661,
+      "decode_ms_per_tok": 13.955,
+      "peak_rss_mb": 178.06,
+      "binary_size_mb": 0.718368,
+      "minor_page_faults": 22909,
+      "major_page_faults": 17,
+      "kv_cache": "F16",
+      "simd": "NeonDot"
+    },
+    {
+      "engine": "llama.cpp",
+      "ttft_ms": 83.65071379474254,
+      "prefill_tok_s": 114.639913,
+      "decode_tok_s": 72.113702,
+      "decode_ms_per_tok": 13.866990214980225,
+      "peak_rss_mb": 186.43359375,
+      "binary_size_mb": 12.184856,
+      "version": "unknown",
+      "cpu_backend": "/data/data/com.termux/files/usr/lib/libggml-cpu-android_armv8.2_2.so",
+      "repack": true,
+      "model": "SmolLM2-135M-Instruct Q4_K_M",
+      "model_file": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "threads": 2,
+      "prompt_tokens": 8,
+      "decode_tokens": 32
+    },
+    {
+      "engine": "llama.cpp",
+      "ttft_ms": 318.7785060801463,
+      "prefill_tok_s": 29.964898,
+      "decode_tok_s": 19.305222,
+      "decode_ms_per_tok": 51.79945612643046,
+      "peak_rss_mb": 700.8046875,
+      "binary_size_mb": 12.184856,
+      "version": "unknown",
+      "cpu_backend": "/data/data/com.termux/files/usr/lib/libggml-cpu-android_armv8.2_2.so",
+      "repack": true,
+      "model": "Qwen2.5-0.5B-Instruct Q4_K_M",
+      "model_file": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "threads": 2,
+      "prompt_tokens": 8,
+      "decode_tokens": 32
+    },
+    {
+      "engine": "rustllm",
+      "model": "Qwen2.5-0.5B-Instruct Q4_K_M",
+      "model_file": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "threads": 2,
+      "prompt_tokens": 8,
+      "decode_tokens": 32,
+      "ttft_ms": 182.079,
+      "prefill_tok_s": 44.013,
+      "decode_tok_s": 22.491,
+      "decode_ms_per_tok": 44.461,
+      "peak_rss_mb": 627.8,
+      "binary_size_mb": 0.718368,
+      "minor_page_faults": 73395,
+      "major_page_faults": 2,
+      "kv_cache": "F16",
+      "simd": "NeonDot"
+    }
+  ],
+  "other_engines": [
+    {
+      "engine": "Candle",
+      "status": "skipped: not installed",
+      "details": "no `candle`/`candle-cli` binary and no CANDLE_RUNNER",
+      "install": "git clone https://github.com/huggingface/candle && cargo run --release --example quantized -- --model <gguf> --prompt <text>"
+    },
+    {
+      "engine": "ONNX Runtime",
+      "status": "skipped: not installed",
+      "details": "onnxruntime Python module not found",
+      "install": "pip install onnxruntime onnxruntime-genai optimum[onnxruntime] && optimum-cli export onnx --model Qwen/Qwen2.5-0.5B-Instruct onnx/"
+    },
+    {
+      "engine": "MNN",
+      "status": "skipped: not installed",
+      "details": "no MNNConvert/mnn/MNN module",
+      "install": "pip install MNN && MNNConvert -f GGUF --modelFile <model.gguf> --MNNModel model.mnn --bizCode MNN; then run the MNN LLM demo"
+    },
+    {
+      "engine": "ExecuTorch",
+      "status": "skipped: not installed",
+      "details": "no executorch/etrun binary or Python package",
+      "install": "pip install executorch && python -m executorch.examples.models.llama.export_llama --model-name qwen2.5-0.5b ... (requires .pte export)"
+    },
+    {
+      "engine": "MLC-LLM",
+      "status": "skipped: not installed",
+      "details": "no mlc_llm/mlc_chat CLI or Python package",
+      "install": "pip install mlc-llm && mlc_llm convert_weight <hf-model> --quantization q4f16_1 -o dist/ && mlc_llm compile dist/... --device android"
+    }
+  ]
+}

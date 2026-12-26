@@ -1,0 +1,444 @@
+# rustllm
+
+A pure-Rust LLM inference engine built for resource-constrained ARM64 mobile
+devices (`aarch64-linux-android` / Linux ARM64), with portable/x86_64 SIMD
+packed kernels too. It reads GGUF v3 files directly from `memmap2`, runs
+hand-written NEON (`sdot` / `fmla`) kernels with portable scalar fallbacks,
+optionally repacks decode weights into cache-optimal 4-row interleaved blocks
+at load time (Q4_K/Q6_K/Q5_0 on AArch64; Q4_K with AVX2/AVX-512 kernels on
+x86_64), keeps all decode-time scratch in pre-allocated
+buffers, and ships as a single ~0.73 MB stripped binary.
+
+> **Status snapshot (honest):** on the development device (2× Cortex-A76 +
+> 6× Cortex-A55, Termux/Android), the latest alternating-order benchmark run
+> has `rustllm` ahead of llama.cpp 1.2.0 on TTFT (0.69× SmolLM2 / 0.57× Qwen),
+> prefill (1.21× / 1.47×), Qwen2.5 decode (1.17×) and near-parity on SmolLM2
+> decode (0.99×), with lower peak RSS (0.96× / 0.90× even with default weight
+> repacking) and runtime footprint (0.06×). Throughput is sensitive to phone
+> thermal throttling: earlier cool-device runs had llama.cpp ahead on decode,
+> and paired A/B runs show load-time repacking adds ~5–9% decode speed on
+> Qwen2.5 at ~235 MiB extra RSS (`--no-repack` restores zero-copy low RSS). See
+> [Measured results](#measured-results),
+> [`bench/results/benchmark_report.md`](bench/results/benchmark_report.md), and
+> [`GAPS.md`](GAPS.md) for the full audit / remaining-work register.
+
+## Workspace
+
+```
+crates/
+  kernels/    ARM64 NEON + scalar (+ x86_64 AVX2/AVX-512 Q4_K) kernels, quant
+              block layouts, cache-optimal packed weight layouts, packed
+              ternary (1.58-bit) GEMV, spin-then-park thread pool
+  core/       GGUF v3 zero-copy loader, tensor views, model config, load-time
+              weight repacking, FP16/outlier-robust Q8_0 KV cache, scratch arena,
+              transformer engine, sampler
+  tokenizer/  byte-level BPE tokenizer (GPT-2 / Qwen2 / Llama-3 / SmolLM)
+              loaded directly from GGUF metadata, HF-compatible pre-tokenizers
+  cli/        `rustllm` streaming CLI (run/inspect/tokenize/logits), optional
+              UniFFI mobile bindings (feature `uniffi`)
+  bench/      `rustllm-bench` profiler (TTFT, prefill, decode, RSS, page faults)
+bench/        multi-engine benchmark + logit-parity Python drivers & reports
+bindings/     generated Kotlin + Swift UniFFI bindings
+scripts/      Android NDK, iOS, llama.cpp reference, UniFFI binding scripts
+tools/        C++ llama.cpp logit dumpers used for parity verification
+GAPS.md       audit register: every gap found, fixes, evidence, and open items
+models/       local GGUF model(s) (not committed; Qwen2.5-0.5B Q4_K_M ≈ 380 MiB kept locally)
+```
+
+## Quick start
+
+```bash
+# Build (Termux: pkg install rust clang; Debian/Ubuntu: rustup + clang)
+cargo build --release
+
+# Streaming generation (greedy; default threads = performance-core count)
+./target/release/rustllm run -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
+    -p "The capital of France is" -n 32 --stats
+
+# Chat mode (ChatML for Qwen2.5 / SmolLM2, Llama-3 headers when present)
+./target/release/rustllm run -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
+    --chat -p "What is the capital of France? Answer in one word." -n 24 --temp 0
+
+# Sampling: --temp 0.7 --top-k 40 --top-p 0.95 --min-p 0.05 --seed 42
+# Penalties: --repeat-penalty 1.1 --repeat-last-n 64 --presence-penalty 0.1 --frequency-penalty 0.05
+# Low-RSS / strict zero-copy: add --no-repack (disables load-time Q4_K/Q6_K/Q5_0 packing)
+# Offline packed sidecar (built once, auto-mmapped at load → low RSS + fast decode):
+./target/release/rustllm pack -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
+# Low-memory KV cache: --kv-cache q8_0 (per-channel K groups + per-token V, >0.999 canonical cosine)
+# Stop handling: --stop "User:" --stop-token 151645 --kv-cache q8_0 -c 2048
+
+# Tools
+./target/release/rustllm inspect  -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --tensors
+./target/release/rustllm tokenize -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
+    -p "Hello, world!" --ids-only
+./target/release/rustllm logits   -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
+    -p "The capital of France is" -o logits.bin
+
+# Profiler
+./target/release/rustllm-bench -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
+    -p "Write a short paragraph about the ocean." -n 32 --repeat 3
+./target/release/rustllm-bench ... --json
+```
+
+Release profile: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
+`strip = true`, `panic = "abort"` (workspace `Cargo.toml`).
+
+## Implementation summary by phase
+
+### Phase 1 — Zero-copy GGUF v3 loader (`core::gguf`, `core::config`, `core::model`)
+- Bounds-checked GGUF v3 parser over `memmap2`; metadata KVs are validated and
+  skipped during load, then decoded lazily on access (zero per-token metadata
+  allocations). String arrays (vocab, merges) borrow directly from the mapping.
+- Validates magic/version, tensor shapes, block alignment, duplicate names,
+  file-length bounds, **overlapping tensor byte ranges**, and metadata array
+  lengths before allocation.
+- **Alignment:** standard GGUF alignment (`general.alignment`, default 32) is
+  always enforced. `AlignmentPolicy::Require64` additionally enforces 64-byte
+  alignment of the data section and every tensor offset; `GgufFile` reports
+  `is_cacheline_aligned()` and each tensor's `address_mod64()` for the relaxed
+  mode. Real GGUF files commonly start at 32 mod 64, so the default policy is
+  `Gguf`; `rustllm inspect --strict-align` shows the strict check.
+- Typed read-only tensor views: `as_f32`, `as_f16`, `as_q4_0`, `as_q5_0`,
+  `as_q8_0`, `as_q4_k`, `as_q5_k`, `as_q6_k`; all borrow the mmap directly.
+- Extracts Llama / Qwen2 / SmolLM hyper-parameters, GQA ratios, RoPE layout
+  (`Adjacent` for Llama/SmolLM/Llama-3 GGUFs, `NeoX`/split-half for Qwen2),
+  linear and YaRN RoPE scaling (`rope.scaling.type=yarn`, factor, original
+  context, beta/ext/attn factors), optional `rope_freqs.weight` factors
+  (Llama-3.1/3.2 smooth RoPE scaling), tied/untied LM head, and QKV bias
+  presence.
+
+### Phase 2 — Quantization, KV cache, arena memory (`core::kv_cache`, `core::scratch`, `kernels::quant`)
+- GGML-compatible block structs with compile-time size/alignment checks:
+  `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`.
+- Q4_K_M GGUFs from Bartowski use `Q4_K`, `Q5_0`, `Q6_K`, `Q8_0` and `F32`; all
+  are implemented. `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`,
+  `Q6_K`, `F16` and `F32` are runnable; Q4_0/Q5_0/Q8_0 have dedicated NEON
+  GEMV/GEMM kernels, Q4_1/Q5_1 have NEON dotprod affine dot kernels (scalar
+  fallback elsewhere; all tested against dequantized reference).
+- **Pre-allocated KV cache** in F16 or Q8_0, layout `[layer][kv_head][pos][dim]`
+  with GQA: each KV head is dequantized once per layer/head and shared across
+  its query-head group. The Q8_0 option uses **symmetric per-channel int8 K
+  quantization in 32-token groups** (f16 scale per channel/group, online scale
+  growth rescales only the current group) plus **per-token Q8_0 blocks for V**.
+  This fixes Qwen2.5 outlier-channel drift at the same 136 B/head/token
+  footprint (`hd=64`): Qwen2.5 Q8_0 KV cosine vs canonical F16 is now
+  0.999316 / 0.999171 (previously 0.9921 / 0.9905).
+- **Scratch arena** sized up front for max batch × embedding/FFN/QKV, attention
+  K/V f32 views, scores, RoPE tables, quantized activations (Q8_0 and Q8_K) and
+  sampling state (including a penalty working copy). KV/scratch and
+  `SamplingScratch` allocations are fallible (`try` paths returning
+  `CoreError`) and calloc-style zeroed so untouched capacity stays lazily backed
+  (does not inflate peak RSS). A counting-allocator integration test
+  (`crates/core/tests/zero_alloc.rs`) verifies **0 allocations** across prefill,
+  8 decode steps and penalized/min-p/radix-top-p sampling on the test model.
+
+### Phase 3 — ARM64 NEON kernels + scalar fallbacks (`kernels`)
+- Baseline NEON (`vmull`/`vpadal`, `fma`, `vcvt_f32_f16`) and runtime-detected
+  **NEON + dotprod** (`vdotq_s32`) paths; scalar fallback on every host. The
+  scalar fallback also compiles cleanly for `x86_64-linux-android` and
+  `armv7-linux-androideabi` (checked).
+- **i8mm** (`Simd::NeonI8mm`, detected only when both `i8mm` and `dotprod` are
+  reported): Q4_0/Q5_0 single-row and 4-row GEMV use `usdot` emitted via inline
+  assembly (Rust's `vusdotq_s32` intrinsic is still unstable), with unsigned
+  nibble accumulators and activation-sum bias correction. Dotprod kernels handle
+  Q8_0/K-quants on the same CPUs. Compile-verified; not executable on the
+  Cortex-A76/A55 test device.
+- Quantized dot products and multi-row GEMV (4 rows share activation loads) for
+  `Q4_0`, `Q5_0`, `Q8_0`; NEON dotprod affine dot kernels for `Q4_1`/`Q5_1`
+  (activation-sum bias correction; scalar fallback on baseline/other hosts);
+  `Q4_K`, `Q5_K`, `Q6_K` K-quant dots; Q8_0/Q8_K activation quantization
+  matching ggml.
+- **Batched multi-token GEMM tiles** (2 output rows × 4 tokens, 8 independent
+  FMA accumulators) for Q4_0/Q5_0/Q8_0 prefill: each unpacked weight block is
+  reused across 4 tokens and each activation block across 2 rows.
+- **Cache-optimal packed weights** (`kernels::packed`, enabled by default for
+  decode): Q4_K matrices are repacked at load into 4-row interleaved blocks
+  with pre-decoded 6-bit scales/mins and chunk-major × row-major nibble layout
+  (592 B per 4×256 block, +2.8% metadata); Q5_0 raw 22-byte blocks and Q6_K
+  rows are likewise interleaved in 4-row groups. One Q8 activation block stays
+  in registers across all four rows, scales are folded into vector
+  accumulators, and each row is horizontally reduced once per super-block.
+  AArch64 uses NEON dotprod (`vdotq_s32`); x86_64 Q4_K uses runtime-detected
+  **AVX2** (`vpmaddubsw`/`vpmaddwd`) and **AVX-512 VNNI** (`vpdpbusd`, two rows
+  per 512-bit vector) kernels; portable scalar fallbacks are tested on every
+  backend. Q6_K dot also uses signed `code-32` operands directly (no bsums
+  min-term loop) with vector scale accumulation.
+- **Load-time packing tradeoff & offline sidecar:** `Model::load` / CLI /
+  `rustllm-bench` repack Q4_K/Q6_K/Q5_0 on AArch64 (Q4_K only on x86_64),
+  adding ~235 MiB RSS and ~0.3–1.2 s load time for Qwen2.5-0.5B in exchange for
+  ~5–9% faster paired decode; `--no-repack` (`RepackMode::Off`) keeps strict
+  zero-copy GGUF views. `rustllm pack -m MODEL` builds an offline
+  `<MODEL>.rustllm-pack` sidecar once; `Model::load` auto-mmaps a valid sidecar
+  (source size/mtime fingerprint + magic/version/bounds/coverage validation;
+  stale/corrupt sidecars fall back to in-memory packing). In sidecar mode,
+  prefill still reads raw GGUF rows and decode reads sidecar pages; resident
+  raw packed-tensor pages are dropped with `MADV_DONTNEED` after prefill and
+  sidecar pages before the next prefill, keeping Qwen2.5-0.5B peak RSS at
+  **397 MiB** (vs 628 MiB in-memory repack) while decode stays fast (sidecar
+  bench: 21.6 vs 19.4 tok/s `--no-repack`; repeated-prefill bench pays ~60 ms
+  minor-fault overhead, single-run CLI VmHWM 396.8 MiB). Prefill and
+  F32-dequant reference mode keep using original GGUF rows. Full-model
+  packed-vs-unpacked decode logits agree with cosine >0.99999 and max abs <0.05
+  (`crates/core/tests/packed_decode.rs`, including sidecar round-trip).
+- Fused batched QKV and gate+up projections (`matmul_multi`), residual adds.
+- Fused RMSNorm, vectorized SiLU/SwiGLU (NEON polynomial `exp`), RoPE
+  (`Adjacent` and `NeoX`), numerically stable Softmax, weighted value sum.
+- `dequantize_f16_slice` and `dequantize_q8_0_slice` use hardware vector
+  conversion for KV-cache materialization.
+- **Packed ternary 1.58-bit GEMV** (`kernels::ternary`, `TernaryBlock` =
+  32 weights / 10 bytes): NEON `vbsl` + `vadd`/`vsub` paths and scalar
+  add/subtract reference; no activation multiplications in the inner loop
+  (one F16 group scale at the end). Intended for future BitNet-style models.
+- **Thread pool** (`kernels::pool`): persistent workers, dynamic task claiming,
+  per-worker spin-then-park waits, limited-width jobs for small matrices, and
+  big.LITTLE placement on Linux/Android (caller + workers are pinned to
+  performance cores first using `/sys/devices/system/cpu/*/cpu_capacity`,
+  restoring the caller's affinity on drop).
+
+### Phase 4 — Transformer forward pass (`core::engine`)
+- Embedding lookup (dequantizing only the selected row) → pre-attention RMSNorm
+  → QKV (with optional F32 bias) → RoPE → KV append → GQA causal attention →
+  O projection + residual → pre-FFN RMSNorm → SwiGLU gate/up → down + residual
+  → final RMSNorm → LM head (tied or separate).
+- **Batched prefill** chunks (up to `prefill_batch`, default 32) use the
+  multi-token GEMM tiles for legacy quants and weight-stationary row loops for
+  K-quants; single-token decode uses zero-allocation GEMV.
+- **YaRN RoPE scaling** (`rope.scaling.type=yarn`) implements ggml's
+  correction-dim ramp, interpolation/extrapolation mixing, and magnitude
+  scaling (`attn_factor`/mscale); covered by `yarn_scaling_matches_ggml_formula`
+  and a synthetic GGUF config parse test.
+- **Llama-3.1/3.2 smooth RoPE scaling** via `rope_freqs.weight` is applied to
+  the inverse frequencies; validated transiently on Llama-3.2-1B-Instruct
+  Q4_K_M across four raw prompts (cosine 0.998876–0.999527, identical argmax
+  on all; chat `Paris.`; file not kept due to the 400 MB model budget).
+- Context overflow and invalid token ids return clean errors; KV cache reset is
+  O(1) (`pos = 0`).
+
+### Phase 5 — Tokenizer, sampling, streaming CLI (`tokenizer`, `cli`)
+- Byte-level BPE built directly from GGUF `tokens`, `merges`, `token_type` and
+  `tokenizer.ggml.pre`; no `tokenizer.json` needed. Hand-written pre-tokenizers
+  match llama.cpp's GPT-2, Qwen2, Llama-3 and SmolLM (`num1` then GPT-2)
+  rules, including Unicode category tables and GPT-2 byte alphabet. Special
+  tokens are parsed longest-first; vocab/merge maps use a fast FxHash-style
+  hasher. Tokenization matches `llama-tokenize` exactly on all tested prompts
+  for Qwen2.5, SmolLM2 and (transiently) Llama-3.2-1B (including long
+  unbroken pieces exercising the heap BPE path), including BOS defaults
+  (`llama-bpe` adds BOS when the GGUF omits `add_bos_token`, matching
+  llama.cpp). `add_space_prefix` is correctly ignored for byte-level BPE.
+  Pieces longer than 48 bytes use a linked-list + min-heap merge
+  (`O(n log n)`) with lazy stale-entry discard; short pieces keep the direct
+  scan and the heap path is verified output-identical to the reference merge.
+- Greedy / temperature / top-k / top-p / min-p sampling with pre-allocated
+  workspace (zero allocations per token) and deterministic xorshift64* RNG.
+  Optional repetition/presence/frequency penalties use a recent-token history
+  window (`--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`,
+  `--frequency-penalty`, `--min-p`). Large top-p candidate sets use a two-pass
+  2048-bin radix cutoff instead of sorting the whole vocabulary (removes the
+  ~9 ms/token `top_k=0` overhead).
+- Streaming CLI with incremental UTF-8 detokenization and byte-level stop
+  sequence holdback (`StopStream`), EOS ids, extra `--stop-token`s, and
+  `--stats` timing/RSS output. The same streaming/stop logic and full sampling
+  options (`SamplingOptions`, `generate_with_options`,
+  `generate_streaming_with_options`, `default_sampling_options`) are exposed
+  through UniFFI.
+- Supported tokenizer pre-types: `qwen2`, `llama3`/`llama-bpe`, `smollm`,
+  `gpt2` and compatible aliases.
+
+### Phase 6 — Verification (`bench/verify_parity.py`, `bench/results/parity.md`)
+- Tokenizer parity: 14/14 prompts match `llama-tokenize` (7 per model).
+- Full-vocabulary logits parity against llama.cpp's **canonical ggml** path
+  (`LLAMA_NO_EXTRA_BUFFERS=1`, which disables KleidiAI's lossy per-row int8
+  weight repacking) using `tools/llama_logits.cpp` linked against `libllama`:
+
+| Model / prompt | Cosine | Mean abs diff | Argmax match | Top-5 overlap |
+|---|---:|---:|---|---:|
+| SmolLM2-135M `The capital of France is` | 0.999176 | 0.1458 | yes (7042) | 5/5 |
+| SmolLM2-135M `The quick brown fox…` | 0.999329 | 0.1487 | yes (198) | 5/5 |
+| Qwen2.5-0.5B `The capital of France is` | 0.999447 | 0.0998 | yes (12095) | 5/5 |
+| Qwen2.5-0.5B `Write a short paragraph…` | 0.999325 | 0.1338 | yes (576) | 5/5 |
+| Llama-3.2-1B `The capital of France is` (transient check) | 0.999008 | 0.0907 | yes (12366) | 4/5 |
+
+- Q8_0 KV-cache logits (per-channel K groups + per-token V): SmolLM2
+  0.999109 / 0.999371 cosine; Qwen2.5-0.5B **0.999316 / 0.999171** cosine
+  (was 0.9905–0.9921 with blockwise K), identical argmax on all; F16 KV remains
+  the default. The Q8_0 cache uses the same 136 B/head/token as before at
+  `head_dim=64`.
+- Note: llama.cpp's **default** Termux build (KleidiAI backend) re-quantizes
+  Q8_0/Q6_K tensors to per-row int8 and diverges more from canonical ggml on
+  SmolLM2 (cosine ≈0.985 vs canonical); rustllm matches canonical ggml.
+- End-to-end greedy chat tests pass (`Qwen2.5-0.5B` → `Paris`,
+  `SmolLM2-135M` → `The capital of France is Paris.`; Llama-3.2-1B transient
+  check → `Paris.`).
+- A dedicated parity/integration test compares batched prefill logits against
+  prefill + single-token decode logits for F16 and Q8_0 KV configs
+  (`crates/core/tests/decode_attention.rs`, cosine > 0.999, identical argmax).
+
+Run it yourself:
+```bash
+python3 bench/verify_parity.py
+```
+
+**Model storage budget:** to respect the requested < 400 MB model-storage
+budget, only `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` (397.8 MB) is kept in
+`models/`. `SmolLM2-135M-Instruct-Q4_K_M.gguf` (~105 MB) was used for the
+SmolLM2 measurements above, was removed again to stay within the budget, and
+can be restored on demand with:
+```bash
+curl -L -o models/SmolLM2-135M-Instruct-Q4_K_M.gguf \
+  https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf
+curl -L -o models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
+  https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
+```
+The parity and benchmark drivers automatically run every supported model
+present in `models/` and skip missing ones.
+
+### Phase 7 — Profiling, multi-engine benchmark, mobile packaging
+
+**Benchmark driver** (`bench/benchmark.py`):
+- Auto-detects `rustllm`, llama.cpp (`llama-bench` adapter), and probes for
+  Candle, ONNX Runtime, MNN, ExecuTorch and MLC-LLM. Missing engines are skipped
+  cleanly with install/export instructions in the report.
+- Measures identical models/prompts/token counts/threads; reports TTFT,
+  prefill tok/s, decode tok/s, decode ms/token, peak RSS, runtime footprint,
+  minor/major page faults, SIMD level and KV cache type. Outputs
+  `bench/results/benchmark_report.md` and `.json`.
+
+**Latest measured results** (2 performance cores, raw prompt 8 tokens, decode
+32 tokens, ctx 2048, repeat 3, greedy; Android aarch64, 2× Cortex-A76 +
+6× Cortex-A55; llama.cpp 1.2.0 via `llama-bench`):
+
+| Engine | Model | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Peak RSS (MiB) | Runtime footprint (MB) |
+|---|---|---:|---:|---:|---:|---:|
+| rustllm | SmolLM2-135M-Instruct Q4_K_M | **57.7** | **138.9** | 71.7 | **178.1** | **0.72** |
+| llama.cpp | SmolLM2-135M-Instruct Q4_K_M | 83.7 | 114.6 | **72.1** | 186.4 | 12.18 |
+| llama.cpp | Qwen2.5-0.5B-Instruct Q4_K_M | 318.8 | 30.0 | 19.3 | 700.8 | 12.18 |
+| rustllm | Qwen2.5-0.5B-Instruct Q4_K_M | **182.1** | **44.0** | **22.5** | **627.8** | **0.72** |
+
+- Ratios (`rustllm/llama.cpp`): SmolLM2 TTFT 0.69×, prefill 1.21×, decode
+  0.99×, RSS 0.96×; Qwen2.5 TTFT 0.57×, prefill 1.47×, decode 1.17×,
+  RSS 0.90×; footprint 0.06× for both.
+- Paired same-session A/B with `--no-repack` on Qwen2.5-0.5B measured
+  **17.93 vs 16.35** and **19.94 vs 18.96 tok/s** decode (~5–9% gain from
+  packing), with RSS **628 vs 392 MiB** and load time ~+0.3–1.2 s. SmolLM2 RSS
+  is 178.1 MiB with packing vs ~109 MiB unpacked.
+- Engine order alternates per model (`--order auto`) because the second
+  benchmark on a hot phone runs slower; thermal throttling can swing
+  throughput ±10–40%, and earlier runs had llama.cpp decode ahead by up to
+  ~12% (SmolLM2) and ~24% (Qwen2.5) before repacking. Treat decode ratios as
+  thermal-sensitive; TTFT/footprint wins are robust and RSS depends on whether
+  default weight packing is enabled.
+- rustllm runtime footprint: 0.73 MB stripped binary (LTO, no shared libs; measured 0.72 MB in the benchmark run before the offline pack/external-runner additions);
+  llama.cpp footprint: launcher + libllama / libllama-common /
+  libllama-bench-impl / libggml / libggml-base + the CPU backend library
+  actually loaded (verified via `/proc/<pid>/maps`) = 12.18 MB.
+- llama.cpp TTFT is estimated from `llama-bench` prefill/decode throughput
+  (`prompt_tokens/prefill + 1/decode`) because `llama-bench` emits no wall TTFT.
+- Results are recorded in `bench/results/benchmark_results.json` with device,
+  date, repeat count and raw values.
+
+**Optimization loop findings:**
+- Stage profiling showed matvec/matmul projections account for >95% of decode
+  time; attention and elementwise ops are <1 ms/token at short context.
+- Biggest wins came from (in order): removing a 64 KB per-task dequant stack
+  frame from the matmul worker closure (~2–3× speedup), multi-row GEMV kernels
+  for legacy quants, larger row chunks for two-thread jobs (fewer task dispatch
+  overheads), pinning workers to performance cores on big.LITTLE (eliminated
+  30 ↔ 65 tok/s run-to-run placement variance), hardware `FCVTL` for F16
+  scales/KV dequantization, and fused `fma` accumulation.
+- Follow-up wins: 2×4-token GEMM tiles for prefill (~+30% on Qwen prefill in
+  comparable runs, plus much lower TTFT), radix top-p cutoff (removes ~9 ms/token
+  when `top_k=0`), contiguous row chunking, calloc-style lazy preallocation
+  (restores minimal peak RSS after a `resize`-based fallible allocator briefly
+  faulted the whole KV cache), and vectorized Q8_0 dequantization.
+- Built-in `rustllm-bench` reports minor/major page-fault deltas, VmHWM,
+  KV/scratch bytes, load/engine-init latency and binary size for further tuning.
+
+**Mobile packaging:**
+- **Android NDK** (`scripts/build-android.sh`): NDK clang toolchain wiring for
+  `aarch64-linux-android` (API 24), optional `--uniffi` cdylib/staticlib.
+- **iOS** (`scripts/build-ios.sh`): `aarch64-apple-ios` build with Xcode SDK
+  flags and Swift binding generation (requires macOS/Xcode).
+- **UniFFI** (`--features uniffi`, `scripts/generate-bindings.sh`): exposes a
+  thread-safe `MobileLlm` object (`new`, `generate`, `generate_streaming`,
+  `generate_with_options`, `generate_streaming_with_options`, `tokenize`,
+  `decode`, `apply_chat_template`, `vocab_size`, `eos_token_ids`), the
+  `SamplingOptions` record, `default_sampling_options`, and the
+  `TokenCallback` foreign trait. Built on-device; Kotlin + Swift bindings
+  (including streaming and sampling options) are generated under `bindings/`.
+  UniFFI is optional and adds `uniffi 0.33` dependencies only when the feature
+  is enabled.
+
+## Tests
+
+```bash
+cargo test --workspace --release
+```
+
+Covers: GGUF parsing/alignment/bounds/overlap/header-count/zero-copy views
+(9 synthetic tests), quant dequant + SIMD-vs-scalar dot/matvec parity across
+Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K (including 4-row GEMV, 2×4-token
+batch GEMM for batches 1–12 and multi-threaded matmul), cache-optimal packed
+Q4_K/Q5_0/Q6_K matvec parity across backends and full-model packed-vs-unpacked
+decode logits, operator SIMD-vs-scalar parity (RMSNorm, SiLU/SwiGLU, RoPE
+layouts, Softmax, weighted sum), ternary packing and NEON-vs-scalar GEMV,
+thread-pool mixed-width stress, KV cache append/dequant for F16 and Q8_0
+(incl. per-channel K outlier isolation), RoPE frequency-factor and YaRN
+scaling tables, sampler behaviour (greedy/temperature/top-k/min-p/radix top-p
+and history penalties), tokenizer pre-tokenizers/Unicode/round-trips + heap-BPE
+equivalence, real-model tokenizer oracle tests (Qwen2.5, optional SmolLM2 /
+Llama-3.2), zero-allocation decode proof (including penalized sampling),
+prefill-vs-decode attention parity, offline pack-sidecar round-trip/fallback,
+and CLI stop-stream tests.
+
+## Supported models / limitations
+
+See [`GAPS.md`](GAPS.md) for the complete audit register (fixed items, evidence,
+and open gaps with next steps). Highlights:
+
+- Architectures: `llama` (Llama, Llama-3.x, SmolLM2) and `qwen2` (Qwen2/2.5).
+  RoPE scaling: none, linear, YaRN (factor/orig-ctx/beta/ext/attn factors), and
+  Llama-3 smooth scaling via `rope_freqs.weight`. SmolLM3/Mistral/Gemma/MoE are
+  not implemented.
+- GGUF v3 only. Runnable weight types: F32, F16, Q4_0, Q4_1, Q5_0, Q5_1,
+  Q8_0, Q4_K, Q5_K, Q6_K (Q4_1/Q5_1 have NEON dotprod dots with scalar
+  fallback but no multi-row GEMV; Q4_0/Q5_0/Q8_0 have NEON GEMV/GEMM kernels).
+  BF16/Q8_K are dequant-only; IQ2/IQ3/IQ4, Q2_K/Q3_K are not executed.
+- Q8_0 KV cache requires `head_dim % 32 == 0` for the per-token V blocks; F16
+  KV has no such restriction. With per-channel K groups + per-token V, Q8_0 KV
+  logits on Qwen2.5-0.5B are 0.9993 / 0.9992 cosine vs canonical llama.cpp
+  (argmax matches) at the same ~3.8× smaller size than FP32 / ~2.1× smaller
+  than F16; F16 remains default.
+- Default load-time weight repacking (Q4_K/Q6_K/Q5_0 on AArch64, Q4_K on
+  x86_64) increases RSS (Qwen2.5 ~392→628 MiB) and load time (~+0.3–1.2 s);
+  `--no-repack` disables it for strict zero-copy/lower RSS, and the offline
+  `rustllm pack` sidecar (auto-mmapped, ~235 MiB on disk for Qwen2.5) delivers
+  fast packed decode at ~397 MiB RSS instead. Prefill and F32-dequant still
+  read original GGUF rows; sidecar mode page-faults raw/packed sets between
+  prefills. x86_64 AVX2/AVX-512 packed Q4_K kernels are compile-checked
+  (`x86_64-linux-android`) but not runtime-tested on this AArch64 device;
+  Q5_0/Q6_K packed kernels are AArch64-only (they stay zero-copy on x86_64).
+- Big.LITTLE pinning is Linux/Android-specific and disabled on homogeneous
+  CPUs, other OSes, and unit tests. Default threads = performance-core count
+  (2 on the test device); `-t` overrides.
+- i8mm kernels (`usdot` inline asm) are compile-verified only; the test device
+  (Cortex-A76/A55) lacks i8mm. Runtime dispatch requires both `i8mm` and
+  `dotprod`; otherwise dotprod or scalar paths are used.
+- Long-context decode still materializes F32 KV per head/layer and has no
+  FlashAttention/online-softmax fused GQA kernel; decode slows noticeably at
+  648+ token contexts (see GAPS.md). Default context 2048 works correctly.
+- External engines (Candle, ONNX Runtime, MNN, ExecuTorch, MLC-LLM) are
+  auto-detected; if not installed they are reported as skipped with setup
+  instructions. They can be executed via the generic env-runner JSON protocol
+  (`CANDLE_RUNNER`, `ONNX_RUNNER`, `MNN_RUNNER`, `EXECUTORCH_RUNNER`,
+  `MLC_RUNNER`; see `bench/benchmark.py`). No real external engine is installed
+  here; the adapter was exercised with a mock runner only.
+- Sampling exposes min-p and repetition/presence/frequency penalties (distinct
+  tokens once for repetition, frequency per occurrence); typical/XTC/DRY and
+  grammar constraints are not implemented. Chat templates are built-in
+  ChatML/Llama-3 formatting (no Jinja evaluator).
+- `tools/llama_dump.cpp` (intermediate tensor dumper via ggml eval callback) is
+  included for debugging parity layer by layer.
+
+## License
+
+MIT
