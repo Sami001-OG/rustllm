@@ -3630,27 +3630,30 @@ mod tests {
             let tp = run_decode(true, &mut out_packed);
             let diff = out_raw.iter().zip(&out_packed).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             eprintln!("{ty:?} GEMV {rows}x{cols}: raw {:.3} ms ({:.1} GB/s), packed8 {:.3} ms ({:.1} GB/s), maxdiff {diff:e}", tr * 1e3, bytes as f64 / tr / 1e9, tp * 1e3, bytes as f64 / tp / 1e9);
-            if q4 {
-                for batch in [16usize] {
-                    let mut out_a = vec![0.0f32; rows * batch];
-                    let mut out_b = vec![0.0f32; rows * batch];
-                    let mut tiles: Vec<x86_tiles::Tile> = vec![bytemuck::Zeroable::zeroed(); nb * (batch / 16)];
-                    x86_tiles::pack(&q8[..batch * nb], nb, &mut tiles);
-                    let t = Instant::now();
-                    for _ in 0..8 { unsafe { x86_tiles::q4(f4, &tiles, nb, rows, out_a.as_mut_ptr(), rows); } std::hint::black_box(&out_a); }
-                    let tt = t.elapsed().as_secs_f64() / 8.0;
-                    let t = Instant::now();
-                    for _ in 0..8 { unsafe { x86_prefill::gemm_q4(f4, &q8[..batch * nb], nb, rows, batch, out_b.as_mut_ptr(), rows); } std::hint::black_box(&out_b); }
-                    let tp = t.elapsed().as_secs_f64() / 8.0;
-                    eprintln!("{ty:?} GEMM {batch}x{rows}x{cols}: tile {:.3} ms ({:.1} GB/s), rowtile {:.3} ms ({:.1} GB/s)", tt * 1e3, bytes as f64 / tt / 1e9, tp * 1e3, bytes as f64 / tp / 1e9);
+            for batch in [4usize, 5, 8, 16, 21] {
+                let mut out_b = vec![0.0f32; rows * batch];
+                let t = Instant::now();
+                for _ in 0..8 {
+                    unsafe {
+                        if q4 { x86_prefill::gemm_q4(f4, &q8[..batch * nb], nb, rows, batch, out_b.as_mut_ptr(), rows); }
+                        else { x86_prefill::gemm_q6(f6, &q8[..batch * nb], nb, rows, batch, out_b.as_mut_ptr(), rows); }
+                    }
+                    std::hint::black_box(&out_b);
                 }
-            } else {
-                for batch in [16usize] {
-                    let mut out_b = vec![0.0f32; rows * batch];
+                let tp = t.elapsed().as_secs_f64() / 8.0;
+                eprintln!("{ty:?} rowtile B={batch}: {:.3} ms", tp * 1e3);
+            }
+            if q4 {
+                for (label, need) in [("T16", 16usize), ("T32", 32)] {
+                    let mut tokens = vec![BlockQ8_K::default(); need * nb];
+                    tokens[..16 * nb].copy_from_slice(&q8[..16 * nb]);
+                    let mut tiles: Vec<x86_tiles::Tile> = vec![bytemuck::Zeroable::zeroed(); nb * (need / 16)];
+                    x86_tiles::pack(&tokens, nb, &mut tiles);
+                    let mut out = vec![0.0f32; rows * need];
                     let t = Instant::now();
-                    for _ in 0..8 { unsafe { x86_prefill::gemm_q6(f6, &q8[..batch * nb], nb, rows, batch, out_b.as_mut_ptr(), rows); } std::hint::black_box(&out_b); }
-                    let tp = t.elapsed().as_secs_f64() / 8.0;
-                    eprintln!("{ty:?} GEMM {batch}x{rows}x{cols}: rowtile {:.3} ms ({:.1} GB/s)", tp * 1e3, bytes as f64 / tp / 1e9);
+                    for _ in 0..8 { unsafe { x86_tiles::q4(f4, &tiles, nb, rows, out.as_mut_ptr(), rows); } std::hint::black_box(&out); }
+                    let tt = t.elapsed().as_secs_f64() / 8.0;
+                    eprintln!("Q4_K tile {label}: {:.3} ms", tt * 1e3);
                 }
             }
         }
