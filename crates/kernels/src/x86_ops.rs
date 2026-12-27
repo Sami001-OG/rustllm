@@ -128,12 +128,12 @@ pub unsafe fn silu_mul(gate: &mut [f32], up: &[f32], silu_only: bool) {
     let n = gate.len().min(if silu_only { gate.len() } else { up.len() });
     let gp = gate.as_mut_ptr();
     let up_p = up.as_ptr();
-    let sign = _mm512_set1_epi32(i32::MIN);
+    let abs_mask = _mm512_set1_epi32(0x7fff_ffff);
     let one = _mm512_set1_ps(1.0);
     let mut i = 0usize;
     while i + 16 <= n {
         let x = _mm512_loadu_ps(gp.add(i));
-        let ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x), sign));
+        let ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x), abs_mask));
         let e = exp512(_mm512_sub_ps(_mm512_setzero_ps(), ax));
         let denom = _mm512_add_ps(one, e);
         let pos = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(x, _mm512_setzero_ps());
