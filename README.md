@@ -882,7 +882,8 @@ checks the byte count and SHA-256 before use. Start with 1.5B (0.99 GB);
 
 - **CPU:** [Run the GitHub workflow](https://github.com/Sami001-OG/rustllm/actions/workflows/large-model.yml)
   from **Run workflow** on `main`. Download the report artifact from the
-  completed run. The machine is shared, so compare paired samples within a
+  completed run. See [1.5B, 3B and 7B results](bench/results/hosted_qwen/README.md).
+  The machine is shared, so compare paired samples within a
   run rather than treating timings from different runners as equivalent.
 - **CUDA:** [Open the notebook in Colab](https://colab.research.google.com/github/Sami001-OG/rustllm/blob/main/bench/colab_cuda.ipynb).
   Select an NVIDIA GPU runtime and **Run all**. Free GPU availability varies.
