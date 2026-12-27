@@ -228,8 +228,20 @@ impl MetalState {
             .ok_or_else(|| err("commandBuffer allocation failed"))?;
         let enc = cmd.computeCommandEncoder()
             .ok_or_else(|| err("computeCommandEncoder allocation failed"))?;
+        // Naga lowers WGSL `var<workgroup>` globals to MSL `threadgroup`
+        // entry-point parameters (without attributes), which Metal requires
+        // the host to allocate via setThreadgroupMemoryLength:atIndex:.
+        let tg_sizes: &[usize] = match entry {
+            "rmsnorm" | "softmax" => &[256, 16],
+            "dot" => &[256],
+            "flash_attn" => &[1024, 256, 16],
+            _ => &[],
+        };
         unsafe {
             enc.setComputePipelineState(pipeline);
+            for (idx, &len) in tg_sizes.iter().enumerate() {
+                enc.setThreadgroupMemoryLength_atIndex(len, idx);
+            }
             for i in 0..8 {
                 let b = buffers[i].unwrap_or(&self.dummy);
                 enc.setBuffer_offset_atIndex(Some(&b.buf), 0, i);

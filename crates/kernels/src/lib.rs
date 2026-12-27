@@ -1589,6 +1589,11 @@ fn matmul_multi_impl(
     let q8_k_all: &[BlockQ8_K] = &scratch.q8_k;
     let n_tasks = total_tasks;
 
+    // Keep an explicit Scalar backend truly scalar on x86_64 (the AVX2/AVX-512
+    // fast paths below are an implementation detail of Auto/Neon backends).
+    #[cfg(target_arch = "x86_64")]
+    let allow_x86_raw = ctx.backend() != KernelBackend::Scalar;
+
     let run_task = move |_wid: usize, task: usize| {
         // Locate the weight owning this task.
         let mut w = 0usize;
@@ -1696,7 +1701,8 @@ fn matmul_multi_impl(
         // mmap slices (zero-copy MoE). Kept out-of-line so the task closure
         // does not carry the whole x86 dispatch table.
         #[cfg(target_arch = "x86_64")]
-        if !resolved.f32_dequant
+        if allow_x86_raw
+            && !resolved.f32_dequant
             && x86::avx2_fma_available()
             && matches!(
                 ty,

@@ -1186,7 +1186,12 @@ pub unsafe fn gemm_q5_0_q8_0_avx512(
             for b in 0..nb {
                 let xb = &*xrow.add(b);
                 let dx = f16_to_f32(xb.d);
-                let vals = _mm512_cvtepu8_epi16(q5_0_decode_vec(xb));
+                // q5_0_decode_vec yields unsigned (q + 16) bytes in 0..=31;
+                // subtract the 16 bias before signed i16 multiply-accumulate.
+                let vals = _mm512_sub_epi16(
+                    _mm512_cvtepu8_epi16(q5_0_decode_vec(xb)),
+                    _mm512_set1_epi16(16),
+                );
                 for t in 0..bt {
                     let yb = &*y.as_ptr().add((tb + t) * nb + b);
                     let yv = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
