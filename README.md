@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/Sami001-OG/rustllm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Sami001-OG/rustllm/actions/workflows/ci.yml)
 [![Release](https://github.com/Sami001-OG/rustllm/actions/workflows/release.yml/badge.svg)](https://github.com/Sami001-OG/rustllm/actions/workflows/release.yml)
+[![Open CUDA test in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Sami001-OG/rustllm/blob/main/bench/colab_cuda.ipynb)
 
 A universal pure-Rust LLM inference engine for **Linux, Windows, macOS (Apple
 Silicon), and Android** on ARM64 and x86_64 CPUs — with optional CUDA, Metal,
@@ -871,6 +872,38 @@ curl -L -o models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
 ```
 The parity and benchmark drivers automatically run every supported model
 present in `models/` and skip missing ones.
+
+### Larger models on hosted hardware
+
+Both paths use revision-pinned Qwen2.5 Instruct Q4_K_M GGUFs from
+[bartowski](https://huggingface.co/bartowski). `scripts/cloud_model.py`
+checks the byte count and SHA-256 before use. Start with 1.5B (0.99 GB);
+3B and 7B require 1.93 GB and 4.68 GB for the weights alone.
+
+- **CPU:** [Run the GitHub workflow](https://github.com/Sami001-OG/rustllm/actions/workflows/large-model.yml)
+  from **Run workflow** on `main`. Download the report artifact from the
+  completed run. The machine is shared, so compare paired samples within a
+  run rather than treating timings from different runners as equivalent.
+- **CUDA:** [Open the notebook in Colab](https://colab.research.google.com/github/Sami001-OG/rustllm/blob/main/bench/colab_cuda.ipynb).
+  Select an NVIDIA GPU runtime and **Run all**. Free GPU availability varies.
+  The default test pins one layer. The notebook checks synthetic parity,
+  runs the real GGUF on CPU and strict hybrid CUDA, checks decoded text
+  bytes, and downloads a ZIP of results and logs. Inspect `report.json`
+  for `status`, hardware, layers and timings. A skipped GPU parity test or
+  a CPU-only run cannot pass. Unsupported operations within a hybrid layer
+  can still run on CPU. The ZIP excludes weights.
+
+The notebook checks out a specific revision to keep its procedure stable.
+On a Linux NVIDIA machine with stable Rust and Python 3.10+ you can instead
+run the current checkout directly:
+
+```sh
+python3 scripts/cloud_cuda.py --size 1.5B --layers 1 --repeat 3 --out cuda-report
+```
+
+Use a new output directory per run. The CLI comparison includes sampling
+and output, whereas the CPU matrix below times forward passes. CUDA testing
+compares rustllm with itself, not with llama.cpp's GPU backend.
 
 ### Phase 9 — Paired CPU benchmark matrix
 
