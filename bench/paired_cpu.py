@@ -252,11 +252,11 @@ def probe_llama_version(exe: Path) -> tuple[str, str | None]:
     except Exception:
         return "unknown", None
     version = "unknown"
-    for line in cp.stdout.splitlines():
-        if line.strip():
+    # Termux llama-bench prints its version and CPU loader diagnostics to stderr.
+    for line in (cp.stdout + "\n" + cp.stderr).splitlines():
+        if line.strip().lower().startswith("version:"):
             version = line.strip()
-            if line.strip().lower().startswith("version:"):
-                break
+            break
     match = re.search(r"loaded CPU backend from (\S+)", (cp.stderr or "") + "\n" + (cp.stdout or ""))
     backend = match.group(1) if match else None
     return version, backend
