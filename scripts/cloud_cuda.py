@@ -68,7 +68,9 @@ def experiment(args, data):
                                             "--format=csv"]).strip()
     run(out / "rust.log", ["rustc", "-Vv"])
     cargo = ["cargo", "test", "--locked", "--release", "-p", "rustllm-gpu-cuda", "--features", "cuda"]
-    run(out / "unit.log", cargo + ["--lib", "--", "--nocapture"])
+    unit = run(out / "unit.log", cargo + ["--lib", "--", "--nocapture"])
+    if "skipping CUDA runtime parity" in unit or "CUDA device:" not in unit:
+        raise ValueError("CUDA kernel parity did not execute on hardware")
     parity = run(out / "parity.log", cargo + ["--test", "gpu_parity", "--", "--ignored", "--nocapture"])
     data["synthetic"] = check_parity(parity)
     run(out / "build.log", ["cargo", "build", "--release", "--locked", "-p", "rustllm-cli",
