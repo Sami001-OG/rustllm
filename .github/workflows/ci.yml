@@ -159,9 +159,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/metal-air"
           for shader in crates/gpu-metal/shaders/*.metal; do
             base=$(basename "$shader")
-            std="metal2.0"
+            std="macos-metal2.0"
             case "$base" in
-              simdgroup.metal) std="metal2.3" ;;
+              simdgroup.metal) std="macos-metal2.3" ;;
             esac
             echo "Compiling $shader with -std=$std"
             out=$(xcrun -sdk macosx metal -std="$std" -Wall -Werror -c "$shader" -o "$RUNNER_TEMP/metal-air/${base%.metal}.air" 2>&1) || {
