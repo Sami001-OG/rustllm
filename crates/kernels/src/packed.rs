@@ -62,11 +62,14 @@ impl Default for PackedQ4KBlock4 {
 }
 
 /// One 4-row x 32-column packed Q5_0 block (4 x 22 = 88 bytes).
-/// Each row keeps its exact 22-byte GGML block layout: d (u16), qh[4], qs[16].
+/// One sign byte per SIMD lane: bits 0..3 are the four rows' low
+/// nibble high bits, bits 4..7 the upper nibble high bits.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct PackedQ5_0Block4 {
-    pub rows: [[u8; 22]; 4],
+    pub d: [u16; 4],
+    pub qh: [u8; 16],
+    pub qs: [[u8; 16]; 4],
 }
 
 impl Default for PackedQ5_0Block4 {
@@ -301,7 +304,7 @@ pub fn pack_q6_k(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<PackedQ6
     Ok(out)
 }
 
-/// Pack Q5_0 matrix rows into 4-row interleaved blocks (raw 22-byte blocks).
+/// Transpose Q5_0 high bits once at load time; keep the original byte count.
 pub fn pack_q5_0(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<PackedQ5_0Block4>, String> {
     if ncols == 0 || !ncols.is_multiple_of(QK8_0) {
         return Err(format!("packed Q5_0 requires ncols multiple of {QK8_0} (got {ncols})"));
@@ -322,7 +325,13 @@ pub fn pack_q5_0(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<PackedQ5
                 let row = g * 4 + r;
                 if row >= nrows { continue; }
                 let raw = &data[(row * nb + c) * 22..(row * nb + c + 1) * 22];
-                block.rows[r].copy_from_slice(raw);
+                block.d[r] = u16::from_le_bytes([raw[0], raw[1]]);
+                block.qs[r].copy_from_slice(&raw[6..]);
+                let h = u32::from_le_bytes(raw[2..6].try_into().unwrap());
+                for (i, lane) in block.qh.iter_mut().enumerate() {
+                    let bits = ((h >> i) & 1) | (((h >> (16 + i)) & 1) << 4);
+                    *lane |= (bits as u8) << r;
+                }
             }
             out.push(block);
         }
@@ -587,16 +596,15 @@ pub fn gemv_q5_0_packed4_scalar(
             let blk = &blocks[g * nb + b];
             let yb = &y[b];
             for r in 0..valid {
-                let raw = &blk.rows[r];
-                let orig = BlockQ5_0 {
-                    d: u16::from_le_bytes([raw[0], raw[1]]),
-                    qh: [raw[2], raw[3], raw[4], raw[5]],
-                    qs: raw[6..22].try_into().unwrap(),
-                };
-                facc[r] += crate::scalar::dot_q5_0_q8_0(
-                    core::slice::from_ref(&orig),
-                    core::slice::from_ref(yb),
-                );
+                let mut sum = 0i32;
+                for i in 0..16 {
+                    let q = blk.qs[r][i];
+                    let h = blk.qh[i] >> r;
+                    let lo = (q & 15) as i32 + ((h & 1) as i32 * 16) - 16;
+                    let hi = (q >> 4) as i32 + (h & 16) as i32 - 16;
+                    sum += lo * yb.qs[i] as i32 + hi * yb.qs[i + 16] as i32;
+                }
+                facc[r] += f16_to_f32(blk.d[r]) * f16_to_f32(yb.d) * sum as f32;
             }
         }
         for r in 0..valid {

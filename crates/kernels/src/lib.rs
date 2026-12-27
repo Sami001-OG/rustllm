@@ -30,6 +30,8 @@ pub mod ternary;
 
 #[cfg(target_arch = "aarch64")]
 mod neon;
+#[cfg(target_arch = "aarch64")]
+mod neon_prefill;
 
 #[cfg(target_arch = "x86_64")]
 mod x86;
@@ -333,10 +335,18 @@ impl QuantScratch {
 }
 
 pub fn quantize_row_q8_0(_ctx: &ComputeContext, x: &[f32], dst: &mut [BlockQ8_0]) {
+    #[cfg(target_arch = "aarch64")]
+    if _ctx.resolved().simd != Simd::Scalar {
+        return unsafe { neon::quantize_row_q8_0(x, dst) };
+    }
     scalar::quantize_row_q8_0(x, dst);
 }
 
 pub fn quantize_row_q8_k(_ctx: &ComputeContext, x: &[f32], dst: &mut [BlockQ8_K]) {
+    #[cfg(target_arch = "aarch64")]
+    if _ctx.resolved().simd != Simd::Scalar {
+        return unsafe { neon::quantize_row_q8_k(x, dst) };
+    }
     scalar::quantize_row_q8_k(x, dst);
 }
 
@@ -898,6 +908,52 @@ unsafe fn gemm_legacy_dotprod(
                 neon::gemm_q8_0_q8_0(x, q8_all, nb, nrows, batch, out, out_stride);
             }
             _ => return Err("gemm_legacy_dotprod called with non-legacy type".into()),
+        }
+        Ok(())
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (ty, raw, nrows, nb, q8_all, batch, out, out_stride);
+        Err("NEON dotprod unavailable".into())
+    }
+}
+
+#[inline]
+unsafe fn gemm_k_dotprod(
+    ty: TensorType,
+    raw: &[u8],
+    nrows: usize,
+    nb: usize,
+    q8_all: &[BlockQ8_K],
+    batch: usize,
+    out: *mut f32,
+    out_stride: usize,
+) -> Result<(), String> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if q8_all.len() < batch * nb {
+            return Err("GEMM activation batch too small".into());
+        }
+        match ty {
+            TensorType::Q4_K => {
+                let x: &[BlockQ4_K] = cast_blocks(raw)?;
+                if x.len() != nrows * nb {
+                    return Err("Q4_K GEMM row chunk length mismatch".into());
+                }
+                neon_prefill::gemm_q4_k_q8_k_dotprod(
+                    x, q8_all, nb, nrows, batch, out, out_stride,
+                );
+            }
+            TensorType::Q6_K => {
+                let x: &[BlockQ6_K] = cast_blocks(raw)?;
+                if x.len() != nrows * nb {
+                    return Err("Q6_K GEMM row chunk length mismatch".into());
+                }
+                neon_prefill::gemm_q6_k_q8_k_dotprod(
+                    x, q8_all, nb, nrows, batch, out, out_stride,
+                );
+            }
+            _ => return Err("gemm_k_dotprod called with non-K type".into()),
         }
         Ok(())
     }
@@ -1511,14 +1567,14 @@ fn matmul_multi_impl(
         for t in 0..batch {
             let x = &xs[t * ncols..(t + 1) * ncols];
             let dst = &mut scratch.q8_0[t * nb0..(t + 1) * nb0];
-            scalar::quantize_row_q8_0(x, dst);
+            quantize_row_q8_0(ctx, x, dst);
         }
     }
     if need_q8_k {
         for t in 0..batch {
             let x = &xs[t * ncols..(t + 1) * ncols];
             let dst = &mut scratch.q8_k[t * nbk..(t + 1) * nbk];
-            scalar::quantize_row_q8_k(x, dst);
+            quantize_row_q8_k(ctx, x, dst);
         }
     }
 
@@ -1565,7 +1621,16 @@ fn matmul_multi_impl(
     for w in 0..nw {
         let rows = weights[w].nrows;
         let target = threads * 8;
-        let mut chunk = (rows / target.max(1)).clamp(1, max_chunk);
+        // Keep vocabulary projection streams long enough for the prefetcher.
+        // Avoid increasing the tail latency of smaller layer projections.
+        let limit = if cfg!(all(target_arch = "aarch64", target_os = "android"))
+            && batch == 1 && rows >= 16384 && weights[w].ty == TensorType::Q8_0
+        {
+            128
+        } else {
+            max_chunk
+        };
+        let mut chunk = (rows / target.max(1)).clamp(1, limit);
         if weights[w].packed.is_some() {
             // Packed Q4_K blocks group four rows: keep task starts aligned so
             // each task maps directly to whole packed row groups.
@@ -1786,6 +1851,47 @@ fn matmul_multi_impl(
                 } else if let Some(b) = mw.bias {
                     for (i, v) in slice.iter_mut().enumerate() {
                         *v += unsafe { *b.get_unchecked(r0 + i) };
+                    }
+                }
+            }
+            return;
+        }
+
+        // Fast path: raw Q4_K/Q6_K on dotprod use weight-stationary 4-token
+        // GEMM tiles so each decoded weight block is reused across four tokens.
+        if !resolved.f32_dequant
+            && matches!(resolved.simd, Simd::NeonDot | Simd::NeonI8mm)
+            && batch >= 4
+            && matches!(ty, TensorType::Q4_K | TensorType::Q6_K)
+        {
+            let count = r1 - r0;
+            let raw = unsafe { mw.data.get_unchecked(r0 * rb..r1 * rb) };
+            let q8_batch = unsafe { q8_k_all.get_unchecked(..batch * q8_k_tok) };
+            let res = unsafe {
+                gemm_k_dotprod(
+                    ty,
+                    raw,
+                    count,
+                    q8_k_tok,
+                    q8_batch,
+                    batch,
+                    out_base.add(r0),
+                    mw.nrows,
+                )
+            };
+            if res.is_err() {
+                for t in 0..batch {
+                    for row in r0..r1 {
+                        unsafe { *out_base.add(t * mw.nrows + row) = f32::NAN };
+                    }
+                }
+            }
+            if let Some(b) = mw.bias {
+                for t in 0..batch {
+                    for row in r0..r1 {
+                        unsafe {
+                            *out_base.add(t * mw.nrows + row) += *b.get_unchecked(row);
+                        }
                     }
                 }
             }
@@ -2182,6 +2288,24 @@ mod tests {
     }
 
     #[test]
+    fn activation_quantization_matches_scalar_bytes() {
+        let ctx = ComputeContext::new(KernelBackend::Auto, 1).unwrap();
+        let mut rng = 0x984b_78af_20ca_1e11;
+        let mut x: Vec<f32> = (0..256 * 16).map(|_| rand_f32(&mut rng, 3.0)).collect();
+        x[..256].fill(0.);
+        x[256..262].copy_from_slice(&[-127., 127., 0.5, -0.5, 1.5, -1.5]);
+        x[512..515].copy_from_slice(&[127., -127., f32::NAN]);
+        x[768] = f32::INFINITY;
+        x[1024..1280].fill(f32::from_bits(1));
+        let mut actual = vec![BlockQ8_0::default(); x.len() / 32];
+        quantize_row_q8_0(&ctx, &x, &mut actual);
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&actual), bytemuck::cast_slice::<_, u8>(&make_q8_0(&x)));
+        let mut actual = vec![BlockQ8_K::default(); x.len() / 256];
+        quantize_row_q8_k(&ctx, &x, &mut actual);
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&actual), bytemuck::cast_slice::<_, u8>(&make_q8_k(&x)));
+    }
+
+    #[test]
     fn simd_vs_scalar_dots_and_dequant() {
         let mut rng = 0x1234_5678_9abc_def0u64;
         for &ty in &[
@@ -2207,7 +2331,7 @@ mod tests {
                     expected += a * b;
                 }
                 let q8_0 = make_q8_0(&x);
-                let q8_k = make_q8_k(&x);
+                let q8_k = if cols % QK_K == 0 { make_q8_k(&x) } else { Vec::new() };
                 // Quantized-activation dot is compared against its own reference
                 // using the dequantized activation vector.
                 let xq: Vec<f32> = match ty {
@@ -2361,17 +2485,20 @@ mod tests {
     }
 
     #[test]
-    fn batch_gemm_legacy_matches_single_token_matvec() {
+    fn batch_gemm_matches_single_token_matvec() {
         let mut rng = 0x0bad_f00d_1234_5678u64;
-        let cols = 256usize;
         let rows = 7usize;
         for ty in [
+            TensorType::Q4_K,
+            TensorType::Q6_K,
             TensorType::Q4_0,
             TensorType::Q5_0,
             TensorType::Q8_0,
             TensorType::TQ1_0,
             TensorType::TQ2_0,
         ] {
+            // Exercise the Q8 pair-loop tail and multiple K superblocks.
+            let cols = if ty == TensorType::Q8_0 { 288 } else { 512 };
             let mut data = Vec::new();
             for _ in 0..rows {
                 let (b, _) = build_row(ty, cols, &mut rng);

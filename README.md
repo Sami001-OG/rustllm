@@ -726,14 +726,18 @@ stripped CPU binary strictly <1,000,000 bytes on every platform.
   matching ggml.
 - **Batched multi-token GEMM tiles** (2 output rows × 4 tokens, 8 independent
   FMA accumulators) for Q4_0/Q5_0/Q8_0 prefill: each unpacked weight block is
-  reused across 4 tokens and each activation block across 2 rows.
+  reused across 4 tokens and each activation block across 2 rows. ARM dotprod
+  also reuses raw Q4_K/Q6_K weights across four prefill tokens. See the
+  [paired Android measurements](bench/results/phase8_android.md) for the
+  Qwen2.5-0.5B comparison with llama-bench.
 - **Cache-optimal packed weights** (`kernels::packed`, enabled by default for
   decode): Q4_K matrices are repacked at load into 4-row interleaved blocks
   with pre-decoded 6-bit scales/mins and chunk-major × row-major nibble layout
-  (592 B per 4×256 block, +2.8% metadata); Q5_0 raw 22-byte blocks and Q6_K
-  rows are likewise interleaved in 4-row groups. One Q8 activation block stays
-  in registers across all four rows, scales are folded into vector
-  accumulators, and each row is horizontally reduced once per super-block.
+  (592 B per 4×256 block, +2.8% metadata); Q5_0 groups four scales and
+  transposes the high bits by lane (88 B per 4×32 block). Q6_K shares
+  activation loads across four rows and reduces each half-block separately.
+  The new Q5_0 layout requires **sidecar version 2**. Older sidecars are
+  ignored; run `rustllm pack -m MODEL.gguf` again to restore mmap loading.
   AArch64 uses NEON dotprod (`vdotq_s32`); x86_64 Q4_K uses runtime-detected
   **AVX2** (`vpmaddubsw`/`vpmaddwd`) and **AVX-512 VNNI** (`vpdpbusd`, two rows
   per 512-bit vector) kernels; portable scalar fallbacks are tested on every

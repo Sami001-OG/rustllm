@@ -1,0 +1,300 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-27 21:40:26 +06",
+  "environment": {
+    "system": "Android",
+    "machine": "aarch64",
+    "release": "13",
+    "termux": true,
+    "python": "3.14.10"
+  },
+  "device": "8 CPUs, Cortex-A76",
+  "tools": {
+    "rustllm_bench": {
+      "path": "/data/data/com.termux/files/home/rustllm/target/release/rustllm-bench"
+    },
+    "rustllm": {
+      "path": "/data/data/com.termux/files/home/rustllm/target/release/rustllm"
+    },
+    "llama_bench": {
+      "path": "/data/data/com.termux/files/usr/bin/llama-bench",
+      "version": "unknown",
+      "cpu_backend": "/data/data/com.termux/files/usr/lib/libggml-cpu-android_armv8.2_2.so"
+    }
+  },
+  "workload": {
+    "model_path": "/data/data/com.termux/files/home/rustllm/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+    "model_size_bytes": 397808192,
+    "prompt": "The first 100 prime numbers are 2, 3, 5, 7,",
+    "prompt_tokens": 21,
+    "requested_decode_tokens": 32,
+    "measured_decode_tokens": 32,
+    "rustllm_n_predict": 33,
+    "llama_bench_n_prompt": 21,
+    "llama_bench_n_gen": 32,
+    "threads": 4,
+    "llama_bench_decode_depth": 21,
+    "ctx_size": 2048,
+    "repetitions": 8,
+    "llama_bench_ngl": 0
+  },
+  "commands": {
+    "tokenize": [
+      "/data/data/com.termux/files/home/rustllm/target/release/rustllm",
+      "tokenize",
+      "-m",
+      "/data/data/com.termux/files/home/rustllm/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "-p",
+      "The first 100 prime numbers are 2, 3, 5, 7,",
+      "--ids-only"
+    ],
+    "rustllm_bench_each_repetition": [
+      "/data/data/com.termux/files/home/rustllm/target/release/rustllm-bench",
+      "-m",
+      "/data/data/com.termux/files/home/rustllm/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "-p",
+      "The first 100 prime numbers are 2, 3, 5, 7,",
+      "-n",
+      "33",
+      "-t",
+      "4",
+      "-c",
+      "2048",
+      "--repeat",
+      "1",
+      "--json"
+    ],
+    "llama_bench": {
+      "prefill": [
+        "/data/data/com.termux/files/usr/bin/llama-bench",
+        "-m",
+        "/data/data/com.termux/files/home/rustllm/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+        "-p",
+        "21",
+        "-n",
+        "0",
+        "-d",
+        "0",
+        "-t",
+        "4",
+        "-r",
+        "1",
+        "-ngl",
+        "0",
+        "-o",
+        "json"
+      ],
+      "decode": [
+        "/data/data/com.termux/files/usr/bin/llama-bench",
+        "-m",
+        "/data/data/com.termux/files/home/rustllm/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+        "-p",
+        "0",
+        "-n",
+        "32",
+        "-d",
+        "21",
+        "-t",
+        "4",
+        "-r",
+        "1",
+        "-ngl",
+        "0",
+        "-o",
+        "json"
+      ]
+    }
+  },
+  "raw_samples": {
+    "rustllm": {
+      "prefill_tok_s": [
+        62.862,
+        47.341,
+        47.711,
+        57.926,
+        44.813,
+        46.679,
+        46.148,
+        44.273
+      ],
+      "decode_tok_s": [
+        27.096,
+        22.621,
+        23.034,
+        24.289,
+        21.726,
+        23.186,
+        21.747,
+        21.432
+      ],
+      "prefill_ms": [
+        334.068,
+        443.586,
+        440.147,
+        362.532,
+        468.613,
+        449.883,
+        455.06,
+        474.328
+      ],
+      "ttft_ms": [
+        334.382,
+        444.078,
+        440.638,
+        362.903,
+        469.105,
+        450.407,
+        455.551,
+        474.858
+      ],
+      "decode_ms_per_tok": [
+        36.906,
+        44.207,
+        43.413,
+        41.171,
+        46.027,
+        43.13,
+        45.983,
+        46.659
+      ],
+      "peak_rss_mb": [
+        628.28,
+        626.03,
+        624.85,
+        624.95,
+        625.76,
+        625.49,
+        625.99,
+        626.25
+      ],
+      "prompt_tokens": [
+        21,
+        21,
+        21,
+        21,
+        21,
+        21,
+        21,
+        21
+      ],
+      "decode_tokens_requested": [
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33
+      ],
+      "decode_tokens_measured": [
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32
+      ],
+      "generated_tokens": [
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33
+      ]
+    },
+    "llama_cpp": {
+      "prefill_tok_s": [
+        47.764,
+        39.022,
+        33.7728,
+        38.453,
+        33.4374,
+        37.6012,
+        33.2515,
+        34.0903
+      ],
+      "prefill_ns": [
+        439661538.0,
+        538158539.0,
+        621801615.0,
+        546121616.0,
+        628039077.0,
+        558492308.0,
+        631550461.0,
+        616011077.0
+      ],
+      "decode_tok_s": [
+        23.3534,
+        22.4368,
+        19.9197,
+        23.0105,
+        19.9786,
+        20.0192,
+        15.9662,
+        17.6452
+      ],
+      "decode_ns": [
+        1370249308.0,
+        1426228000.0,
+        1606449308.0,
+        1390666693.0,
+        1601712616.0,
+        1598464538.0,
+        2004234462.0,
+        1813521846.0
+      ]
+    }
+  },
+  "median_tok_s": {
+    "rustllm": {
+      "prefill": 47.010000000000005,
+      "decode": 22.8275
+    },
+    "llama_cpp": {
+      "prefill": 35.845749999999995,
+      "decode": 19.9989
+    }
+  },
+  "median_tok_s_ratios": {
+    "definition": "median(raw rustllm tok/s) / median(raw llama.cpp tok/s); >1 means rustllm is faster",
+    "rustllm_over_llamacpp": {
+      "prefill": 1.3114525431885233,
+      "decode": 1.1414377790778494
+    }
+  },
+  "median_tok_s_difference_rustllm_minus_llamacpp": {
+    "prefill": 11.16425000000001,
+    "decode": 2.8286000000000016
+  },
+  "rustllm_faster_pairs": {
+    "prefill": 8,
+    "decode": 8
+  },
+  "verification": {
+    "same_model_path": true,
+    "same_threads_passed": true,
+    "llama_bench_reported_threads_match": true,
+    "rustllm_prompt_tokens_match_llama_bench_n_prompt": true,
+    "rustllm_measured_decode_tokens_match_llama_bench_n_gen": true,
+    "rustllm_samples": 8,
+    "llama_bench_prefill_samples": 8,
+    "llama_bench_decode_samples": 8,
+    "all_rustllm_decode_counts_identical": true
+  },
+  "disclosures": [
+    "Not identical workloads: llama-bench has no exact-text prompt mode. It is run with -p 21 and -n 32, so both engines measure the same numbers of prompt/decode tokens, but llama-bench uses its own synthetic token sequences instead of the actual prompt text and generated tokens.",
+    "llama-bench measures prefill (-p P -n 0) and decode (-p 0 -n M) as separate synthetic workloads; rustllm-bench prefills the real tokenized prompt and decodes from that prompt's KV cache, so prompt/cache state and sampled token IDs differ even though token counts match.",
+    "Raw rustllm samples are 8 separate rustllm-bench --repeat 1 invocations (each reloads the model and performs its own default warmup), because rustllm-bench JSON reports only a median per invocation. Each llama-bench phase runs in a fresh process per pair. Decode starts at the prompt depth (-d); warmup procedures differ.",
+    "CLI token semantics: rustllm-bench --repeat 1 was called with -n 33 (-n target+1 for --decode-tokens 32); its measured decode count M=32 was then passed as llama-bench -n 32. Thus the matched measured decode count is M=32, not necessarily the requested target 32.",
+    "Engine options are not fully identical: rustllm-bench uses its defaults (F16 KV cache, greedy sampling, default warmup, load-time weight repacking and prefill batch size) with only -t, -c, and -n set; llama-bench uses -ngl 0 (no GPU offload) and its own defaults for warmup, batch/ubatch size, flash-attention, KV cache type and weight repacking. Any of those defaults can differ between llama.cpp builds.",
+    "Median tok/s ratios are ratios of independent medians from the raw samples (median rustllm / median llama.cpp), not paired per-repetition speedups; a ratio > 1 means rustllm is faster. Median ratios do not describe variance or statistical significance.",
+    "Odd pairs run rustllm first, even pairs run llama-bench first. No CPU affinity/frequency locking or thermal control is applied. On Android/Termux phones, thermal throttling or background load can bias results by tens of percent.",
+    "rustllm peak_rss_mb is recorded per invocation in raw samples only (VmHWM) and is not paired with a llama-bench RSS measurement. TTFT is recorded for rustllm only and is outside the tok/s ratios. No download, build, or model mutation is performed by this script."
+  ]
+}

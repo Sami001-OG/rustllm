@@ -175,6 +175,60 @@ pub unsafe fn dot_f16_f32(a: &[u16], b: &[f32]) -> f32 {
     s
 }
 
+// FCVTAS rounds exact halves away from zero, matching Rust f32::round.
+// Narrow with saturation, then exclude -128 as required by both formats.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn quant16(x: *const f32, scale: f32) -> int8x16_t {
+    let a = vcvtaq_s32_f32(vmulq_n_f32(vld1q_f32(x), scale));
+    let b = vcvtaq_s32_f32(vmulq_n_f32(vld1q_f32(x.add(4)), scale));
+    let c = vcvtaq_s32_f32(vmulq_n_f32(vld1q_f32(x.add(8)), scale));
+    let d = vcvtaq_s32_f32(vmulq_n_f32(vld1q_f32(x.add(12)), scale));
+    let lo = vqmovn_high_s32(vqmovn_s32(a), b);
+    let hi = vqmovn_high_s32(vqmovn_s32(c), d);
+    vmaxq_s8(vqmovn_high_s16(vqmovn_s16(lo), hi), vdupq_n_s8(-127))
+}
+
+#[target_feature(enable = "neon")]
+pub unsafe fn quantize_row_q8_0(x: &[f32], dst: &mut [BlockQ8_0]) {
+    for (src, block) in x.as_chunks::<32>().0.iter().zip(dst) {
+        let mut max = vdupq_n_f32(0.);
+        for chunk in src.as_chunks::<4>().0 {
+            max = vmaxnmq_f32(max, vabsq_f32(vld1q_f32(chunk.as_ptr())));
+        }
+        let d = vmaxvq_f32(max) / 127.;
+        let scale = if d == 0. { 0. } else { 1. / d };
+        block.d = f32_to_f16(d);
+        vst1q_s8(block.qs.as_mut_ptr(), quant16(src.as_ptr(), scale));
+        vst1q_s8(block.qs.as_mut_ptr().add(16), quant16(src.as_ptr().add(16), scale));
+    }
+}
+
+#[target_feature(enable = "neon")]
+pub unsafe fn quantize_row_q8_k(x: &[f32], dst: &mut [BlockQ8_K]) {
+    for (src, block) in x.as_chunks::<256>().0.iter().zip(dst) {
+        // The sign of the first absolute maximum is part of the format.
+        let mut max = vdupq_n_f32(0.);
+        for chunk in src.as_chunks::<4>().0 {
+            max = vmaxq_f32(max, vabsq_f32(vld1q_f32(chunk.as_ptr())));
+        }
+        let magnitude = vmaxvq_f32(max);
+        // Also preserve the reference's handling of NaNs and tiny scales.
+        if !magnitude.is_finite() || magnitude < f32::MIN_POSITIVE * 128. {
+            crate::scalar::quantize_row_q8_k(src, core::slice::from_mut(block));
+            continue;
+        }
+        let peak = src.iter().find(|v| v.abs() == magnitude).copied().unwrap_or(magnitude);
+        let scale = -127. / peak;
+        block.d = 1. / scale;
+        for (i, values) in src.as_chunks::<16>().0.iter().enumerate() {
+            let q = quant16(values.as_ptr(), scale);
+            block.bsums[i] = vaddlvq_s8(q);
+            vst1q_s8(block.qs.as_mut_ptr().add(16 * i), q);
+        }
+    }
+}
+
 /// Vectorized Q8_0 -> F32 block dequantization (used for Q8_0 KV cache).
 #[target_feature(enable = "neon")]
 pub unsafe fn dequantize_q8_0(blocks: &[BlockQ8_0], out: &mut [f32]) {
@@ -1035,13 +1089,29 @@ pub unsafe fn gemv_q8_0_q8_0(x: &[BlockQ8_0], y: &[BlockQ8_0], nb: usize, out: &
         let mut a1 = vdupq_n_f32(0.0);
         let mut a2 = vdupq_n_f32(0.0);
         let mut a3 = vdupq_n_f32(0.0);
-        for b in 0..nb {
+        // Two blocks span 68 bytes. Unroll in pairs to cover four streams
+        // with one hint per stream, keeping the original FP accumulation order.
+        macro_rules! block {
+          ($b:expr, $hint:expr) => {{
+            let b = $b;
             let yb = y.get_unchecked(b);
             let ylo = vld1q_s8(yb.qs.as_ptr());
             let yhi = vld1q_s8(yb.qs.as_ptr().add(16));
             let yd = h2f(yb.d);
             macro_rules! row {
                 ($acc:ident, $ptr:expr) => {{
+                    // Four independent 34-byte streams can outrun hardware
+                    // lookahead on mobile CPUs. Hint one line every two blocks.
+                    // PRFM is a non-faulting hint; use wrapping pointer math
+                    // because the last hint can extend past the row.
+                    #[cfg(target_os = "android")]
+                    if $hint {
+                        core::arch::asm!(
+                            "prfm pldl1strm, [{p}, #512]",
+                            p = in(reg) $ptr.wrapping_add(b),
+                            options(nostack, preserves_flags, readonly)
+                        );
+                    }
                     let xb = &*$ptr.add(b);
                     let p = vdotq_s32(
                         vdotq_s32(zero, vld1q_s8(xb.qs.as_ptr()), ylo),
@@ -1055,6 +1125,16 @@ pub unsafe fn gemv_q8_0_q8_0(x: &[BlockQ8_0], y: &[BlockQ8_0], nb: usize, out: &
             row!(a1, rows[1]);
             row!(a2, rows[2]);
             row!(a3, rows[3]);
+          }};
+        }
+        let mut b = 0;
+        while b + 1 < nb {
+            block!(b, true);
+            block!(b + 1, false);
+            b += 2;
+        }
+        if b < nb {
+            block!(b, false);
         }
         out[r] = vaddvq_f32(a0);
         out[r + 1] = vaddvq_f32(a1);
@@ -1272,6 +1352,9 @@ pub unsafe fn gemm_q5_0_q8_0(
 ) {
     debug_assert!(x.len() >= nrows * nb && y.len() >= batch * nb);
     let m4b = vdupq_n_u8(0x0f);
+    let bits = vld1q_u8([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+    let il = vcombine_u8(vdup_n_u8(0), vdup_n_u8(1));
+    let ih = vaddq_u8(il, vdupq_n_u8(2));
     let zero = vdupq_n_s32(0);
     let xp = x.as_ptr();
     let yp = y.as_ptr();
@@ -1292,18 +1375,20 @@ pub unsafe fn gemm_q5_0_q8_0(
             for b in 0..nb {
                 let w0 = &*row0.add(b);
                 let w1 = &*row1.add(b);
-                let tb0 = q5_0_high_bits_table(u32::from_le_bytes(w0.qh));
-                let tb1 = q5_0_high_bits_table(u32::from_le_bytes(w1.qh));
-                let q0 = vld1q_u8(w0.qs.as_ptr());
-                let q1 = vld1q_u8(w1.qs.as_ptr());
-                let m0l = vld1q_s8(tb0.as_ptr() as *const i8);
-                let m0h = vld1q_s8((tb0.as_ptr() as *const i8).add(16));
-                let m1l = vld1q_s8(tb1.as_ptr() as *const i8);
-                let m1h = vld1q_s8((tb1.as_ptr() as *const i8).add(16));
-                let l0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q0, m4b)), m0l);
-                let h0 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q0, 4)), m0h);
-                let l1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q1, m4b)), m1l);
-                let h1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)), m1h);
+                // Expand the four high-bit bytes in registers instead of
+                // indexing a separate lookup table eight times per tile.
+                macro_rules! unpack {
+                    ($w:expr) => {{
+                        let h = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes($w.qh)));
+                        let neg_lo = vceqzq_u8(vandq_u8(vqtbl1q_u8(h, il), bits));
+                        let neg_hi = vceqzq_u8(vandq_u8(vqtbl1q_u8(h, ih), bits));
+                        let q = vld1q_u8($w.qs.as_ptr());
+                        (vreinterpretq_s8_u8(vbslq_u8(m4b, q, neg_lo)),
+                         vreinterpretq_s8_u8(vsriq_n_u8::<4>(neg_hi, q)))
+                    }};
+                }
+                let (l0, h0) = unpack!(w0);
+                let (l1, h1) = unpack!(w1);
                 let d0 = h2f(w0.d);
                 let d1 = h2f(w1.d);
                 macro_rules! tok {
@@ -1617,9 +1702,10 @@ use crate::packed::{
 ///
 /// One Q8_K activation block is loaded once per 64-value chunk and reused for
 /// all four output rows; each row's 32 packed nibble bytes are read as one
-/// sequential 32-byte stream from the row-interleaved block. Sub-block scale
-/// multiplication is folded into a vector accumulator (`vmlaq_s32`) and each
-/// row is horizontally reduced only once per 256-value super-block.
+/// sequential 32-byte stream from the row-interleaved block. Low and high
+/// nibbles accumulate into separate vectors per row so the eight sub-block
+/// `vmla` operations per super-block form two independent dependency chains,
+/// and each row is horizontally reduced only once per 256-value super-block.
 #[target_feature(enable = "neon,dotprod")]
 pub unsafe fn gemv_q4k_packed4_dotprod(
     blocks: &[PackedQ4KBlock4],
@@ -1643,7 +1729,11 @@ pub unsafe fn gemv_q4k_packed4_dotprod(
             let yb = y.get_unchecked(b);
             let dx = yb.d;
             let q8p = yb.qs.as_ptr();
-            let mut acc = [zero; Q4K_PACK_GROUP];
+            // Each pair sums 32 i8 activations and fits in a signed i16.
+            let sums = yb.bsums.as_ptr();
+            let bpair = vpaddq_s16(vld1q_s16(sums), vld1q_s16(sums.add(8)));
+            let mut acc_lo = [zero; Q4K_PACK_GROUP];
+            let mut acc_hi = [zero; Q4K_PACK_GROUP];
             let meta_ptr = blk.meta.as_ptr();
             let qs_base = blk.qs.as_ptr();
             for c in 0..4 {
@@ -1651,7 +1741,9 @@ pub unsafe fn gemv_q4k_packed4_dotprod(
                 let y1 = vld1q_s8(q8p.add(c * 64 + 16));
                 let y2 = vld1q_s8(q8p.add(c * 64 + 32));
                 let y3 = vld1q_s8(q8p.add(c * 64 + 48));
-                for r in 0..Q4K_PACK_GROUP {
+                macro_rules! accumulate {
+                  ($row:expr) => {{
+                    let r = $row;
                     let qp = qs_base.add((c * Q4K_PACK_GROUP + r) * 32);
                     let qa = vld1q_u8(qp);
                     let qb = vld1q_u8(qp.add(16));
@@ -1662,21 +1754,24 @@ pub unsafe fn gemv_q4k_packed4_dotprod(
                     let plo = vdotq_s32(vdotq_s32(zero, lo0, y0), lo1, y1);
                     let phi = vdotq_s32(vdotq_s32(zero, hi0, y2), hi1, y3);
                     let meta = &*meta_ptr.add(r);
-                    let sc0 = *meta.scales.as_ptr().add(2 * c) as i32;
-                    let sc1 = *meta.scales.as_ptr().add(2 * c + 1) as i32;
-                    acc[r] = vmlaq_s32(acc[r], plo, vdupq_n_s32(sc0));
-                    acc[r] = vmlaq_s32(acc[r], phi, vdupq_n_s32(sc1));
+                    let sc = meta.scales.as_ptr();
+                    let sc0 = *sc.add(2 * c) as i32;
+                    let sc1 = *sc.add(2 * c + 1) as i32;
+                    acc_lo[r] = vmlaq_n_s32(acc_lo[r], plo, sc0);
+                    acc_hi[r] = vmlaq_n_s32(acc_hi[r], phi, sc1);
+                  }};
                 }
+                accumulate!(0);
+                accumulate!(1);
+                accumulate!(2);
+                accumulate!(3);
             }
             for r in 0..valid {
                 let meta = &*meta_ptr.add(r);
-                let sumi = vaddvq_s32(acc[r]);
-                let mins = meta.mins.as_ptr();
-                let mut minsum = 0i32;
-                for s in 0..8 {
-                    minsum += (yb.bsums[2 * s] as i32 + yb.bsums[2 * s + 1] as i32)
-                        * *mins.add(s) as i32;
-                }
+                let sumi = vaddvq_s32(vaddq_s32(acc_lo[r], acc_hi[r]));
+                let mins = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(meta.mins.as_ptr())));
+                let low = vmull_s16(vget_low_s16(bpair), vget_low_s16(mins));
+                let minsum = vaddvq_s32(vmlal_high_s16(low, bpair, mins));
                 let dw = h2f(meta.d);
                 let dminw = h2f(meta.dmin);
                 facc[r] += dw * dx * sumi as f32 - dminw * dx * minsum as f32;
@@ -1689,9 +1784,8 @@ pub unsafe fn gemv_q4k_packed4_dotprod(
 }
 
 
-/// Four-row packed Q5_0 x Q8_0 GEMV using NEON dotprod. The four rows' raw
-/// 22-byte blocks are contiguous per 32-column block; the activation Q8_0
-/// block is loaded once and shared by all four rows.
+/// Four-row packed Q5_0 x Q8_0 GEMV. One vector of high bits and one
+/// vector of scales serve all four rows. A clear high bit means -16.
 #[target_feature(enable = "neon,dotprod")]
 pub unsafe fn gemv_q5_0_packed4_dotprod(
     blocks: &[PackedQ5_0Block4],
@@ -1712,23 +1806,34 @@ pub unsafe fn gemv_q5_0_packed4_dotprod(
         let gb = bp.add(g * nb);
         for b in 0..nb {
             let blk = &*gb.add(b);
+            #[cfg(target_os = "android")]
+            core::arch::asm!(
+                "prfm pldl1strm, [{p}, #768]",
+                p = in(reg) blk,
+                options(nostack, preserves_flags, readonly)
+            );
             let yb = y.get_unchecked(b);
             let ylo = vld1q_s8(yb.qs.as_ptr());
             let yhi = vld1q_s8(yb.qs.as_ptr().add(16));
-            let yd = h2f(yb.d);
-            for r in 0..valid {
-                let raw = &blk.rows[r];
-                let d = u16::from_le_bytes([raw[0], raw[1]]);
-                let qh = u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]);
-                let t = q5_0_high_bits_table(qh);
-                let qhl = vld1q_s8(t.as_ptr() as *const i8);
-                let qhh = vld1q_s8((t.as_ptr() as *const i8).add(16));
-                let q = vld1q_u8(raw.as_ptr().add(6));
-                let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, m4b)), qhl);
-                let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), qhh);
-                let p = vdotq_s32(vdotq_s32(zero, lo, ylo), hi, yhi);
-                acc[r] = vfmaq_n_f32(acc[r], vcvtq_f32_s32(p), h2f(d) * yd);
+            let scales = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(blk.d.as_ptr())));
+            let scale = vmulq_n_f32(scales, h2f(yb.d));
+            let high = vld1q_u8(blk.qh.as_ptr());
+            // Packed groups are padded to four rows, including the last one.
+            macro_rules! row {
+                ($r:expr) => {{
+                    let negative_lo = vceqzq_u8(vandq_u8(high, vdupq_n_u8(1 << $r)));
+                    let negative_hi = vceqzq_u8(vandq_u8(high, vdupq_n_u8(16 << $r)));
+                    let q = vld1q_u8(blk.qs[$r].as_ptr());
+                    let lo = vreinterpretq_s8_u8(vbslq_u8(m4b, q, negative_lo));
+                    let hi = vreinterpretq_s8_u8(vsriq_n_u8::<4>(negative_hi, q));
+                    let p = vdotq_s32(vdotq_s32(zero, lo, ylo), hi, yhi);
+                    acc[$r] = vfmaq_laneq_f32::<$r>(acc[$r], vcvtq_f32_s32(p), scale);
+                }};
             }
+            row!(0);
+            row!(1);
+            row!(2);
+            row!(3);
         }
         for r in 0..valid {
             out[g * 4 + r] = vaddvq_f32(acc[r]);
@@ -1739,9 +1844,10 @@ pub unsafe fn gemv_q5_0_packed4_dotprod(
 /// Four-row packed Q6_K x Q8_K GEMV using NEON dotprod.
 ///
 /// Uses the signed (-32..31) Q6_K code representation so `vdotq_s32` works
-/// directly, folds sub-block scales into a vector accumulator, and reduces
-/// each row once per 256-value super-block. The packed rows are contiguous
-/// per column block so all four rows stream sequentially.
+/// directly. Each half-block loads its Q8_K vectors once and shares them across
+/// all four rows; low/high nibble groups accumulate independently, sub-block
+/// scales are applied as vector-lane multiplies (no per-scale broadcast), and
+/// each row is reduced once per half-block.
 #[target_feature(enable = "neon,dotprod")]
 pub unsafe fn gemv_q6k_packed4_dotprod(
     blocks: &[PackedQ6KBlock4],
@@ -1767,54 +1873,85 @@ pub unsafe fn gemv_q6k_packed4_dotprod(
             let yb = y.get_unchecked(b);
             let dx = yb.d;
             let q8p = yb.qs.as_ptr();
-            let mut acc = [zero; 4];
-            for r in 0..valid {
-                let row = &blk.rows[r];
-                let mut a = zero;
-                for half in 0..2 {
-                    let qh0 = vld1q_u8(row.qh.as_ptr().add(half * 32));
-                    let qh1 = vld1q_u8(row.qh.as_ptr().add(half * 32 + 16));
-                    let qh0_s2 = vshrq_n_u8(qh0, 2);
-                    let qh1_s2 = vshrq_n_u8(qh1, 2);
-                    let qh0_s4 = vshrq_n_u8(qh0, 4);
-                    let qh1_s4 = vshrq_n_u8(qh1, 4);
-                    let qh0_s6 = vshrq_n_u8(qh0, 6);
-                    let qh1_s6 = vshrq_n_u8(qh1, 6);
+            let mut isum = [0i32; 4];
+            for half in 0..2 {
+                let q8 = q8p.add(half * 128);
+                let y0 = vld1q_s8(q8);
+                let y1 = vld1q_s8(q8.add(16));
+                let y2 = vld1q_s8(q8.add(32));
+                let y3 = vld1q_s8(q8.add(48));
+                let y4 = vld1q_s8(q8.add(64));
+                let y5 = vld1q_s8(q8.add(80));
+                let y6 = vld1q_s8(q8.add(96));
+                let y7 = vld1q_s8(q8.add(112));
+                let si = half * 8;
+                for r in 0..valid {
+                    let row = &blk.rows[r];
+                    let qh = row.qh.as_ptr().add(half * 32);
+                    let qh0 = vld1q_u8(qh);
+                    let qh1 = vld1q_u8(qh.add(16));
                     let ql = row.ql.as_ptr().add(half * 64);
                     let ql0 = vld1q_u8(ql);
                     let ql1 = vld1q_u8(ql.add(16));
                     let ql2 = vld1q_u8(ql.add(32));
                     let ql3 = vld1q_u8(ql.add(48));
-                    let q8 = q8p.add(half * 128);
-                    let si = half * 8;
-                    macro_rules! group {
-                        ($v0:expr, $v1:expr, $v2:expr, $v3:expr, $off:expr, $sc:expr) => {{
-                            let s0 = vsubq_s8(vreinterpretq_s8_u8($v0), sub32);
-                            let s1 = vsubq_s8(vreinterpretq_s8_u8($v1), sub32);
-                            let s2 = vsubq_s8(vreinterpretq_s8_u8($v2), sub32);
-                            let s3 = vsubq_s8(vreinterpretq_s8_u8($v3), sub32);
-                            a = vmlaq_s32(a, vdotq_s32(zero, s0, vld1q_s8(q8.add($off))), vdupq_n_s32(row.scales[$sc] as i32));
-                            a = vmlaq_s32(a, vdotq_s32(zero, s1, vld1q_s8(q8.add($off + 16))), vdupq_n_s32(row.scales[$sc + 1] as i32));
-                            a = vmlaq_s32(a, vdotq_s32(zero, s2, vld1q_s8(q8.add($off + 32))), vdupq_n_s32(row.scales[$sc + 2] as i32));
-                            a = vmlaq_s32(a, vdotq_s32(zero, s3, vld1q_s8(q8.add($off + 48))), vdupq_n_s32(row.scales[$sc + 3] as i32));
-                        }};
-                    }
-                    let v0 = vorrq_u8(vandq_u8(ql0, m4b), vshlq_n_u8(vandq_u8(qh0, m3), 4));
-                    let v1 = vorrq_u8(vandq_u8(ql1, m4b), vshlq_n_u8(vandq_u8(qh1, m3), 4));
-                    let v2 = vorrq_u8(vandq_u8(ql2, m4b), vshlq_n_u8(vandq_u8(qh0_s2, m3), 4));
-                    let v3 = vorrq_u8(vandq_u8(ql3, m4b), vshlq_n_u8(vandq_u8(qh1_s2, m3), 4));
-                    group!(v0, v1, v2, v3, 0usize, si);
-                    let w0 = vorrq_u8(vshrq_n_u8(ql0, 4), vshlq_n_u8(vandq_u8(qh0_s4, m3), 4));
-                    let w1 = vorrq_u8(vshrq_n_u8(ql1, 4), vshlq_n_u8(vandq_u8(qh1_s4, m3), 4));
-                    let w2 = vorrq_u8(vshrq_n_u8(ql2, 4), vshlq_n_u8(vandq_u8(qh0_s6, m3), 4));
-                    let w3 = vorrq_u8(vshrq_n_u8(ql3, 4), vshlq_n_u8(vandq_u8(qh1_s6, m3), 4));
-                    group!(w0, w1, w2, w3, 64usize, si + 4);
+
+                    let sc8 = vld1_s8(row.scales.as_ptr().add(si));
+                    let sc16 = vmovl_s8(sc8);
+                    let sc_lo = vmovl_s16(vget_low_s16(sc16));
+                    let sc_hi = vmovl_s16(vget_high_s16(sc16));
+
+                    // Low nibbles, qh bits 0..3.
+                    let v0 = vsliq_n_u8::<4>(vandq_u8(ql0, m4b), vandq_u8(qh0, m3));
+                    let v1 = vsliq_n_u8::<4>(vandq_u8(ql1, m4b), vandq_u8(qh1, m3));
+                    let v2 = vsliq_n_u8::<4>(
+                        vandq_u8(ql2, m4b),
+                        vandq_u8(vshrq_n_u8(qh0, 2), m3),
+                    );
+                    let v3 = vsliq_n_u8::<4>(
+                        vandq_u8(ql3, m4b),
+                        vandq_u8(vshrq_n_u8(qh1, 2), m3),
+                    );
+                    let s0 = vsubq_s8(vreinterpretq_s8_u8(v0), sub32);
+                    let s1 = vsubq_s8(vreinterpretq_s8_u8(v1), sub32);
+                    let s2 = vsubq_s8(vreinterpretq_s8_u8(v2), sub32);
+                    let s3 = vsubq_s8(vreinterpretq_s8_u8(v3), sub32);
+                    let mut a0 = vmlaq_laneq_s32::<0>(zero, vdotq_s32(zero, s0, y0), sc_lo);
+                    a0 = vmlaq_laneq_s32::<1>(a0, vdotq_s32(zero, s1, y1), sc_lo);
+                    a0 = vmlaq_laneq_s32::<2>(a0, vdotq_s32(zero, s2, y2), sc_lo);
+                    a0 = vmlaq_laneq_s32::<3>(a0, vdotq_s32(zero, s3, y3), sc_lo);
+
+                    // High nibbles, qh bits 4..7.
+                    let w0 = vsliq_n_u8::<4>(
+                        vshrq_n_u8(ql0, 4),
+                        vandq_u8(vshrq_n_u8(qh0, 4), m3),
+                    );
+                    let w1 = vsliq_n_u8::<4>(
+                        vshrq_n_u8(ql1, 4),
+                        vandq_u8(vshrq_n_u8(qh1, 4), m3),
+                    );
+                    let w2 = vsliq_n_u8::<4>(
+                        vshrq_n_u8(ql2, 4),
+                        vandq_u8(vshrq_n_u8(qh0, 6), m3),
+                    );
+                    let w3 = vsliq_n_u8::<4>(
+                        vshrq_n_u8(ql3, 4),
+                        vandq_u8(vshrq_n_u8(qh1, 6), m3),
+                    );
+                    let t0 = vsubq_s8(vreinterpretq_s8_u8(w0), sub32);
+                    let t1 = vsubq_s8(vreinterpretq_s8_u8(w1), sub32);
+                    let t2 = vsubq_s8(vreinterpretq_s8_u8(w2), sub32);
+                    let t3 = vsubq_s8(vreinterpretq_s8_u8(w3), sub32);
+                    let mut a1 = vmlaq_laneq_s32::<0>(zero, vdotq_s32(zero, t0, y4), sc_hi);
+                    a1 = vmlaq_laneq_s32::<1>(a1, vdotq_s32(zero, t1, y5), sc_hi);
+                    a1 = vmlaq_laneq_s32::<2>(a1, vdotq_s32(zero, t2, y6), sc_hi);
+                    a1 = vmlaq_laneq_s32::<3>(a1, vdotq_s32(zero, t3, y7), sc_hi);
+
+                    isum[r] += vaddvq_s32(vaddq_s32(a0, a1));
                 }
-                acc[r] = a;
             }
             for r in 0..valid {
-                let isum = vaddvq_s32(acc[r]);
-                facc[r] += h2f(blk.rows[r].d) * dx * isum as f32;
+                facc[r] += h2f(blk.rows[r].d) * dx * isum[r] as f32;
             }
         }
         for r in 0..valid {

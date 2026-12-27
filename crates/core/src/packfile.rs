@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const MAGIC: &[u8; 4] = b"RLPK";
-const VERSION: u32 = 1;
+// Version 2 transposes Q5_0 high bits. Older sidecars fall back to GGUF.
+const VERSION: u32 = 2;
 const HEADER_BYTES: usize = 32;
 const ENTRY_FIXED_BYTES: usize = 40;
 const DATA_ALIGN: usize = 16;

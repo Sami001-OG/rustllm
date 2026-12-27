@@ -180,11 +180,13 @@ impl ThreadPool {
         let mut saved_affinity: Option<[u64; affinity::MASK_WORDS]> = None;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            if let Some((cpus, orig)) = detect_big_little() {
+            // Do not wrap worker IDs onto already occupied cores when the
+            // process is restricted to a smaller CPU set.
+            if let Some((cpus, orig)) = detect_big_little().filter(|(cpus, _)| threads <= cpus.len()) {
                 if !cpus.is_empty() && affinity::set_single(cpus[0]) {
                     saved_affinity = Some(orig);
                     for (id, slot) in worker_cpus.iter_mut().enumerate().skip(1) {
-                        *slot = Some(cpus[id % cpus.len()]);
+                        *slot = Some(cpus[id]);
                     }
                 }
             }
@@ -356,9 +358,14 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
 
         let job = {
             let st = shared.state.lock().unwrap();
+            // A previously inactive worker can observe the old generation
+            // followed by the next job's wider active count. Bind its cursor
+            // to the payload under the publication lock, or it could count
+            // itself twice and release the caller before other workers finish.
+            last_generation = shared.generation.load(Ordering::Relaxed);
             match st.job {
-                Some(j) => j,
-                None => continue,
+                Some(j) if id < j.active => j,
+                _ => continue,
             }
         };
         // All workers that reach this point satisfy id < job.active.
