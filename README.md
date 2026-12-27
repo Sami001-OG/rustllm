@@ -95,7 +95,7 @@ suite on an Apple Paravirtual device).
 | Android ARM64 (Termux/NDK) | CPU (NEON / dotprod / i8mm dispatch) | `rustllm-android-aarch64-cpu.tar.gz` | **CI-verified** on `ubuntu-latest` NDK cross-build (run `52102661445`): **752,184 bytes** (<1,000,000, <=920 KB target), zero GPU deps in `cargo tree`, Vulkan variant builds cleanly. Local Termux AArch64 build is **743,200 bytes**; NEON/dotprod tests verified locally. |
 | Android ARM64 | Vulkan (Mali / Adreno / other vendor ICD) | `rustllm-android-aarch64-vulkan.tar.gz` | Executed locally on this AArch64 phone via Mesa **lavapipe/llvmpipe software Vulkan** (not a mobile GPU): 14 SPIR-V entries, quantized GEMM/vector/FlashAttention parity, CLI greedy parity and synthetic hybrid `gpu_parity` pass. **Pending real mobile GPU silicon** parity/benchmark. |
 | macOS ARM64 (Apple Silicon) | CPU (NEON / dotprod / i8mm dispatch) | `rustllm-macos-aarch64-cpu.tar.gz` | **CI-verified** on `macos-latest` (run `52104549530`): native ARM64 release workspace tests pass (all 100 tests), zero-GPU tree check, stripped default binary **766,720 bytes** (<1,000,000; size-optimized profile). |
-| macOS ARM64 (Apple Silicon) | Metal (Apple GPU, `MTLStorageModeShared` unified memory) | `rustllm-macos-aarch64-metal.tar.gz` | **CI-verified on real Metal hardware** (GitHub `macos-latest` exposes `Apple Paravirtual device`, 4778 MiB, unified memory): `metal_device_parity_against_cpu_scalar_reference` passes all 6 GEMM formats + RMSNorm/SwiGLU/Softmax/residual/axpy/dot/RoPE/FlashAttention vs CPU references (run `52099567885`/`52104549530`), and the ignored synthetic-GGUF hybrid `gpu_parity` test executed on the Metal device in run `52104549530` with **cosine 1.0000000, max_abs 0.000008** (dense F32 + Q8_0 embedding + F16 KV + 1-of-2 layer split). Apple `xcrun -sdk macosx metal -std=macos-metal2.0/2.3 -Wall -Werror` compiles every shader (incl. `simdgroup.metal`); after replacing naga's `array[1]` params typedef with fixed `params_t[16]` to satisfy `-Warray-bounds`, the xcrun step is pending the next CI run. Bare-metal Apple GPU throughput benchmarks remain pending. |
+| macOS ARM64 (Apple Silicon) | Metal (Apple GPU, `MTLStorageModeShared` unified memory) | `rustllm-macos-aarch64-metal.tar.gz` | **CI-verified on real Metal hardware** (GitHub `macos-latest` exposes `Apple Paravirtual device`, 4778 MiB, unified memory): `metal_device_parity_against_cpu_scalar_reference` passes all 6 GEMM formats + RMSNorm/SwiGLU/Softmax/residual/axpy/dot/RoPE/FlashAttention vs CPU references (run `52099567885`/`52104549530`), and the ignored synthetic-GGUF hybrid `gpu_parity` test executed on the Metal device in run `52104549530` with **cosine 1.0000000, max_abs 0.000008** (dense F32 + Q8_0 embedding + F16 KV + 1-of-2 layer split). Apple `xcrun -sdk macosx metal -std=macos-metal2.0/2.3 -Wall -Werror` compiled every shader (`attention/matmul/ops.metal` + `simdgroup.metal`) with **zero warnings** in CI run `52106732485` (after replacing naga's `array[1]` params typedef with fixed `params_t[16]` to satisfy `-Warray-bounds`). Bare-metal Apple GPU throughput benchmarks remain pending. |
 | Windows x86_64 | CPU (AVX2 / AVX-512 raw + packed kernels, scalar fallback) | `rustllm-windows-x86_64-cpu.zip` | **CI-verified** on `windows-latest` (run `52102661445`): full workspace release tests, zero-GPU tree check, stripped `rustllm.exe` **629,248 bytes** (<1,000,000; MSVC `/OPT:REF,/OPT:ICF`, unwind tables retained because Windows requires them), headless Vulkan/CUDA feature builds + graceful no-GPU fallback. |
 | Windows x86_64 | CUDA (NVIDIA, dynamic `nvcuda.dll`) | `rustllm-windows-x86_64-cuda.zip` | Cross-compile check clean locally (`x86_64-pc-windows-msvc`); headless PTX + graceful no-driver fallback tests run in Windows CI. **Pending real NVIDIA GPU silicon** parity/benchmark. |
 | Windows x86_64 | Vulkan (AMD / Intel / NVIDIA) | `rustllm-windows-x86_64-vulkan.zip` | Cross-compile check clean locally (`x86_64-pc-windows-msvc`); headless naga/SPIR-V + graceful fallback tests run in Windows CI. **Pending real Vulkan GPU silicon** parity/benchmark. |
@@ -631,15 +631,17 @@ stripped CPU binary strictly <1,000,000 bytes on every platform.
   PowerShell blocks balance-checked, and the release job's SHA256SUMS +
   `RELEASE_BODY.md` generation dry-run with 12 mock artifacts (12 table rows,
   12 checksum entries).
-- **Honest audit trail**: GitHub Actions has now executed on `main` (see
-  `GAPS.md` CI run log). Native Linux x86_64, Windows x86_64 and Android arm64
-  jobs are green including size guards and headless GPU checks; macOS arm64
-  passes real ARM64 tests, prints the native size **766,720 bytes**, passes
-  Metal parity unit tests and the ignored synthetic-GGUF hybrid `gpu_parity`
-  test on an Apple Paravirtual GPU. The only remaining CI tweak is the
-  `params_t[16]` MSL typedef so Apple's `xcrun metal -Wall -Werror` step is
-  warning-free; CUDA/real mobile/desktop Vulkan GPU parity and all real-GPU
-  throughput benchmarks remain **pending dedicated GPU silicon**.
+- **Honest audit trail**: GitHub Actions has now executed on `main` and **all
+  four CI jobs are green** (run `52106732485`, commit `3174a26`; see
+  `GAPS.md` CI run log). Linux x86_64 (`840,440` B), Windows x86_64
+  (`629,248` B), macOS arm64 (`766,720` B) and Android arm64 NDK (`752,184` B)
+  pass tests, clippy, zero-GPU tree + `<1,000,000` size guards and headless
+  GPU checks; macOS also passes Metal parity unit tests, the ignored
+  synthetic-GGUF hybrid `gpu_parity` test (cosine **1.0000000**, max_abs
+  **0.000008**) and Apple `xcrun metal -Wall -Werror` zero-warning shader
+  compilation on an Apple Paravirtual GPU. CUDA/real mobile/desktop Vulkan
+  GPU parity, tag-driven release publication, and all real-GPU throughput
+  benchmarks remain pending dedicated GPU silicon / first release tag.
 
 ### Phase 1 — Zero-copy GGUF v3 loader (`core::gguf`, `core::config`, `core::model`)
 - Bounds-checked GGUF v3 parser over `memmap2`; metadata KVs are validated and
