@@ -25,6 +25,56 @@ pub fn avx512_vnni_available() -> bool {
         && is_x86_feature_detected!("avx512vnni")
 }
 
+/// Quantize the shared activation row before launching parallel matrix tasks.
+/// AVX-512's nearest rounding is ties-to-even, whereas GGML Q8_K needs ties
+/// away from zero. Compare the fractional part instead of adding 0.5 (which
+/// would round some values just below a half up to the next integer).
+#[target_feature(enable = "avx512f,avx512bw")]
+pub unsafe fn quantize_k(x: &[f32], dst: &mut [BlockQ8_K]) {
+    let abs = _mm512_set1_epi32(i32::MAX);
+    for (src, block) in x.as_chunks::<256>().0.iter().zip(dst) {
+        let p = src.as_ptr();
+        let mut max = _mm512_setzero_ps();
+        let mut invalid = 0;
+        for j in 0..16 {
+            let v = _mm512_loadu_ps(p.add(j * 16));
+            let mag = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), abs));
+            invalid |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
+            max = _mm512_max_ps(max, mag);
+        }
+        let magnitude = _mm512_reduce_max_ps(max);
+        if invalid != 0 || !magnitude.is_finite() || magnitude < f32::MIN_POSITIVE * 128.0 {
+            crate::scalar::quantize_row_q8_k(src, core::slice::from_mut(block));
+            continue;
+        }
+        // The first maximum decides the sign even when later extrema tie.
+        let mut peak = magnitude;
+        for j in 0..16 {
+            let v = _mm512_loadu_ps(p.add(j * 16));
+            let mag = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), abs));
+            let mask = _mm512_cmp_ps_mask::<_CMP_EQ_OQ>(mag, _mm512_set1_ps(magnitude));
+            if mask != 0 {
+                peak = src[j * 16 + mask.trailing_zeros() as usize];
+                break;
+            }
+        }
+        let scale = -127.0 / peak;
+        block.d = 1.0 / scale;
+        for j in 0..16 {
+            let v = _mm512_mul_ps(_mm512_loadu_ps(p.add(j * 16)), _mm512_set1_ps(scale));
+            let trunc = _mm512_cvttps_epi32(v);
+            let rem = _mm512_sub_ps(v, _mm512_cvtepi32_ps(trunc));
+            let inc = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(rem, _mm512_set1_ps(0.5));
+            let dec = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(rem, _mm512_set1_ps(-0.5));
+            let q = _mm512_mask_add_epi32(trunc, inc, trunc, _mm512_set1_epi32(1));
+            let q = _mm512_mask_sub_epi32(q, dec, q, _mm512_set1_epi32(1));
+            let bytes = _mm512_cvtepi32_epi8(q);
+            _mm_storeu_si128(block.qs.as_mut_ptr().add(j * 16).cast(), bytes);
+            block.bsums[j] = _mm512_reduce_add_epi32(q) as i16;
+        }
+    }
+}
+
 /// AVX2 four-row packed Q4_K x Q8_K GEMV.
 #[target_feature(enable = "avx2")]
 pub unsafe fn gemv_q4k_packed4_avx2(

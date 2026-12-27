@@ -68,6 +68,14 @@ jobs:
           cargo build --release --locked --bin rustllm --bin rustllm-bench 2>&1 | tee logs/build-rustllm.log
           test -x target/release/rustllm
           test -x target/release/rustllm-bench
+          stat -c%s target/release/rustllm | tee logs/cpu-binary-bytes.txt
+          test "$(cat logs/cpu-binary-bytes.txt)" -lt 1000000
+
+      - name: Verify matrix kernels on the benchmark CPU
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p rustllm-kernels --lib -- --nocapture 2>&1 | tee logs/kernels.log
 
       - name: Build pinned llama.cpp CPU llama-bench and llama-tokenize
         shell: bash
@@ -127,6 +135,37 @@ jobs:
           tail -20 logs/cli-smoke.log
           test -s logs/cli-text.txt
           grep -q 'generated 8 ' logs/cli-smoke.log
+
+      - name: Compare real-model logits and greedy text with scalar CPU
+        shell: bash
+        env:
+          THREADS: ${{ inputs.threads }}
+        run: |
+          set -euo pipefail
+          args=(-m models/test.gguf -p "$PROMPT" -t "$THREADS" --kv-cache f16)
+          for backend in auto scalar; do
+            ./target/release/rustllm logits "${args[@]}" --backend "$backend" -o "$RUNNER_TEMP/$backend.bin"
+          done
+          python3 - <<'PY' | tee logs/logit-parity.json
+          import json, math, os, struct
+          from pathlib import Path
+          def load(name):
+              data = (Path(os.environ["RUNNER_TEMP"]) / (name + ".bin")).read_bytes()
+              return [v for v, in struct.iter_unpack("<f", data)]
+          x, y = load("auto"), load("scalar")
+          assert len(x) == len(y) > 0 and all(map(math.isfinite, x + y))
+          def dot(a, b):
+              return math.fsum(u*v for u, v in zip(a, b))
+          cosine = dot(x, y) / math.sqrt(dot(x, x) * dot(y, y))
+          print(json.dumps(dict(logits=len(x), cosine=cosine,
+                                max_abs=max(abs(a-b) for a, b in zip(x, y)),
+                                auto_top=x.index(max(x)), scalar_top=y.index(max(y)))))
+          assert cosine >= 0.9999 and x.index(max(x)) == y.index(max(y))
+          PY
+          ./target/release/rustllm run "${args[@]}" --backend scalar -n 8 --temp 0 --stats \
+            > logs/scalar-text.txt 2> logs/scalar-smoke.log
+          grep -q 'generated 8 ' logs/scalar-smoke.log
+          cmp logs/cli-text.txt logs/scalar-text.txt
 
       - name: Compare tokenizer IDs with llama-tokenize
         shell: bash
@@ -235,6 +274,8 @@ jobs:
           llama_commit = read("logs/llama-commit.txt") or os.environ.get("LLAMA_CPP_COMMIT", "")
           metadata = {
               "schema": 1,
+              "cpu_binary_bytes": int(read("logs/cpu-binary-bytes.txt") or 0),
+              "vnni_k_tested": "Testing raw AVX-512 VNNI" in read("logs/kernels.log") and "test result: ok." in read("logs/kernels.log"),
               "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "workflow": {
                   "repository": os.environ.get("GITHUB_REPOSITORY"),
@@ -309,6 +350,8 @@ jobs:
               f"- Prompt: `{metadata['inputs']['prompt']}`",
               f"- Runner: `{metadata['workflow']['runner_name']}` / `{metadata['workflow']['image_os']} {metadata['workflow']['image_version'] or ''}`".rstrip(),
               f"- Hardware: {cpu_count} {cpu_line} ({metadata['hardware']['machine']})",
+              f"- CPU binary bytes: {metadata['cpu_binary_bytes'] or 'unavailable'}; AVX-512 VNNI K tests passed: {metadata['vnni_k_tested']}",
+              f"- Auto vs scalar logits: `{read('logs/logit-parity.json') or 'unavailable'}`",
               f"- Model: `models/test.gguf` — {model_info.get('bytes', 'missing')} bytes, SHA-256 `{model_info.get('sha256', 'n/a')}`",
               f"- rustllm revision: `{metadata['revisions']['rustllm_commit']}`; {metadata['revisions']['rustc']}",
               f"- llama.cpp revision: `{llama_commit}`; {metadata['revisions']['llama_bench_version'] or 'version see logs/llama-bench-version.txt'}",

@@ -132,9 +132,8 @@ pub struct ModelWeights<'m> {
 /// Weight-repacking policy at model load time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RepackMode {
-    /// Repack supported projection tensors (currently Q4_K) into cache-optimal
-    /// 4-row interleaved blocks; decode uses the packed kernels while prefill
-    /// and F32-dequant reference mode keep using the zero-copy GGUF rows.
+    /// Prefer a valid offline sidecar. Otherwise repack eligible tensors in
+    /// memory, except Q4_K/Q6_K on hosts with direct AVX-512 VNNI kernels.
     #[default]
     Auto,
     /// Keep every tensor as a zero-copy GGUF view (no extra memory).
@@ -194,6 +193,9 @@ impl Model {
                     let jobs = eligible_jobs(&gguf);
                     let mut map: HashMap<String, PackedTensorData> = HashMap::new();
                     for (name, ty, rows, cols) in jobs {
+                        if !crate::packfile::needs_memory_pack(ty) {
+                            continue;
+                        }
                         let data = gguf
                             .tensor(&name)
                             .ok_or_else(|| CoreError::Config(format!("missing tensor `{name}`")))?

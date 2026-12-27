@@ -1338,10 +1338,16 @@ fn cmd_run(a: &Args) -> Result<(), String> {
             load_elapsed.as_secs_f64() * 1000.0,
             prompt_ids.len(),
             engine.threads(),
-            engine.resolved().simd,
+            engine.backend(),
             engine.kv_dtype(),
             engine.max_seq()
         );
+        #[cfg(target_arch = "x86_64")]
+        if engine.backend() == KernelBackend::Auto && rustllm_kernels::raw_k_vnni_available() {
+            eprintln!("CPU raw Q4_K/Q6_K: AVX-512 VNNI");
+        }
+        #[cfg(target_arch = "aarch64")]
+        eprintln!("CPU SIMD: {:?}", engine.resolved().simd);
         if let (Some(kind), Some(probe)) = (active_gpu, gpu_probe) {
             eprintln!(
                 "GPU: {:?} device {:.1} MiB, pinned {} layers (hybrid GPU/CPU)",
@@ -1736,4 +1742,3 @@ fn main() {
         std::process::exit(2);
     }
 }
-

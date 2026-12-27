@@ -35,6 +35,21 @@ mod neon_prefill;
 
 #[cfg(target_arch = "x86_64")]
 mod x86;
+#[cfg(target_arch = "x86_64")]
+mod x86_decode;
+#[cfg(target_arch = "x86_64")]
+mod x86_prefill;
+
+/// Raw GGUF kernels for Q4_K/Q6_K need no secondary weight allocation.
+#[inline]
+pub fn raw_k_vnni_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::avx2_fma_available() && x86::avx512_vnni_available()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
 
 pub use packed::{
     pack_q4_k, pack_q5_0, pack_q6_k, pack_tensor, packed_block_count_for, packed_bytes_for,
@@ -343,6 +358,10 @@ pub fn quantize_row_q8_0(_ctx: &ComputeContext, x: &[f32], dst: &mut [BlockQ8_0]
 }
 
 pub fn quantize_row_q8_k(_ctx: &ComputeContext, x: &[f32], dst: &mut [BlockQ8_K]) {
+    #[cfg(target_arch = "x86_64")]
+    if _ctx.backend() != KernelBackend::Scalar && x86::avx512f_bw_available() {
+        return unsafe { x86::quantize_k(x, dst) };
+    }
     #[cfg(target_arch = "aarch64")]
     if _ctx.resolved().simd != Simd::Scalar {
         return unsafe { neon::quantize_row_q8_k(x, dst) };
@@ -1325,13 +1344,22 @@ unsafe fn x86_raw_gemm(
     count: usize,
     out: *mut f32,
     out_stride: usize,
+    exact_batch: bool,
 ) -> bool {
     let use512 = x86::avx512f_bw_available();
+    let vnni = raw_k_vnni_available();
     match ty {
         TensorType::Q4_K => match cast_blocks::<BlockQ4_K>(raw) {
             Ok(blocks) => {
                 let y = q8_k_all.get_unchecked(..batch * nbk);
-                if use512 {
+                if vnni && (batch < 4 || exact_batch) {
+                    for t in 0..batch {
+                        let dst = core::slice::from_raw_parts_mut(out.add(t * out_stride), count);
+                        x86_decode::gemv_q4(blocks, &y[t * nbk..(t + 1) * nbk], nbk, dst);
+                    }
+                } else if vnni {
+                    x86_prefill::gemm_q4(blocks, y, nbk, count, batch, out, out_stride);
+                } else if use512 {
                     x86::gemm_q4_k_q8_k_avx512(blocks, y, nbk, count, batch, out, out_stride);
                 } else {
                     x86::gemm_q4_k_q8_k_avx2(blocks, y, nbk, count, batch, out, out_stride);
@@ -1343,7 +1371,14 @@ unsafe fn x86_raw_gemm(
         TensorType::Q6_K => match cast_blocks::<BlockQ6_K>(raw) {
             Ok(blocks) => {
                 let y = q8_k_all.get_unchecked(..batch * nbk);
-                if use512 {
+                if vnni && (batch < 4 || exact_batch) {
+                    for t in 0..batch {
+                        let dst = core::slice::from_raw_parts_mut(out.add(t * out_stride), count);
+                        x86_decode::gemv_q6(blocks, &y[t * nbk..(t + 1) * nbk], nbk, dst);
+                    }
+                } else if vnni {
+                    x86_prefill::gemm_q6(blocks, y, nbk, count, batch, out, out_stride);
+                } else if use512 {
                     x86::gemm_q6_k_q8_k_avx512(blocks, y, nbk, count, batch, out, out_stride);
                 } else {
                     x86::gemm_q6_k_q8_k_avx2(blocks, y, nbk, count, batch, out, out_stride);
@@ -1697,7 +1732,7 @@ fn matmul_multi_impl(
                 // scalar-only there, so bypass it in favor of the raw path.
                 #[cfg(target_arch = "x86_64")]
                 let valid_type =
-                    valid_type && !matches!(ty, TensorType::Q6_K | TensorType::Q5_0);
+                    valid_type && allow_x86_raw && !matches!(ty, TensorType::Q6_K | TensorType::Q5_0);
                 if valid_type {
                     if batch == 1 {
                         let out_slice =
@@ -1788,6 +1823,7 @@ fn matmul_multi_impl(
                     count,
                     out_base.add(r0),
                     mw.nrows,
+                    packed_per_token_batch,
                 )
             };
             for t in 0..batch {
@@ -2294,6 +2330,8 @@ mod tests {
         let mut x: Vec<f32> = (0..256 * 16).map(|_| rand_f32(&mut rng, 3.0)).collect();
         x[..256].fill(0.);
         x[256..262].copy_from_slice(&[-127., 127., 0.5, -0.5, 1.5, -1.5]);
+        x[262] = 0.5_f32.next_down();
+        x[263] = -x[262];
         x[512..515].copy_from_slice(&[127., -127., f32::NAN]);
         x[768] = f32::INFINITY;
         x[1024..1280].fill(f32::from_bits(1));
@@ -2968,6 +3006,50 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vnni_k_quant_prefill_decode_and_verify() {
+        if !raw_k_vnni_available() {
+            eprintln!("VNNI K kernels unavailable; skipping");
+            return;
+        }
+        eprintln!("Testing raw AVX-512 VNNI Q4_K and Q6_K");
+        let mut rng = 0x3b81_fdcc_9b17_ae45;
+        let ctx = ComputeContext::new(KernelBackend::Auto, 2).unwrap();
+        let scalar_ctx = ComputeContext::new(KernelBackend::Scalar, 1).unwrap();
+        for ty in [TensorType::Q4_K, TensorType::Q6_K] {
+            // Multi-block matrices, non-tile-aligned row count, and tails
+            // including the 21-token cloud benchmark prompt.
+            let cols = 1536;
+            let rows = 19;
+            let mut bytes = Vec::new();
+            for _ in 0..rows {
+                bytes.extend_from_slice(&build_row(ty, cols, &mut rng).0);
+            }
+            let mw = MatWeight::new(ty, &bytes, rows, cols).unwrap();
+            let mut scratch = QuantScratch::new(cols, 33);
+            let all: Vec<_> = (0..cols * 33).map(|_| rand_f32(&mut rng, 1.5)).collect();
+            let mut reference = vec![0.0; rows * 33];
+            let mut decoded = vec![0.0; rows * 33];
+            for (t, x) in all.chunks_exact(cols).enumerate() {
+                let range = t * rows..(t + 1) * rows;
+                matvec(&scalar_ctx, &mw, x, &mut reference[range.clone()], &mut scratch).unwrap();
+                matvec(&ctx, &mw, x, &mut decoded[range], &mut scratch).unwrap();
+            }
+            for batch in [1, 2, 3, 4, 7, 8, 12, 15, 16, 17, 21, 32, 33] {
+                let x = &all[..batch * cols];
+                let mut out = vec![f32::NAN; rows * batch];
+                matmul_multi(&ctx, &[mw], x, batch, &mut [&mut out], &mut scratch).unwrap();
+                for (i, &v) in out.iter().enumerate() {
+                    assert!((v - reference[i]).abs() < 1e-4, "{ty:?} batch={batch} index={i}: {v} vs {}", reference[i]);
+                    assert!((decoded[i] - reference[i]).abs() < 1e-4, "{ty:?} decode index={i}");
+                }
+                matmul_multi_verify(&ctx, &[mw], x, batch, &mut [&mut out], &mut scratch).unwrap();
+                assert_eq!(out, decoded[..rows * batch], "{ty:?} verify batch={batch}");
             }
         }
     }

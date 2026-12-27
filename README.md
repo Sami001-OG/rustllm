@@ -10,7 +10,9 @@ and Vulkan GPU backends. It reads GGUF v3 files directly from `memmap2`, runs
 hand-written NEON (`sdot` / `fmla`) and x86_64 AVX2/AVX-512 kernels with
 portable scalar fallbacks, optionally repacks decode weights into cache-optimal
 4-row interleaved blocks at load time (Q4_K/Q6_K/Q5_0 on AArch64; Q4_K with
-AVX2/AVX-512 kernels on x86_64), keeps all decode-time scratch in pre-allocated
+AVX2/AVX-512 kernels on x86_64). On AVX-512 VNNI hosts, automatic loading
+uses the original Q4_K/Q6_K rows without an in-memory packed copy. Existing
+offline sidecars remain supported. The engine keeps decode scratch in pre-allocated
 buffers, supports Mixture-of-Experts models with a pre-allocated hot-expert
 cache and background mmap expert prefetch, 1.58-bit ternary weights
 (TQ1_0/TQ2_0), lossless speculative decoding (draft-model and zero-RAM n-gram),
