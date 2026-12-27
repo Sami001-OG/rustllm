@@ -41,7 +41,7 @@ mod vulkan;
     any(target_os = "linux", target_os = "android", target_os = "windows")
 ))]
 pub use vulkan::{
-    compile_wgsl, query_device_memory, new_backend, VulkanBackend, VulkanDevice,
+    compile_wgsl, new_backend, probe_device_memory, query_device_memory, VulkanBackend, VulkanDevice,
 };
 
 #[cfg(all(

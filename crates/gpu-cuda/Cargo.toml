@@ -7,9 +7,10 @@ description = "CUDA driver-API backend (cudarc dynamic loading + embedded custom
 
 [features]
 default = []
-cuda = ["dep:cudarc", "dep:rustllm-core", "dep:rustllm-kernels"]
+cuda = ["dep:cudarc", "dep:libloading", "dep:rustllm-core", "dep:rustllm-kernels"]
 
 [dependencies]
 rustllm-core = { path = "../core", optional = true }
 rustllm-kernels = { path = "../kernels", optional = true }
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "dynamic-loading", "nvrtc", "cuda-12000"] }
+libloading = { version = "0.8", optional = true }

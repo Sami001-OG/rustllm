@@ -40,7 +40,7 @@ pub mod kernels {
 mod cuda;
 
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-pub use cuda::{new_backend, query_device_memory, CudaBackend, CudaDevice};
+pub use cuda::{new_backend, probe_device_memory, query_device_memory, CudaBackend, CudaDevice};
 
 #[cfg(all(feature = "cuda", not(any(target_os = "linux", target_os = "windows"))))]
 compile_error!("rustllm-gpu-cuda/cuda is only supported on Linux and Windows");
@@ -110,16 +110,62 @@ mod structure_tests {
         }
         assert!(ptx.contains("dp4a.s32.s32"), "PTX must contain DP4A path");
         assert!(ptx.contains("shfl.sync.down.b32"), "PTX must contain warp shuffles");
-        let mut depth = 0i32;
-        for ch in kernels::CUDA_SOURCE.chars() {
-            match ch {
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                _ => {}
+        assert!(ptx.contains(".reg "), "PTX must declare registers");
+        // Every host-loaded PTX entry must exist exactly once and have a
+        // non-empty kernel body (balanced braces + ret instruction).
+        let mut ptx_entries: Vec<String> = Vec::new();
+        for line in ptx.lines() {
+            let l = line.trim();
+            if let Some(rest) = l.strip_prefix(".visible .entry ") {
+                let name = rest.split('(').next().unwrap_or("").trim();
+                if !name.is_empty() {
+                    ptx_entries.push(name.to_string());
+                }
             }
-            assert!(depth >= 0, "unbalanced braces in CUDA source");
         }
-        assert_eq!(depth, 0, "unbalanced braces in CUDA source");
+        ptx_entries.sort();
+        let mut want_entries: Vec<String> = kernels::REQUIRED_ENTRIES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        want_entries.sort();
+        assert_eq!(ptx_entries, want_entries, "PTX entries must match host cudarc names");
+        for entry in kernels::REQUIRED_ENTRIES {
+            let marker = format!(".visible .entry {entry}(");
+            let start = ptx.find(&marker).unwrap_or_else(|| panic!("PTX missing entry {entry}"));
+            let open = ptx[start..].find('{').map(|i| start + i).unwrap();
+            let mut depth = 0i32;
+            let mut close = None;
+            for (off, ch) in ptx[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + off);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close = close.unwrap_or_else(|| panic!("PTX entry {entry} has unbalanced braces"));
+            let body = &ptx[open + 1..close];
+            assert!(body.contains("ret;"), "PTX entry {entry} has no ret");
+            assert!(body.trim().len() > 16, "PTX entry {entry} body is empty");
+        }
+        for (label, src) in [("CUDA source", kernels::CUDA_SOURCE), ("PTX", ptx)] {
+            let mut depth = 0i32;
+            for ch in src.chars() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                assert!(depth >= 0, "unbalanced braces in {label}");
+            }
+            assert_eq!(depth, 0, "unbalanced braces in {label}");
+        }
     }
 
     #[test]

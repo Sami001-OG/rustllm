@@ -1,0 +1,313 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/update (e.g. v0.2.0)"
+        required: false
+        default: "v0.2.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x86_64:
+    name: Build Linux x86_64 (CPU/CUDA/Vulkan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build, strip, size-check and archive binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/sizes stage
+          build_variant() {
+            variant="$1"; shift
+            name="rustllm-linux-x86_64-${variant}"
+            cargo build --release -p rustllm-cli "$@"
+            rm -rf stage && mkdir -p stage
+            cp target/release/rustllm stage/rustllm
+            strip --strip-all stage/rustllm || true
+            size=$(stat -c%s stage/rustllm)
+            echo "$size" > "dist/sizes/${name}.txt"
+            tar -czf "dist/${name}.tar.gz" -C stage rustllm
+            echo "${name}: ${size} bytes"
+            if [ "$variant" = "cpu" ]; then
+              test "$size" -lt 1000000
+            fi
+          }
+          build_variant cpu
+          build_variant cuda --features cuda
+          build_variant vulkan --features vulkan
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist
+
+  linux-aarch64:
+    name: Build Linux arm64 CPU
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Install arm64 cross toolchain and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          mkdir -p dist/sizes stage
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+          cargo build --release -p rustllm-cli --target aarch64-unknown-linux-gnu
+          cp target/aarch64-unknown-linux-gnu/release/rustllm stage/rustllm
+          aarch64-linux-gnu-strip --strip-all stage/rustllm || true
+          size=$(stat -c%s stage/rustllm)
+          echo "$size" > dist/sizes/rustllm-linux-aarch64-cpu.txt
+          echo "rustllm-linux-aarch64-cpu: ${size} bytes"
+          test "$size" -lt 1000000
+          tar -czf dist/rustllm-linux-aarch64-cpu.tar.gz -C stage rustllm
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-aarch64
+          path: dist
+
+  windows-x86_64:
+    name: Build Windows x86_64 (CPU/CUDA/Vulkan)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build, size-check and archive binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist, dist\sizes, stage | Out-Null
+          function Build-Variant([string]$variant) {
+            $name = "rustllm-windows-x86_64-$variant"
+            switch ($variant) {
+              "cuda" { cargo build --release -p rustllm-cli --features cuda }
+              "vulkan" { cargo build --release -p rustllm-cli --features vulkan }
+              default { cargo build --release -p rustllm-cli }
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item -Recurse -Force stage -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path stage | Out-Null
+            Copy-Item target\release\rustllm.exe stage\rustllm.exe
+            $size = (Get-Item stage\rustllm.exe).Length
+            Set-Content -Path "dist\sizes\$name.txt" -Value "$size"
+            $zip = "dist\$name.zip"
+            Remove-Item -Force $zip -ErrorAction SilentlyContinue
+            Compress-Archive -Path stage\rustllm.exe -DestinationPath $zip
+            Write-Host "${name}: $size bytes"
+            if ($variant -eq "cpu" -and $size -ge 1000000) {
+              throw "CPU binary size $size >= 1,000,000 bytes"
+            }
+          }
+          Build-Variant "cpu"
+          Build-Variant "cuda"
+          Build-Variant "vulkan"
+          Get-ChildItem dist | Format-Table Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist
+
+  macos-aarch64:
+    name: Build macOS arm64 (CPU/Metal)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build, strip, size-check and archive binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/sizes stage
+          build_variant() {
+            variant="$1"; shift
+            name="rustllm-macos-aarch64-${variant}"
+            cargo build --release -p rustllm-cli "$@"
+            rm -rf stage && mkdir -p stage
+            cp target/release/rustllm stage/rustllm
+            strip -x stage/rustllm || true
+            codesign --force --sign - stage/rustllm
+            size=$(stat -f%z stage/rustllm)
+            echo "$size" > "dist/sizes/${name}.txt"
+            tar -czf "dist/${name}.tar.gz" -C stage rustllm
+            echo "${name}: ${size} bytes"
+            if [ "$variant" = "cpu" ]; then
+              test "$size" -lt 1000000
+            fi
+          }
+          build_variant cpu
+          build_variant metal --features metal
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-aarch64
+          path: dist
+
+  android-aarch64:
+    name: Build Android arm64 (CPU/Vulkan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Cross-compile CPU and Vulkan Android binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          TOOLDIR="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLDIR/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+          export AR_aarch64_linux_android="$TOOLDIR/llvm-ar"
+          export PATH="$TOOLDIR:$PATH"
+          mkdir -p dist/sizes stage
+          build_variant() {
+            variant="$1"; shift
+            name="rustllm-android-aarch64-${variant}"
+            cargo build --release -p rustllm-cli --target aarch64-linux-android "$@"
+            rm -rf stage && mkdir -p stage
+            cp target/aarch64-linux-android/release/rustllm stage/rustllm
+            size=$(stat -c%s stage/rustllm)
+            echo "$size" > "dist/sizes/${name}.txt"
+            tar -czf "dist/${name}.tar.gz" -C stage rustllm
+            echo "${name}: ${size} bytes"
+            if [ "$variant" = "cpu" ]; then
+              test "$size" -lt 1000000
+            fi
+          }
+          build_variant cpu
+          build_variant vulkan --features vulkan
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-aarch64
+          path: dist
+
+  mobile-bindings:
+    name: Package UniFFI mobile bindings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Archive bindings directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/sizes
+          zip -qr dist/rustllm-mobile-bindings.zip bindings
+          size=$(stat -c%s dist/rustllm-mobile-bindings.zip)
+          echo "$size" > dist/sizes/rustllm-mobile-bindings.txt
+          echo "rustllm-mobile-bindings.zip: ${size} bytes"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mobile-bindings
+          path: dist
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - linux-x86_64
+      - linux-aarch64
+      - windows-x86_64
+      - macos-aarch64
+      - android-aarch64
+      - mobile-bindings
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS and release body
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          find dist -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec mv {} release-files/ \;
+          (cd release-files && sha256sum * > SHA256SUMS.txt)
+          python3 - <<'PY'
+          import os, pathlib
+          dist = pathlib.Path('dist')
+          files = pathlib.Path('release-files')
+          sizes = {}
+          for p in sorted((dist / 'sizes').glob('*.txt')):
+              try:
+                  sizes[p.stem] = int(p.read_text().strip())
+              except ValueError:
+                  pass
+          rows = []
+          for p in sorted(files.iterdir()):
+              if p.name == 'SHA256SUMS.txt':
+                  continue
+              name = p.name
+              key = name[:-7] if name.endswith('.tar.gz') else name[:-4] if name.endswith('.zip') else name
+              payload = sizes.get(key)
+              if key == "rustllm-mobile-bindings":
+                  payload_str = "— (bindings archive)"
+              elif payload is not None:
+                  payload_str = f"{payload:,} B"
+              else:
+                  payload_str = "—"
+              rows.append(f"| `{name}` | {payload_str} | {p.stat().st_size:,} B |")
+          body = [
+              "# rustllm pre-built binaries",
+              "",
+              "Cross-platform CPU/GPU builds of `rustllm`. Default CPU binaries are stripped and strictly < 1,000,000 bytes.",
+              "CUDA builds dynamically load the NVIDIA driver (no CUDA Toolkit needed); Vulkan builds dynamically load the Vulkan loader; Metal builds use Apple unified memory.",
+              "",
+              "| Artifact | Binary size | Archive size |",
+              "|---|---:|---:|",
+              *rows,
+              "",
+              "## Quick start",
+              "",
+              "Linux / macOS / Termux:",
+              "```bash",
+              "curl -L -o rustllm.tar.gz https://github.com/Sami001-OG/rustllm/releases/latest/download/rustllm-linux-x86_64-cpu.tar.gz",
+              "tar -xzf rustllm.tar.gz && ./rustllm --help",
+              "# GPU variants: replace -cpu with -cuda or -vulkan (Linux x86_64), or -metal (macOS arm64)",
+              "```",
+              "",
+              "Windows PowerShell:",
+              "```powershell",
+              "Invoke-WebRequest -Uri 'https://github.com/Sami001-OG/rustllm/releases/latest/download/rustllm-windows-x86_64-cpu.zip' -OutFile rustllm.zip",
+              "Expand-Archive rustllm.zip -DestinationPath .",
+              ".\\rustllm.exe --help",
+              "```",
+              "",
+              "Verify downloads against `SHA256SUMS.txt`. See `README.md` / `GAPS.md` for verified hardware coverage and caveats.",
+          ]
+          pathlib.Path('RELEASE_BODY.md').write_text("\n".join(body) + "\n")
+          PY
+          ls -l release-files
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: rustllm ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          body_path: RELEASE_BODY.md
+          files: |
+            release-files/*
+          fail_on_unmatched_files: true

@@ -37,7 +37,7 @@ pub mod shaders {
 mod metal;
 
 #[cfg(all(feature = "metal", any(target_os = "macos", target_os = "ios")))]
-pub use metal::{new_backend, query_device_memory, MetalBackend, MetalDevice};
+pub use metal::{new_backend, probe_device_memory, query_device_memory, MetalBackend, MetalDevice};
 
 #[cfg(all(feature = "metal", not(any(target_os = "macos", target_os = "ios"))))]
 compile_error!("rustllm-gpu-metal/metal is only supported on macOS and iOS");
@@ -91,6 +91,69 @@ mod structure_tests {
         assert!(shaders::MATMUL.contains("[[buffer(0)]]"));
         assert!(shaders::SIMDGROUP.contains("simdgroup_matrix"));
         assert!(shaders::SIMDGROUP.contains("simdgroup_multiply_accumulate"));
+    }
+
+    #[test]
+    fn msl_entry_points_and_bindings_match_host_setup() {
+        let expected_host = [
+            "matmul_f32_",
+            "matmul_q4_k",
+            "matmul_q6_k",
+            "matmul_q8_0_",
+            "matmul_tq1_0_",
+            "matmul_tq2_0_",
+            "rmsnorm",
+            "rope",
+            "swiglu",
+            "softmax",
+            "add_residual",
+            "axpy",
+            "dot",
+            "flash_attn",
+        ];
+        let mut found = Vec::new();
+        for (name, src) in shaders::ALL {
+            for chunk in src.split("kernel void ").skip(1) {
+                let fn_name = chunk
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                assert!(!fn_name.is_empty(), "{name}: unnamed kernel");
+                found.push(fn_name.to_string());
+            }
+        }
+        for entry in expected_host {
+            assert!(
+                found.iter().any(|f| f == entry),
+                "MSL missing host entry point {entry}"
+            );
+        }
+        assert!(found.iter().any(|f| f == "simdgroup_matmul_8x8_f32"));
+        assert_eq!(found.len(), expected_host.len() + 1);
+        let cases: [(&str, &str, &[u32]); 3] = [
+            ("matmul.metal", shaders::MATMUL, &[0, 1, 2, 7]),
+            ("ops.metal", shaders::OPS, &[0, 1, 2, 7]),
+            ("attention.metal", shaders::ATTENTION, &[0, 1, 2, 3, 7]),
+        ];
+        for (name, src, want) in cases {
+            let mut bindings: Vec<u32> = Vec::new();
+            for part in src.split("[[buffer(").skip(1) {
+                let num: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(v) = num.parse::<u32>() {
+                    bindings.push(v);
+                }
+            }
+            bindings.sort_unstable();
+            bindings.dedup();
+            let mut want_buf = want.to_vec();
+            want_buf.push(20); // naga _mslBufferSizes binding
+            want_buf.sort_unstable();
+            assert_eq!(bindings, want_buf, "{name}: buffer bindings mismatch host setup");
+        }
+        assert!(shaders::SIMDGROUP.contains("[[buffer(0)]]"));
+        assert!(shaders::SIMDGROUP.contains("[[buffer(1)]]"));
+        assert!(shaders::SIMDGROUP.contains("[[buffer(2)]]"));
+        assert!(shaders::SIMDGROUP.contains("[[buffer(3)]]"));
     }
 }
 

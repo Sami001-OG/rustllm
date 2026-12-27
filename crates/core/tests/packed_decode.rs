@@ -2,10 +2,9 @@
 //! interleaved Q4_K/Q6_K/Q5_0 blocks) produces the same next-token logits as
 //! the original zero-copy GGUF kernels.
 
-use rustllm_core::{
-    default_pack_path, write_pack_file, AlignmentPolicy, Engine, EngineConfig, KvCacheDtype, Model,
-    RepackMode,
-};
+use rustllm_core::{AlignmentPolicy, Engine, EngineConfig, KvCacheDtype, Model, RepackMode};
+#[cfg(unix)]
+use rustllm_core::{default_pack_path, write_pack_file};
 
 fn decode_logits(path: &str, repack: RepackMode, prompt: &[u32]) -> (Vec<f32>, u32, usize) {
     let model = Model::load_with_repack(path, AlignmentPolicy::Gguf, repack).expect("load model");

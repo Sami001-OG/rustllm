@@ -61,6 +61,7 @@ COMMON OPTIONS:
       --max-vram MB       Cap/assume usable GPU VRAM budget (MiB; planning or GPU backend)
       --gpu-layers MODE   auto (default), off, or N leading layers to pin on GPU
                           (requires a build with --features vulkan|cuda|metal)
+      --gpu-strict        Require a GPU backend; fail instead of CPU fallback
       --moe-cache-mb MB   MoE hot-expert cache budget (default 64 MiB; 0 = stream)
       --draft-model PATH  Draft model for lossless speculative decoding
       --draft-k MODE      Draft tokens per step: auto (default) or 1..8
@@ -146,6 +147,7 @@ struct Args {
     max_ram_mb: Option<u64>,
     max_vram_mb: Option<u64>,
     gpu_layers: GpuLayersMode,
+    gpu_strict: bool,
     auto_memory: bool,
     rope_layout: Option<RopeLayout>,
     moe_cache_mb: Option<u64>,
@@ -193,6 +195,7 @@ impl Default for Args {
             max_ram_mb: None,
             max_vram_mb: None,
             gpu_layers: GpuLayersMode::Auto,
+            gpu_strict: false,
             auto_memory: false,
             rope_layout: None,
             moe_cache_mb: None,
@@ -394,6 +397,10 @@ fn parse_args() -> Result<Option<Args>, String> {
                 a.gpu_layers = next_arg(&raw, &mut i, &cur)?.parse()?;
                 a.auto_memory = true;
             }
+            "--gpu-strict" => {
+                a.gpu_strict = true;
+                a.auto_memory = true;
+            }
             "--moe-cache-mb" => {
                 let mb: u64 = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --moe-cache-mb value (MiB)")?;
                 a.moe_cache_mb = Some(mb);
@@ -450,6 +457,9 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
         }
         i += 1;
+    }
+    if a.gpu_strict && a.gpu_layers == GpuLayersMode::Off {
+        return Err("--gpu-strict conflicts with --gpu-layers off".into());
     }
     if a.draft_model.is_some() && a.speculate_ngram {
         return Err("--draft-model and --speculate-ngram are mutually exclusive".into());
@@ -1139,7 +1149,28 @@ fn run_spec_draft<W: Write>(
 
 #[inline(never)]
 fn cmd_run(a: &Args) -> Result<(), String> {
-    let gpu_probe = gpu::probe_gpu();
+    let probe_res = if a.gpu_layers == GpuLayersMode::Off {
+        Ok(None)
+    } else {
+        gpu::probe_gpu()
+    };
+    let gpu_probe = match probe_res {
+        Ok(p) => p,
+        Err(reason) => {
+            if a.gpu_strict {
+                return Err(format!("--gpu-strict: no usable GPU backend ({reason})"));
+            }
+            eprintln!("GPU backend unavailable: {reason}; falling back to CPU backend");
+            None
+        }
+    };
+    if a.gpu_strict && gpu_probe.is_none() {
+        return Err(if gpu::gpu_feature_compiled() {
+            "--gpu-strict: no compatible GPU device/driver detected".into()
+        } else {
+            "--gpu-strict requires a binary built with --features cuda|metal|vulkan".into()
+        });
+    }
     let want_gpu = gpu_probe.is_some() && a.gpu_layers != GpuLayersMode::Off;
     let plan = if a.auto_memory || want_gpu {
         let mut budget = a.memory_budget();
@@ -1184,6 +1215,17 @@ fn cmd_run(a: &Args) -> Result<(), String> {
     } else {
         None
     };
+    if a.gpu_strict && active_gpu.is_none() {
+        return Err(
+            "--gpu-strict: planner could not pin any GPU layer (insufficient VRAM or 0 layers requested)"
+                .into(),
+        );
+    }
+    if gpu_probe.is_some() && want_gpu && active_gpu.is_none() {
+        eprintln!(
+            "GPU backend detected but no layers fit the planned VRAM budget; falling back to CPU backend"
+        );
+    }
     let repack = if a.no_repack {
         RepackMode::Off
     } else if let Some(p) = &plan {
@@ -1247,10 +1289,11 @@ fn cmd_run(a: &Args) -> Result<(), String> {
         active_gpu,
         pinned_layers,
         threads,
+        a.gpu_strict,
     )?;
     let mut draft_engine = if let Some(dm) = &draft_model {
         Some(
-            gpu::build_engine(dm, engine_cfg.clone(), None, 0, threads)
+            gpu::build_engine(dm, engine_cfg.clone(), None, 0, threads, false)
                 .map_err(|e| format!("draft engine: {e}"))?,
         )
     } else {
@@ -1584,7 +1627,28 @@ fn print_memory_plan(p: &MemoryPlan, model_path: &str) {
 #[inline(never)]
 fn cmd_plan(a: &Args) -> Result<(), String> {
     let model = a.model()?;
-    let gpu_probe = gpu::probe_gpu();
+    let probe_res = if a.gpu_layers == GpuLayersMode::Off {
+        Ok(None)
+    } else {
+        gpu::probe_gpu()
+    };
+    let gpu_probe = match probe_res {
+        Ok(p) => p,
+        Err(reason) => {
+            if a.gpu_strict {
+                return Err(format!("--gpu-strict: no usable GPU backend ({reason})"));
+            }
+            eprintln!("GPU backend unavailable: {reason}; falling back to CPU backend");
+            None
+        }
+    };
+    if a.gpu_strict && gpu_probe.is_none() {
+        return Err(if gpu::gpu_feature_compiled() {
+            "--gpu-strict: no compatible GPU device/driver detected".into()
+        } else {
+            "--gpu-strict requires a binary built with --features cuda|metal|vulkan".into()
+        });
+    }
     let mut budget = a.memory_budget();
     if let Some(probe) = &gpu_probe {
         if a.gpu_layers != GpuLayersMode::Off {
@@ -1603,6 +1667,12 @@ fn cmd_plan(a: &Args) -> Result<(), String> {
     } else {
         plan_model_path(model, a.alignment(), &budget).map_err(err_string)?
     };
+    if a.gpu_strict && plan.gpu_layers_pinned == 0 {
+        return Err(
+            "--gpu-strict: planner could not pin any GPU layer (insufficient VRAM or 0 layers requested)"
+                .into(),
+        );
+    }
     print_memory_plan(&plan, model);
     if let Some(probe) = &gpu_probe {
         println!(

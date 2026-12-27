@@ -1,17 +1,23 @@
 # rustllm
 
-A pure-Rust LLM inference engine built for resource-constrained ARM64 mobile
-devices (`aarch64-linux-android` / Linux ARM64), with portable/x86_64 SIMD
-packed kernels too. It reads GGUF v3 files directly from `memmap2`, runs
-hand-written NEON (`sdot` / `fmla`) kernels with portable scalar fallbacks,
-optionally repacks decode weights into cache-optimal 4-row interleaved blocks
-at load time (Q4_K/Q6_K/Q5_0 on AArch64; Q4_K with AVX2/AVX-512 kernels on
-x86_64), keeps all decode-time scratch in pre-allocated
+[![CI](https://github.com/Sami001-OG/rustllm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Sami001-OG/rustllm/actions/workflows/ci.yml)
+[![Release](https://github.com/Sami001-OG/rustllm/actions/workflows/release.yml/badge.svg)](https://github.com/Sami001-OG/rustllm/actions/workflows/release.yml)
+
+A universal pure-Rust LLM inference engine for **Linux, Windows, macOS (Apple
+Silicon), and Android** on ARM64 and x86_64 CPUs — with optional CUDA, Metal,
+and Vulkan GPU backends. It reads GGUF v3 files directly from `memmap2`, runs
+hand-written NEON (`sdot` / `fmla`) and x86_64 AVX2/AVX-512 kernels with
+portable scalar fallbacks, optionally repacks decode weights into cache-optimal
+4-row interleaved blocks at load time (Q4_K/Q6_K/Q5_0 on AArch64; Q4_K with
+AVX2/AVX-512 kernels on x86_64), keeps all decode-time scratch in pre-allocated
 buffers, supports Mixture-of-Experts models with a pre-allocated hot-expert
-cache and background mmap expert prefetch, optional feature-gated Vulkan/CUDA/Metal
-GPU backends with hybrid GPU/CPU layer offload, and ships as a single ~0.90 MB
-stripped binary (strictly <1 MB CPU-only default; all GPU backends and their
-dependencies are feature- and target-gated).
+cache and background mmap expert prefetch, 1.58-bit ternary weights
+(TQ1_0/TQ2_0), lossless speculative decoding (draft-model and zero-RAM n-gram),
+and optional feature-gated **Vulkan / CUDA / Metal** GPU backends with hybrid
+GPU/CPU layer offload. The default CPU-only binary is a single stripped
+~0.90 MB executable (strictly <1,000,000 bytes; target <=920 KB AArch64 /
+<=960 KB x86_64); every GPU backend and dependency is feature- and
+target-gated and absent from the default `cargo tree`.
 
 > **Status snapshot (honest):** on the development device (2× Cortex-A76 +
 > 6× Cortex-A55, Termux/Android), the latest alternating-order benchmark run
@@ -25,6 +31,103 @@ dependencies are feature- and target-gated).
 > [Measured results](#measured-results),
 > [`bench/results/benchmark_report.md`](bench/results/benchmark_report.md), and
 > [`GAPS.md`](GAPS.md) for the full audit / remaining-work register.
+
+## Pre-built binary quick install
+
+Tagged releases (`v*`) attach pre-built, stripped binaries for every platform
+plus `SHA256SUMS.txt` and a size table generated into the release body.
+
+**Linux / macOS / Termux (curl + tar):**
+
+```bash
+curl -L -O https://github.com/Sami001-OG/rustllm/releases/latest/download/rustllm-linux-x86_64-cpu.tar.gz
+tar -xzf rustllm-linux-x86_64-cpu.tar.gz
+./rustllm --help
+# Swap the asset name for your OS/backend:
+#   rustllm-linux-x86_64-{cuda,vulkan}.tar.gz
+#   rustllm-linux-aarch64-cpu.tar.gz
+#   rustllm-macos-aarch64-{cpu,metal}.tar.gz
+#   rustllm-android-aarch64-{cpu,vulkan}.tar.gz
+curl -L -O https://github.com/Sami001-OG/rustllm/releases/latest/download/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt --ignore-missing   # macOS: shasum -a 256 -c
+```
+
+**Windows (PowerShell):**
+
+```powershell
+Invoke-WebRequest -Uri 'https://github.com/Sami001-OG/rustllm/releases/latest/download/rustllm-windows-x86_64-cpu.zip' -OutFile rustllm.zip
+Expand-Archive rustllm.zip -DestinationPath .
+.\rustllm.exe --help
+# GPU variants: rustllm-windows-x86_64-cuda.zip / rustllm-windows-x86_64-vulkan.zip
+```
+
+Default CPU archives contain a single stripped binary strictly smaller than
+1,000,000 bytes. CUDA archives load the NVIDIA driver dynamically and need no
+CUDA Toolkit; Vulkan archives dynamically load the Vulkan loader/ICD; Metal
+archives use Apple Silicon unified memory. If a GPU/driver is unavailable the
+feature-gated binary logs one clear fallback line and runs on `CpuBackend`
+automatically; pass `--gpu-strict` to fail instead, or `--gpu-layers off` to
+force pure CPU without probing any GPU.
+
+## Universal Hardware Support Matrix
+
+**Status legend:** **(a) locally verified on silicon** = executed on real local
+hardware (the AArch64 Android/Termux phone, or the earlier native x86_64 Linux
+host where noted); **(b) CI-verified** = GitHub Actions hosted runners (the
+workflows in `.github/workflows/` are committed and locally YAML/shell/release-
+body validated, but have not executed on GitHub until the first push — the
+badges at the top reflect actual runs); **(c) pending real GPU silicon
+benchmark** = no NVIDIA/Apple/real Vulkan GPU hardware was available locally
+and hosted CI runners have no physical GPU, so `gpu_parity --ignored` and
+throughput benchmarks must be run on real GPU machines.
+
+| OS / target | CPU / GPU backend | Release binary variant | Honest verification status |
+|---|---|---|---|
+| Linux x86_64 | CPU (AVX2 / AVX-512 raw + packed kernels, scalar fallback) | `rustllm-linux-x86_64-cpu.tar.gz` | Locally verified on native x86_64 Linux silicon in the earlier x86_64 verification pass (pre-Phase-4 build; see `GAPS.md`); current Phase 7 build cross-compiled/clippy-checked locally (`x86_64-unknown-linux-musl`, **809,896 bytes**). CI job `linux-x86_64` runs clippy, release tests, GPU-tree isolation, `<1,000,000` size guard and headless Vulkan/CUDA checks on first push. |
+| Linux x86_64 | Vulkan (AMD / Intel / NVIDIA) | `rustllm-linux-x86_64-vulkan.tar.gz` | Compile-checked locally; headless naga/SPIR-V + fallback tests run in CI. **Pending real Vulkan GPU silicon** parity (`gpu_parity --ignored`) and benchmark. |
+| Linux x86_64 | CUDA (NVIDIA, dynamic driver, embedded PTX) | `rustllm-linux-x86_64-cuda.tar.gz` | Compile/clippy clean locally for `x86_64-unknown-linux-musl`; PTX structural + clang NVPTX recompile tests pass; clean no-driver error test. **Pending real NVIDIA GPU silicon** parity and benchmark. |
+| Linux ARM64 (glibc) | CPU (NEON / dotprod / i8mm dispatch) | `rustllm-linux-aarch64-cpu.tar.gz` | Architecture/kernels locally verified on AArch64 Android/Termux silicon (current CPU binary **900,344 bytes**); glibc ARM64 cross-build + `<1,000,000` guard in release CI (awaiting first run). |
+| Android ARM64 (Termux/NDK) | CPU (NEON / dotprod / i8mm dispatch) | `rustllm-android-aarch64-cpu.tar.gz` | Locally verified on this AArch64 phone with the current Phase 7 build (**900,344 bytes**). CI job `android-aarch64` cross-compiles with the NDK, checks zero GPU deps in `cargo tree`, enforces `<1,000,000` bytes, and builds the Vulkan variant on first push. |
+| Android ARM64 | Vulkan (Mali / Adreno / other vendor ICD) | `rustllm-android-aarch64-vulkan.tar.gz` | Executed locally on this AArch64 phone via Mesa **lavapipe/llvmpipe software Vulkan** (not a mobile GPU): 14 SPIR-V entries, quantized GEMM/vector/FlashAttention parity, CLI greedy parity and synthetic hybrid `gpu_parity` pass. **Pending real mobile GPU silicon** parity/benchmark. |
+| macOS ARM64 (Apple Silicon) | CPU (NEON / dotprod / i8mm dispatch) | `rustllm-macos-aarch64-cpu.tar.gz` | Cross-compiled and `cargo clippy --workspace --all-targets` clean locally for `aarch64-apple-darwin` (build-std); native CI job `macos-aarch64` runs ARM64 release tests + `<1,000,000` size guard on first push. Exact native byte size will be printed by CI/release. |
+| macOS ARM64 (Apple Silicon) | Metal (Apple GPU, `MTLStorageModeShared` unified memory) | `rustllm-macos-aarch64-metal.tar.gz` | Compile/clippy clean locally (cross-target); MSL entry-point/binding structural tests pass; Apple `xcrun -sdk macosx metal -Wall -Werror` validation of every shader (incl. `simdgroup.metal`) and Metal feature tests run in CI `macos-aarch64` on first push. **Pending real Apple GPU silicon** parity (`gpu_parity --ignored`) and benchmark. |
+| Windows x86_64 | CPU (AVX2 / AVX-512 raw + packed kernels, scalar fallback) | `rustllm-windows-x86_64-cpu.zip` | `cargo check --workspace --all-targets` clean locally for `x86_64-pc-windows-msvc` (build-std); native CI job `windows-x86_64` runs release tests + `<1,000,000` PE size guard (MSVC `/OPT:REF,/OPT:ICF`, no unwind-table disable because Windows requires unwind tables) on first push. |
+| Windows x86_64 | CUDA (NVIDIA, dynamic `nvcuda.dll`) | `rustllm-windows-x86_64-cuda.zip` | Cross-compile check clean locally (`x86_64-pc-windows-msvc`); headless PTX + graceful no-driver fallback tests run in Windows CI. **Pending real NVIDIA GPU silicon** parity/benchmark. |
+| Windows x86_64 | Vulkan (AMD / Intel / NVIDIA) | `rustllm-windows-x86_64-vulkan.zip` | Cross-compile check clean locally (`x86_64-pc-windows-msvc`); headless naga/SPIR-V + graceful fallback tests run in Windows CI. **Pending real Vulkan GPU silicon** parity/benchmark. |
+| Linux / Android / Windows / macOS | Any GPU backend without hardware (software Vulkan lavapipe on local phone) | `cargo build --release -p rustllm-cli --features vulkan` | Locally executed on real AArch64 CPU silicon with Mesa lavapipe: `gpu_parity` synthetic GGUF (dense F32 + Q8_0 embedding + F16 KV + hybrid 1-of-2 layer split) cosine **1.0000000**, max_abs **0.000002**; Qwen2.5-0.5B 8-token greedy output byte-identical CPU vs GPU for both F16 and Q8_0 KV; missing-driver fallback logs one line and exits 0, `--gpu-strict` exits 2, `--gpu-layers off` emits no GPU probe. |
+| All targets (mobile bindings) | UniFFI Kotlin + Swift | `rustllm-mobile-bindings.zip` | Bindings generated/built on-device (Android AArch64) in earlier passes; archive job in release workflow (CI/release packaging pending first run). Native app integration remains a consumer step. |
+
+### Latest results snapshot (Phases 4–7)
+
+- **Speculative decoding (AArch64 phone, Qwen2.5-0.5B Q4_K_M):** zero-RAM
+  n-gram repetition decode reached median **1.92×** wall-clock speedup (29.95
+  vs 15.6 tok/s, 40/40 accepted, 6.00× target-step reduction, byte-identical
+  greedy output, ~396 MiB VmHWM). Draft-model mode is mathematically lossless
+  and gives 3.00×–6.00× target-step reduction but is wall-clock slower on this
+  ARM64 phone (Qwen self-draft 4.5 vs 13.3 tok/s; SmolLM2-360M+135M draft
+  5.3–5.6 vs 16.8–17.2 tok/s) because K-token verification still uses
+  per-token compute on ARM64; x86_64 raw 4-token kernels were added but need a
+  native rerun (`bench/results/speculative.*`). `zero_alloc`,
+  `moe_zero_alloc`, and `speculative_zero_alloc` remain **0 heap allocations**.
+- **x86_64 MoE (OLMoE-1B-7B Q4_K_M, 2 vCPU Xeon 2.0 GHz, 2 threads, `--no-repack`, repeat=3):**
+  llama.cpp v1.2.0 ran 368.9/362.5 ms TTFT, 17.32/17.63 prefill tok/s,
+  12.47/12.68 decode tok/s at 7091.6/7091.7 MiB peak RSS; rustllm ran
+  3496.4 ms TTFT / 1.43 prefill / 1.99 decode tok/s / 2449.1 MiB with cache 0
+  MiB, and 2385.4 ms TTFT / 2.10 prefill / 1.43 decode tok/s / 2512.2 MiB with
+  the 64 MiB hot cache (cap 16, 220 hits / 5140 misses / 115 evictions).
+  Honest caveat: rustllm uses ~2.8× less peak RSS but was ~6–9× slower on
+  decode in that pre-Phase-4-kernel benchmark; the newer raw AVX2/AVX-512F+BW
+  MoE kernels await a native x86_64 benchmark rerun (`bench/results/olmoe_*`).
+- **Binary sizes (current Phase 7 build):** AArch64 Android/Termux default
+  stripped **900,344 bytes**; `x86_64-unknown-linux-musl` cross build
+  **809,896 bytes** — both strictly <1,000,000 and within the <=920 KB / <=960 KB
+  targets. Default `cargo tree -p rustllm-cli` contains zero GPU crates.
+  Linux x86_64, macOS arm64, Windows x86_64, and Android arm64 release sizes
+  are printed and guarded (`<1,000,000` bytes) by CI/release workflows.
+- **GPU status:** Vulkan is runtime-verified via Mesa lavapipe (software
+  Vulkan) on the phone; CUDA and Metal are compile/PTX/MSL-validated with
+  hardware-gated `gpu_parity` tests and graceful fallback. Real NVIDIA, Apple,
+  and mobile/desktop Vulkan GPU benchmarks remain pending (see `GAPS.md`).
 
 ## Workspace
 
@@ -90,10 +193,13 @@ cargo build --release
 #   cargo build --release -p rustllm-cli --features cuda     (Linux/Windows x86_64/ARM64)
 #   cargo build --release -p rustllm-cli --features metal    (macOS/iOS Apple Silicon)
 # With a GPU feature compiled in, --gpu-layers auto (default) pins 0..N leading
-# layers + KV mirror on the GPU and runs remaining layers on CPU SIMD:
+# layers + F16-precision KV mirror on the GPU and runs remaining layers on CPU
+# SIMD. Missing GPU/driver logs one clear reason and falls back to CPU
+# automatically; --gpu-strict errors instead; --gpu-layers off skips probing.
 ./target/release/rustllm plan -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --gpu-layers auto
 ./target/release/rustllm run -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --gpu-layers 1 -p "..." -n 32 --stats
-./target/release/rustllm run -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --gpu-layers off -p "..."  # force CPU
+./target/release/rustllm run -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --gpu-layers 1 --gpu-strict -p "..." -n 32  # require GPU
+./target/release/rustllm run -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --gpu-layers off -p "..."  # force pure CPU
 # Memory layout before running (live RAM, safety headroom, repack/KV/context/GPU/MoE plan):
 ./target/release/rustllm plan -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 ./target/release/rustllm plan -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --max-ram 600 --max-vram 2048 --gpu-layers auto
@@ -124,8 +230,11 @@ cargo build --release
 
 Release profile: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
 `strip = true`, `panic = "abort"` (workspace `Cargo.toml`); `.cargo/config.toml`
-also disables unwind tables and drops the build ID for Android/Linux targets
-to help keep the default stripped CPU binary < 1,000,000 bytes.
+also disables unwind tables on Linux/Android/macOS, drops the build ID on
+Linux/Android, and enables MSVC `/OPT:REF` + `/OPT:ICF` on Windows (Windows
+targets require unwind tables, so that flag is intentionally not disabled
+there). This keeps the default stripped CPU binary strictly <1,000,000 bytes
+on every platform.
 
 ## Implementation summary by phase
 
@@ -356,8 +465,10 @@ to help keep the default stripped CPU binary < 1,000,000 bytes.
     `attention.wgsl`) to SPIR-V with zero C/C++ toolchain. Compute kernels
     implement dequant-GEMV/batched GEMM for F32, Q4_K, Q6_K, Q8_0, TQ1_0 and
     TQ2_0, fused RMSNorm, RoPE (adjacent/NeoX), SwiGLU, Softmax, residual,
-    axpy, dot, and online-softmax tiled FlashAttention over a GPU-resident F32
-    KV mirror per pinned layer.
+    axpy, dot, and online-softmax tiled FlashAttention over a GPU-resident
+    KV mirror per pinned layer (F16-rounded to match the engine's default F16
+    KV cache precision; `--kv-cache q8_0` routes pinned-layer attention to the
+    CPU Q8_0 path for exact parity while keeping matmuls on the GPU).
   - **`crates/gpu-cuda`** (`--features cuda`, Linux/Windows x86_64/ARM64):
     `cudarc` 0.19.10 with `dynamic-loading` (only an NVIDIA driver is required;
     no CUDA Toolkit/runtime link) loads embedded PTX compiled offline from
@@ -403,6 +514,114 @@ to help keep the default stripped CPU binary < 1,000,000 bytes.
   Honest caveat: no NVIDIA/Apple/real GPU hardware was available locally, so
   real CUDA/Metal runtime execution and hardware performance benchmarks remain
   to be run on target machines (see `GAPS.md`).
+
+### Upgrade Phases 6–7 — Cross-platform CI, pre-built releases & hardware-readiness hardening
+- **GitHub Actions CI (`.github/workflows/ci.yml`)** on `push` to `main`,
+  `pull_request`, and `workflow_dispatch` with four jobs using
+  `actions/checkout@v4`, `dtolnay/rust-toolchain@stable`, and
+  `Swatinem/rust-cache@v2`:
+  - `linux-x86_64` (`ubuntu-latest`): `cargo clippy --workspace --all-targets
+    -- -D warnings`, `cargo test --workspace --release` (AVX2/AVX-512 raw +
+    packed kernels, MoE, speculative, zero-alloc suites), default CPU build +
+    zero-GPU `cargo tree` isolation + strict `<1,000,000` byte guard, then
+    headless `--features vulkan` and `--features cuda` tests/builds with
+    synthetic-GGUF `plan` + graceful no-GPU fallback checks.
+  - `windows-x86_64` (`windows-latest`): release workspace tests, default
+    `rustllm.exe` build + tree isolation + `<1,000,000` byte guard, headless
+    Vulkan and CUDA feature tests + synthetic `plan`/`off` fallback checks.
+  - `macos-aarch64` (`macos-latest`, Apple Silicon): release workspace tests
+    (native ARM64 NEON/dotprod), default build + tree isolation +
+    `<1,000,000` byte guard (ad-hoc `codesign`), Metal feature tests/build,
+    and `xcrun -sdk macosx metal -std=metal2.0|2.3 -Wall -Werror -c` over every
+    committed `.metal` shader including `simdgroup.metal` (zero warnings treated
+    as failure).
+  - `android-aarch64` (`ubuntu-latest`): NDK clang cross-compile of the
+    default CPU binary for `aarch64-linux-android` with zero-GPU tree check +
+    `<1,000,000` byte guard, plus `--features vulkan` cross-build.
+- **Automated releases (`.github/workflows/release.yml`)** on `v*` tags and
+  `workflow_dispatch` (`permissions: contents: write`): builds/strips/archives
+  all **12** pre-built artifacts — `rustllm-linux-x86_64-{cpu,cuda,vulkan}.tar.gz`,
+  `rustllm-linux-aarch64-cpu.tar.gz`,
+  `rustllm-windows-x86_64-{cpu,cuda,vulkan}.zip`,
+  `rustllm-macos-aarch64-{cpu,metal}.tar.gz`,
+  `rustllm-android-aarch64-{cpu,vulkan}.tar.gz`, and
+  `rustllm-mobile-bindings.zip` (Kotlin + Swift UniFFI) — generates
+  `SHA256SUMS.txt`, writes a release body with a per-artifact binary/archive
+  size table + curl/tar and PowerShell quick-start commands, and publishes via
+  `softprops/action-gh-release@v2`. macOS archives are ad-hoc signed after
+  stripping so Apple Silicon executes them. Default CPU variants are guarded
+  `<1,000,000` bytes at build time.
+- **Runtime GPU hardening**: GPU probe APIs now return typed errors
+  (`probe_device_memory`) instead of `Option`; CUDA pre-flights dynamic
+  `cuda`/`nvcuda` driver library candidates with `libloading` before `cudarc`
+  so a missing NVIDIA driver returns a clean `CoreError` instead of hitting
+  `cudarc`'s internal panic; CLI logs one clear fallback line and runs
+  `CpuBackend` automatically. New `--gpu-strict` conflicts with
+  `--gpu-layers off` and exits non-zero on any missing GPU/driver/planner
+  pin failure; `--gpu-layers off` skips GPU probing entirely. Default and
+  Vulkan binaries show only `libdl/libm/libc` in `readelf -d` (no
+  `libvulkan`/`libcuda` link dependency). Hybrid GPU attention uses an
+  F16-rounded KV mirror matching the engine's default F16 KV cache for strict
+  parity, while `--kv-cache q8_0` routes pinned-layer attention to CPU Q8_0
+  for exact Q8 K reconstruction and keeps matmuls on GPU. Metal `copy_kv` now
+  writes `[layer][kv_head][pos][dim]` matching `attention.metal` for GQA
+  `n_head_kv > 1` (previously a contiguous `[layer][pos][kv_head][dim]` copy
+  would have mismatched the generated MSL attention kernel). `.cargo/config.toml`
+  disables unwind tables on Linux/Android/macOS (Windows requires them), adds
+  MSVC `/OPT:REF` + `/OPT:ICF`, and builds were cross-checked for Linux/Android
+  AArch64, `x86_64-unknown-linux-musl`, `aarch64-apple-darwin`, and
+  `x86_64-pc-windows-msvc` (default, CUDA, Vulkan, all-targets).
+- **Headless shader/PTX/MSL validation & parity harness**:
+  - Vulkan: `wgsl_entry_points_and_bindings_match_host_layout` validates every
+    WGSL module through `naga` + SPIR-V emission, asserts all 14 compute entry
+    names match host pipelines and that storage-buffer bindings match the
+    8-binding host descriptor layout (`0,1,2,7` matmul/ops; `0,1,2,3,7`
+    attention).
+  - CUDA: PTX structural test verifies `.version`/`.target sm_70`/
+    `.address_size 64`, exactly the 15 host `REQUIRED_ENTRIES` with balanced
+    braces and non-empty `ret;` bodies, DP4A/warp-shuffle presence, plus clang
+    NVPTX recompilation; `cuda_driver_init_is_graceful_without_gpu` asserts
+    missing-driver init returns a typed `CoreError` rather than panicking.
+  - Metal: host/MSL entry-point and buffer-binding validation (`0,1,2,7` +
+    `_mslBufferSizes` binding 20; attention `0,1,2,3,7` + 20), balanced
+    delimiters, `simdgroup.metal` (with `<metal_simdgroup_matrix>` and
+    `metal2.3` CI compile).
+  - `tests/gpu_parity.rs` in every GPU crate: `#[ignore]` integration test
+    builds a deterministic synthetic 2-layer dense Llama GGUF in memory (F32
+    transformer blocks, quantized Q8_0 token embedding, F16 KV cache) and runs
+    a forward pass with `GpuBackend` pinned to layer 0 only (hybrid GPU/CPU
+    split), asserting cosine >= 0.9999 and max_abs < 1e-4 vs CPU scalar. The
+    Vulkan test was executed locally on lavapipe (release): cosine
+    **1.0000000**, max_abs **0.000002**. Run on real hardware with
+    `cargo test -p rustllm-gpu-{vulkan,cuda,metal} --features <backend> --test
+    gpu_parity -- --ignored --nocapture`.
+- **Synthetic CI fixture**: `scripts/make_synthetic_gguf.py` writes a tiny
+  deterministic GGUF v3 model (no downloads) used by headless CI `plan`/fallback
+  checks.
+- **Local verification for this phase** (AArch64 phone + cross-target checks):
+  default workspace **100 tests pass** in `cargo test --workspace --release`;
+  zero-alloc tests (`zero_alloc`, `moe_zero_alloc`, `speculative_zero_alloc`)
+  pass; Vulkan feature suite **4 lib tests pass** on lavapipe plus ignored
+  `gpu_parity` passes; `cargo clippy --workspace --all-targets -- -D warnings`
+  clean for host default, `--features vulkan`, `x86_64-unknown-linux-musl
+  --features cuda`, `aarch64-apple-darwin` workspace + `--features metal`;
+  `x86_64-pc-windows-msvc` workspace/all-targets + CUDA/Vulkan cross checks
+  clean; CLI fallback verified with forced missing ICD (one-line reason, exit
+  0; `--gpu-strict` exit 2; `--gpu-layers off` zero stderr), lavapipe
+  `plan --gpu-layers auto` pins 2/2 synthetic layers, and Qwen2.5-0.5B
+  8-token greedy output matches CPU byte-for-byte with `--gpu-layers 1
+  --gpu-strict` for both F16 and Q8_0 KV. Default stripped CPU sizes:
+  **AArch64 900,344 bytes**, **x86_64-unknown-linux-musl 809,896 bytes**;
+  default `cargo tree -p rustllm-cli` contains zero GPU crates. Workflows were
+  YAML-validated (`PyYAML 6.0.5`), all bash `run` blocks checked with `bash -n`,
+  PowerShell blocks balance-checked, and the release job's SHA256SUMS +
+  `RELEASE_BODY.md` generation dry-run with 12 mock artifacts (12 table rows,
+  12 checksum entries).
+- **Honest audit trail**: GitHub Actions workflows have **not yet run on
+  GitHub** at commit time (push required — badges above show actual status);
+  Windows/macOS native binary sizes and `xcrun metal` compile results are
+  produced by CI on first push; CUDA/Metal/real Vulkan GPU runtime parity and
+  throughput benchmarks remain **pending real GPU silicon** (see `GAPS.md`).
 
 ### Phase 1 — Zero-copy GGUF v3 loader (`core::gguf`, `core::config`, `core::model`)
 - Bounds-checked GGUF v3 parser over `memmap2`; metadata KVs are validated and
@@ -735,21 +954,29 @@ forced rejection, rollback and stochastic sampling), `moe_zero_alloc` with
 and conditional real-model greedy parity on Qwen2.5-0.5B and transient
 SmolLM2-135M. GPU coverage adds: default-build structural shader/PTX validation
 for all three GPU crates (including clang NVPTX recompilation of CUDA source),
-Vulkan runtime parity tests executed on lavapipe (SPIR-V + quant/vector/
-FlashAttention parity), and compile-checked CUDA/Metal parity tests. On this
-AArch64 phone **99 tests pass** in `cargo test --workspace --release`
-(plus 3 Vulkan feature runtime tests executed with lavapipe), clippy is clean
-for host, x86_64-linux-musl, and aarch64-apple-darwin default workspaces and for
-compiled-in GPU features, and the default stripped CPU binary is
-**899,704 bytes** (< 1,000,000). The x86_64-unknown-linux-musl cross
-build (with `-Z build-std=std -Z build-std-features=panic-unwind`) is
-**809,480 bytes** (< 1,000,000). Real-model speculative benchmarks and
-exact parity checks are recorded in `bench/results/speculative.md` / `.json`;
-GPU verification details are in `bench/results/gpu_backends.md`. Earlier
-native x86_64 Linux verification (85 tests, 939,760-byte binary before Phase 4
-additions, real OLMoE parity/benchmark) remains under `bench/results/olmoe_*`;
-see `GAPS.md` for the honest x86 runtime/benchmark status of the new raw
-kernels.
+Vulkan WGSL entry-point + binding-layout validation (14 entries vs host
+pipelines), CUDA PTX header/brace/entry-point validation and graceful
+no-driver `CudaDevice::new` typed-error test, Metal MSL entry-point/buffer-
+binding tests, and an ignored `gpu_parity` integration test in each GPU crate
+(synthetic GGUF dense F32 + Q8_0 embedding + F16 KV cache + hybrid 1-of-2 GPU
+layer split, asserting cosine >= 0.9999 and max_abs < 1e-4 vs CPU scalar).
+Vulkan runtime/feature tests pass on lavapipe (SPIR-V + quant/vector/
+FlashAttention parity; `gpu_parity` cosine **1.0000000**, max_abs **0.000002**),
+while CUDA/Metal ignored parity tests compile and skip without hardware. On
+this AArch64 phone **100 tests pass** in `cargo test --workspace --release`
+(plus **4 Vulkan feature lib tests** + ignored `gpu_parity` on lavapipe);
+clippy is clean for host, x86_64-linux-musl, aarch64-apple-darwin, and
+x86_64-pc-windows-msvc cross checks and for compiled-in GPU features. Default
+stripped CPU binary sizes are **900,344 bytes** (AArch64 Android/Termux) and
+**809,896 bytes** (`x86_64-unknown-linux-musl` with `-Z build-std=std
+-Z build-std-features=panic-unwind`), both <1,000,000 and within target
+thresholds. Real-model speculative benchmarks and exact parity checks are
+recorded in `bench/results/speculative.md` / `.json`; GPU verification details
+are in `bench/results/gpu_backends.md`; CI/release workflows and their local
+validation are logged in `GAPS.md`. Earlier native x86_64 Linux verification
+(85 tests, 939,760-byte binary before Phase 4 additions, real OLMoE
+parity/benchmark) remains under `bench/results/olmoe_*`; see `GAPS.md` for the
+honest x86 runtime/benchmark status of the new raw kernels.
 
 ## Supported models / limitations
 
@@ -783,11 +1010,15 @@ and open gaps with next steps). Highlights:
   `metal` (objc2-metal + MSL, unified memory) execute layers `0..gpu_layers`
   on the GPU while remaining layers run on CPU SIMD. GPU kernels natively
   cover F32, Q4_K, Q6_K, Q8_0, TQ1_0 and TQ2_0; other weight formats and
-  unsupported ops fall back losslessly to the CPU path. Vulkan is runtime
-  verified on lavapipe software Vulkan; CUDA and Metal are compile/clippy
-  checked on their target triples with PTX/MSL validation and hardware-gated
-  parity tests (not executed on real NVIDIA/Apple GPUs here). See
-  `bench/results/gpu_backends.md`.
+  unsupported ops fall back losslessly to the CPU path. Missing drivers/devices
+  fail dynamically (no linker dependency on libcuda/libvulkan), log a single
+  fallback reason, and run on CPU unless `--gpu-strict` is passed; `--gpu-layers
+  off` forces pure CPU without probing. The GPU KV mirror matches F16 KV
+  precision; `--kv-cache q8_0` keeps pinned-layer attention on the CPU Q8_0
+  path for exact parity. Vulkan is runtime verified on lavapipe software
+  Vulkan; CUDA and Metal are compile/clippy/PTX/MSL validated with
+  hardware-gated `gpu_parity` tests (not executed on real NVIDIA/Apple GPUs
+  here). See `bench/results/gpu_backends.md` and `GAPS.md`.
 - GGUF v3 only. Runnable weight types: F32, F16, Q4_0, Q4_1, Q5_0, Q5_1,
   Q8_0, Q4_K, Q5_K, Q6_K, TQ1_0, TQ2_0, Q2_K, Q3_K, IQ4_XS, BF16, Q8_K.
   Q2_K/Q3_K/IQ4_XS/BF16/Q8_K execute through a sequential dequantize-row +
@@ -838,9 +1069,11 @@ and open gaps with next steps). Highlights:
   grammar constraints are not implemented. Chat templates are built-in
   ChatML/Llama-3 formatting (no Jinja evaluator).
 - Upgrade Phase 1 memory probes for Windows (`GlobalMemoryStatusEx`) and macOS
-  (`sysctl`/`vm_stat`) are implemented behind `cfg` but only the Linux/Android
-  `/proc/meminfo` path has been executed on real hardware here; GPU layer
-  pinning in `rustllm plan` is a projection until the GPU backend crates land.
+  (`sysctl`/`vm_stat`) are implemented behind `cfg`, compile-checked for their
+  targets, and guarded by CI; only the Linux/Android `/proc/meminfo` path has
+  been executed on real hardware locally. GPU layer pinning in `rustllm plan`
+  is implemented with the Phase 5 backends and locally verified via lavapipe;
+  real GPU hardware verification remains pending.
 - `tools/llama_dump.cpp` (intermediate tensor dumper via ggml eval callback) is
   included for debugging parity layer by layer.
 

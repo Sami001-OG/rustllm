@@ -34,22 +34,43 @@ pub struct GpuProbe {
     pub memory: GpuMemoryInfo,
 }
 
-/// Probe compiled-in GPU backends (first working device wins). Returns None in
-/// CPU-only builds or when no GPU backend/driver is available.
-pub fn probe_gpu() -> Option<GpuProbe> {
+/// Whether this binary was compiled with at least one GPU backend feature.
+pub fn gpu_feature_compiled() -> bool {
+    cfg!(any(feature = "cuda", feature = "metal", feature = "vulkan"))
+}
+
+/// Probe compiled-in GPU backends (first working device wins). Returns
+/// `Ok(None)` for CPU-only builds and `Err(reason)` when GPU features are
+/// compiled in but no compatible GPU/driver is usable, so callers can log a
+/// clear one-line fallback reason or enforce a strict GPU requirement.
+#[cfg(not(any(feature = "cuda", feature = "metal", feature = "vulkan")))]
+pub fn probe_gpu() -> Result<Option<GpuProbe>, String> {
+    Ok(None)
+}
+
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+pub fn probe_gpu() -> Result<Option<GpuProbe>, String> {
+    let mut reasons: Vec<String> = Vec::new();
     #[cfg(feature = "metal")]
-    if let Some(memory) = rustllm_gpu_metal::query_device_memory() {
-        return Some(GpuProbe { kind: GpuKind::Metal, memory });
+    match rustllm_gpu_metal::probe_device_memory() {
+        Ok(memory) => return Ok(Some(GpuProbe { kind: GpuKind::Metal, memory })),
+        Err(e) => reasons.push(format!("metal: {e}")),
     }
     #[cfg(feature = "cuda")]
-    if let Some(memory) = rustllm_gpu_cuda::query_device_memory() {
-        return Some(GpuProbe { kind: GpuKind::Cuda, memory });
+    match rustllm_gpu_cuda::probe_device_memory() {
+        Ok(memory) => return Ok(Some(GpuProbe { kind: GpuKind::Cuda, memory })),
+        Err(e) => reasons.push(format!("cuda: {e}")),
     }
     #[cfg(feature = "vulkan")]
-    if let Some(memory) = rustllm_gpu_vulkan::query_device_memory() {
-        return Some(GpuProbe { kind: GpuKind::Vulkan, memory });
+    match rustllm_gpu_vulkan::probe_device_memory() {
+        Ok(memory) => return Ok(Some(GpuProbe { kind: GpuKind::Vulkan, memory })),
+        Err(e) => reasons.push(format!("vulkan: {e}")),
     }
-    None
+    if reasons.is_empty() {
+        Ok(None)
+    } else {
+        Err(reasons.join("; "))
+    }
 }
 
 #[cfg(not(any(feature = "cuda", feature = "metal", feature = "vulkan")))]
@@ -59,6 +80,7 @@ pub fn build_engine<'m>(
     _gpu: Option<GpuKind>,
     _pinned: usize,
     _threads: usize,
+    _strict: bool,
 ) -> Result<Engine<'m, CliBackend>, String> {
     Engine::new(model, cfg).map_err(|e| e.to_string())
 }
@@ -371,37 +393,66 @@ fn cpu_backend(cfg: &EngineConfig) -> Result<CpuBackend, String> {
 }
 
 #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+fn cpu_engine<'m>(
+    model: &'m Model,
+    cfg: EngineConfig,
+) -> Result<Engine<'m, CliBackend>, String> {
+    let backend = ActiveBackend::Cpu(cpu_backend(&cfg)?);
+    Engine::new_with_backend(model, cfg, backend).map_err(|e| e.to_string())
+}
+
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 pub fn build_engine<'m>(
     model: &'m Model,
     cfg: EngineConfig,
     gpu: Option<GpuKind>,
     pinned: usize,
     threads: usize,
+    strict: bool,
 ) -> Result<Engine<'m, CliBackend>, String> {
     if let Some(kind) = gpu {
         if pinned > 0 {
-            let backend = match kind {
-                #[cfg(feature = "cuda")]
-                GpuKind::Cuda => ActiveBackend::Cuda(
-                    rustllm_gpu_cuda::new_backend(Some(pinned), threads)
-                        .map_err(|e| e.to_string())?,
-                ),
-                #[cfg(feature = "metal")]
-                GpuKind::Metal => ActiveBackend::Metal(
-                    rustllm_gpu_metal::new_backend(Some(pinned), threads)
-                        .map_err(|e| e.to_string())?,
-                ),
-                #[cfg(feature = "vulkan")]
-                GpuKind::Vulkan => ActiveBackend::Vulkan(
-                    rustllm_gpu_vulkan::new_backend(Some(pinned), threads)
-                        .map_err(|e| e.to_string())?,
-                ),
-                #[allow(unreachable_patterns)]
-                _ => return Err("requested GPU backend is not compiled in".into()),
-            };
-            return Engine::new_with_backend(model, cfg, backend).map_err(|e| e.to_string());
+            let created: Result<ActiveBackend, String> = (|| {
+                match kind {
+                    #[cfg(feature = "cuda")]
+                    GpuKind::Cuda => Ok(ActiveBackend::Cuda(
+                        rustllm_gpu_cuda::new_backend(Some(pinned), threads)
+                            .map_err(|e| e.to_string())?,
+                    )),
+                    #[cfg(feature = "metal")]
+                    GpuKind::Metal => Ok(ActiveBackend::Metal(
+                        rustllm_gpu_metal::new_backend(Some(pinned), threads)
+                            .map_err(|e| e.to_string())?,
+                    )),
+                    #[cfg(feature = "vulkan")]
+                    GpuKind::Vulkan => Ok(ActiveBackend::Vulkan(
+                        rustllm_gpu_vulkan::new_backend(Some(pinned), threads)
+                            .map_err(|e| e.to_string())?,
+                    )),
+                    #[allow(unreachable_patterns)]
+                    _ => Err("requested GPU backend is not compiled in".into()),
+                }
+            })();
+            match created {
+                Ok(backend) => match Engine::new_with_backend(model, cfg.clone(), backend) {
+                    Ok(engine) => return Ok(engine),
+                    Err(e) => {
+                        if strict {
+                            return Err(format!("--gpu-strict: GPU initialization failed: {e}"));
+                        }
+                        eprintln!(
+                            "GPU initialization failed: {e}; falling back to CPU backend"
+                        );
+                    }
+                },
+                Err(e) => {
+                    if strict {
+                        return Err(format!("--gpu-strict: GPU initialization failed: {e}"));
+                    }
+                    eprintln!("GPU initialization failed: {e}; falling back to CPU backend");
+                }
+            }
         }
     }
-    let backend = ActiveBackend::Cpu(cpu_backend(&cfg)?);
-    Engine::new_with_backend(model, cfg, backend).map_err(|e| e.to_string())
+    cpu_engine(model, cfg)
 }

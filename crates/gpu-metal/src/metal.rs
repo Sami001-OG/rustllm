@@ -12,7 +12,7 @@ use objc2_metal::{
 };
 use rustllm_core::budget::GpuMemoryInfo;
 use rustllm_core::{CoreError, GpuBackend, GpuDevice, ModelConfig};
-use rustllm_kernels::quant::TensorType;
+use rustllm_kernels::quant::{f16_to_f32, f32_to_f16, TensorType};
 use rustllm_kernels::{KernelBackend, RopeLayout};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -719,6 +719,8 @@ let bufs = [
         if layer >= st.kv_layers {
             return Err(err("copy_kv layer not pinned on GPU"));
         }
+        let hd = cfg.head_dim;
+        let n_kv = cfg.n_head_kv;
         let kvd = cfg.kv_dim;
         let len = n_tokens * kvd;
         if k.len() < len || v.len() < len {
@@ -727,12 +729,22 @@ let bufs = [
         if start_pos + n_tokens > st.kv_max_seq {
             return Err(err("copy_kv exceeds planned GPU KV capacity"));
         }
-        let off = (layer * st.kv_max_seq + start_pos) * kvd;
         let kptr = st.k_buf.contents_ptr() as *mut f32;
         let vptr = st.v_buf.contents_ptr() as *mut f32;
-        unsafe {
-            std::ptr::copy_nonoverlapping(k.as_ptr(), kptr.add(off), len);
-            std::ptr::copy_nonoverlapping(v.as_ptr(), vptr.add(off), len);
+        // Mirror attention.metal's `[layer][kv_head][pos][dim]` layout and
+        // round through F16 to match the engine's default F16 KV precision.
+        for t in 0..n_tokens {
+            let pos = start_pos + t;
+            for h in 0..n_kv {
+                let src = t * kvd + h * hd;
+                let dst = ((layer * n_kv + h) * st.kv_max_seq + pos) * hd;
+                for j in 0..hd {
+                    unsafe {
+                        *kptr.add(dst + j) = f16_to_f32(f32_to_f16(k[src + j]));
+                        *vptr.add(dst + j) = f16_to_f32(f32_to_f16(v[src + j]));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -807,8 +819,14 @@ let bufs = [
     fn truncate_kv(&self, _new_len: usize) {}
 }
 
+/// Probe the default Metal device or return a typed error for graceful CPU
+/// fallback.
+pub fn probe_device_memory() -> Result<GpuMemoryInfo, CoreError> {
+    MetalDevice::new().map(|d| d.memory_info())
+}
+
 pub fn query_device_memory() -> Option<GpuMemoryInfo> {
-    MetalDevice::new().ok().map(|d| d.memory_info())
+    probe_device_memory().ok()
 }
 
 pub fn new_backend(layer_limit: Option<usize>, threads: usize) -> Result<MetalBackend, CoreError> {

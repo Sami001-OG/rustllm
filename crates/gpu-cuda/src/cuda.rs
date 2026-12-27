@@ -7,7 +7,7 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use rustllm_core::budget::GpuMemoryInfo;
 use rustllm_core::{CoreError, GpuBackend, GpuDevice, ModelConfig};
-use rustllm_kernels::quant::TensorType;
+use rustllm_kernels::quant::{f16_to_f32, f32_to_f16, TensorType};
 use rustllm_kernels::{KernelBackend, RopeLayout};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -119,7 +119,25 @@ fn download(
 }
 
 impl CudaDevice {
+    /// Pre-flight dynamic driver check: `cudarc`'s `dynamic-loading` backend
+    /// panics inside `culib()` if no driver library can be dlopen'd, so probe
+    /// the same candidate names first and return a clean typed error instead.
+    fn ensure_cuda_driver_loadable() -> Result<(), CoreError> {
+        let mut candidates = cudarc::get_lib_name_candidates("cuda");
+        candidates.extend(cudarc::get_lib_name_candidates("nvcuda"));
+        for name in &candidates {
+            if unsafe { libloading::Library::new(name) }.is_ok() {
+                return Ok(());
+            }
+        }
+        Err(err(format!(
+            "NVIDIA driver library not found (tried {}); install an NVIDIA driver or use --gpu-layers off",
+            candidates.join(", ")
+        )))
+    }
+
     pub fn new() -> Result<Self, CoreError> {
+        Self::ensure_cuda_driver_loadable()?;
         let ctx = CudaContext::new(0).map_err(|e| {
             err(format!(
                 "cannot initialize CUDA driver/device (is an NVIDIA driver present?): {e:?}"
@@ -550,13 +568,15 @@ impl GpuDevice for CudaDevice {
             return Err(err("copy_kv exceeds planned GPU KV capacity"));
         }
         let off = (layer * st.kv_max_seq + start_pos) * kvd;
+        let kq: Vec<f32> = k[..len].iter().map(|&x| f16_to_f32(f32_to_f16(x))).collect();
+        let vq: Vec<f32> = v[..len].iter().map(|&x| f16_to_f32(f32_to_f16(x))).collect();
         let mut kv = st
             .k_buf
             .try_slice_mut(off..off + len)
             .ok_or_else(|| err("K subview"))?;
         self.core
             .stream
-            .memcpy_htod(&k[..len], &mut kv)
+            .memcpy_htod(&kq, &mut kv)
             .map_err(|e| err(format!("K memcpy: {e:?}")))?;
         let mut vv = st
             .v_buf
@@ -564,7 +584,7 @@ impl GpuDevice for CudaDevice {
             .ok_or_else(|| err("V subview"))?;
         self.core
             .stream
-            .memcpy_htod(&v[..len], &mut vv)
+            .memcpy_htod(&vq, &mut vv)
             .map_err(|e| err(format!("V memcpy: {e:?}")))?;
         Ok(())
     }
@@ -638,8 +658,14 @@ impl GpuDevice for CudaDevice {
     fn truncate_kv(&self, _new_len: usize) {}
 }
 
+/// Probe the default CUDA device (dynamic driver load) or return a typed error
+/// for graceful CPU fallback.
+pub fn probe_device_memory() -> Result<GpuMemoryInfo, CoreError> {
+    CudaDevice::new().map(|d| d.memory_info())
+}
+
 pub fn query_device_memory() -> Option<GpuMemoryInfo> {
-    CudaDevice::new().ok().map(|d| d.memory_info())
+    probe_device_memory().ok()
 }
 
 pub fn new_backend(layer_limit: Option<usize>, threads: usize) -> Result<CudaBackend, CoreError> {

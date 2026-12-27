@@ -297,13 +297,15 @@ fn vulkan_device_parity_against_cpu_scalar_reference() {
     dev.copy_kv(&c, 0, 2, &k1, &v1, 2).unwrap();
     let mut attn_out = vec![0.0f32; 2 * c.q_dim];
     dev.attention_gqa(&c, 0, &q, 2, 2, &mut attn_out).unwrap();
-    // CPU scalar reference over F32 KV at positions 0..4.
-    let mut kk = vec![0.0f32; 4 * c.kv_dim];
-    let mut vv = vec![0.0f32; 4 * c.kv_dim];
-    kk[..2 * c.kv_dim].copy_from_slice(&k0);
-    kk[2 * c.kv_dim..].copy_from_slice(&k1);
-    vv[..2 * c.kv_dim].copy_from_slice(&v0);
-    vv[2 * c.kv_dim..].copy_from_slice(&v1);
+    // CPU scalar reference over the engine's F16 KV storage precision at
+    // positions 0..4 (the GPU mirror rounds K/V to F16 identically).
+    let round_f16 = |x: &[f32]| -> Vec<f32> {
+        x.iter().map(|&v| f16_to_f32(f32_to_f16(v))).collect()
+    };
+    let mut kk = round_f16(&k0);
+    kk.extend(round_f16(&k1));
+    let mut vv = round_f16(&v0);
+    vv.extend(round_f16(&v1));
     let mut want_out = vec![0.0f32; 2 * c.q_dim];
     let group = c.n_head / c.n_head_kv;
     let scale = 1.0f32 / (c.head_dim as f32).sqrt();
@@ -335,4 +337,70 @@ fn vulkan_device_parity_against_cpu_scalar_reference() {
         }
     }
     assert_close("flash_attn", &attn_out, &want_out, 1e-4);
+}
+
+#[test]
+fn wgsl_entry_points_and_bindings_match_host_layout() {
+    use crate::vulkan::{
+        ATTENTION_ENTRY_POINTS, DESCRIPTOR_BINDINGS, MATMUL_ENTRY_POINTS, OPS_ENTRY_POINTS,
+    };
+    let cases: [(&str, &str, &[&str], &[u32]); 3] = [
+        (
+            "matmul.wgsl",
+            shaders::MATMUL,
+            &MATMUL_ENTRY_POINTS,
+            &[0, 1, 2, 7],
+        ),
+        (
+            "ops.wgsl",
+            shaders::OPS,
+            &OPS_ENTRY_POINTS,
+            &[0, 1, 2, 7],
+        ),
+        (
+            "attention.wgsl",
+            shaders::ATTENTION,
+            &ATTENTION_ENTRY_POINTS,
+            &[0, 1, 2, 3, 7],
+        ),
+    ];
+    for (name, source, expected_entries, expected_bindings) in cases {
+        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let _info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut entries: Vec<&str> = module
+            .entry_points
+            .iter()
+            .filter(|e| e.stage == naga::ShaderStage::Compute)
+            .map(|e| e.name.as_str())
+            .collect();
+        let mut want_entries = expected_entries.to_vec();
+        entries.sort_unstable();
+        want_entries.sort_unstable();
+        assert_eq!(entries, want_entries, "{name}: entry points mismatch host pipelines");
+        let mut bindings: Vec<u32> = module
+            .global_variables
+            .iter()
+            .filter_map(|(_, g)| g.binding.as_ref().map(|b| b.binding))
+            .collect();
+        bindings.sort_unstable();
+        bindings.dedup();
+        assert_eq!(bindings, expected_bindings, "{name}: bindings mismatch host layout");
+        for &b in &bindings {
+            assert!((b as usize) < DESCRIPTOR_BINDINGS, "{name}: binding {b} outside host layout");
+        }
+        for entry in expected_entries {
+            let words = compile_wgsl(source, entry)
+                .unwrap_or_else(|e| panic!("{name}::{entry}: {e}"));
+            assert_eq!(words[0], 0x0723_0203);
+            assert!(words.len() > 20);
+        }
+    }
+    assert_eq!(MATMUL_ENTRY_POINTS.len() + OPS_ENTRY_POINTS.len() + ATTENTION_ENTRY_POINTS.len(), 14);
+    // Unknown entry points must fail compilation cleanly rather than silently.
+    assert!(compile_wgsl(shaders::MATMUL, "not_a_kernel").is_err());
 }

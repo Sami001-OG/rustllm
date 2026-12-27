@@ -671,6 +671,7 @@ name = "rustllm-gpu-cuda"
 version = "0.1.0"
 dependencies = [
  "cudarc",
+ "libloading 0.8.9",
  "rustllm-core",
  "rustllm-kernels",
 ]

@@ -290,13 +290,15 @@ fn metal_device_parity_against_cpu_scalar_reference() {
     dev.copy_kv(&c, 0, 2, &k1, &v1, 2).unwrap();
     let mut attn_out = vec![0.0f32; 2 * c.q_dim];
     dev.attention_gqa(&c, 0, &q, 2, 2, &mut attn_out).unwrap();
-    // CPU scalar reference over F32 KV at positions 0..4.
-    let mut kk = vec![0.0f32; 4 * c.kv_dim];
-    let mut vv = vec![0.0f32; 4 * c.kv_dim];
-    kk[..2 * c.kv_dim].copy_from_slice(&k0);
-    kk[2 * c.kv_dim..].copy_from_slice(&k1);
-    vv[..2 * c.kv_dim].copy_from_slice(&v0);
-    vv[2 * c.kv_dim..].copy_from_slice(&v1);
+    // CPU scalar reference over the engine's F16 KV storage precision at
+    // positions 0..4 (the GPU mirror rounds K/V to F16 identically).
+    let round_f16 = |x: &[f32]| -> Vec<f32> {
+        x.iter().map(|&v| f16_to_f32(f32_to_f16(v))).collect()
+    };
+    let mut kk = round_f16(&k0);
+    kk.extend(round_f16(&k1));
+    let mut vv = round_f16(&v0);
+    vv.extend(round_f16(&v1));
     let mut want_out = vec![0.0f32; 2 * c.q_dim];
     let group = c.n_head / c.n_head_kv;
     let scale = 1.0f32 / (c.head_dim as f32).sqrt();

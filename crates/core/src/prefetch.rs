@@ -9,6 +9,7 @@
 
 use crate::error::CoreError;
 
+#[cfg(unix)]
 const QUEUE_CAP: usize = 256;
 
 #[cfg(unix)]

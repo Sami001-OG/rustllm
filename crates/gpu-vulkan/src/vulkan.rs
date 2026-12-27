@@ -4,7 +4,7 @@
 use ash::{vk, Device, Entry, Instance};
 use rustllm_core::budget::GpuMemoryInfo;
 use rustllm_core::{CoreError, GpuBackend, GpuDevice, ModelConfig};
-use rustllm_kernels::quant::TensorType;
+use rustllm_kernels::quant::{f16_to_f32, f32_to_f16, TensorType};
 use rustllm_kernels::{KernelBackend, RopeLayout};
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -20,6 +20,23 @@ const ENTRY_MATMUL_Q6_K: &str = "matmul_q6_k";
 const ENTRY_MATMUL_Q8_0: &str = "matmul_q8_0";
 const ENTRY_MATMUL_TQ1_0: &str = "matmul_tq1_0";
 const ENTRY_MATMUL_TQ2_0: &str = "matmul_tq2_0";
+
+/// Host descriptor-set layout has 8 storage-buffer bindings (0..=7).
+pub(crate) const DESCRIPTOR_BINDINGS: usize = 8;
+
+pub(crate) const MATMUL_ENTRY_POINTS: [&str; 6] = [
+    ENTRY_MATMUL_F32,
+    ENTRY_MATMUL_Q4_K,
+    ENTRY_MATMUL_Q6_K,
+    ENTRY_MATMUL_Q8_0,
+    ENTRY_MATMUL_TQ1_0,
+    ENTRY_MATMUL_TQ2_0,
+];
+
+pub(crate) const OPS_ENTRY_POINTS: [&str; 7] =
+    ["rmsnorm", "rope", "swiglu", "softmax", "add_residual", "axpy", "dot"];
+
+pub(crate) const ATTENTION_ENTRY_POINTS: [&str; 1] = ["flash_attn"];
 
 const WORKGROUP: u32 = 64;
 
@@ -505,10 +522,10 @@ impl VulkanDevice {
             }
         };
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
-        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..8)
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..DESCRIPTOR_BINDINGS)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
-                    .binding(i)
+                    .binding(i as u32)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -541,22 +558,13 @@ impl VulkanDevice {
             vram_total,
         });
         let mut state = VkState::new(core.clone())?;
-        let matmul_entries = [
-            ENTRY_MATMUL_F32,
-            ENTRY_MATMUL_Q4_K,
-            ENTRY_MATMUL_Q6_K,
-            ENTRY_MATMUL_Q8_0,
-            ENTRY_MATMUL_TQ1_0,
-            ENTRY_MATMUL_TQ2_0,
-        ];
-        for (name, words) in compile_wgsl_entries(shaders::MATMUL, &matmul_entries)? {
+        for (name, words) in compile_wgsl_entries(shaders::MATMUL, &MATMUL_ENTRY_POINTS)? {
             state.add_pipeline(&name, &words)?;
         }
-        let ops_entries = ["rmsnorm", "rope", "swiglu", "softmax", "add_residual", "axpy", "dot"];
-        for (name, words) in compile_wgsl_entries(shaders::OPS, &ops_entries)? {
+        for (name, words) in compile_wgsl_entries(shaders::OPS, &OPS_ENTRY_POINTS)? {
             state.add_pipeline(&name, &words)?;
         }
-        for (name, words) in compile_wgsl_entries(shaders::ATTENTION, &["flash_attn"])? {
+        for (name, words) in compile_wgsl_entries(shaders::ATTENTION, &ATTENTION_ENTRY_POINTS)? {
             state.add_pipeline(&name, &words)?;
         }
         Ok(Self {
@@ -945,8 +953,10 @@ impl GpuDevice for VulkanDevice {
                 let dst = ((layer * n_kv + h) * st.kv_max_seq + pos) * hd;
                 unsafe {
                     for j in 0..hd {
-                        *kptr.add(dst + j) = k[src + j];
-                        *vptr.add(dst + j) = v[src + j];
+                        // Mirror the engine's F16 KV cache storage precision
+                        // in the GPU-resident KV mirror.
+                        *kptr.add(dst + j) = f16_to_f32(f32_to_f16(k[src + j]));
+                        *vptr.add(dst + j) = f16_to_f32(f32_to_f16(v[src + j]));
                     }
                 }
             }
@@ -1028,9 +1038,15 @@ impl GpuDevice for VulkanDevice {
     }
 }
 
+/// Probe the default Vulkan compute device and return its memory snapshot or
+/// a typed error suitable for graceful CPU fallback.
+pub fn probe_device_memory() -> Result<GpuMemoryInfo, CoreError> {
+    VulkanDevice::new().map(|d| d.memory_info())
+}
+
 /// Query available Vulkan memory by briefly opening the default compute device.
 pub fn query_device_memory() -> Option<GpuMemoryInfo> {
-    VulkanDevice::new().ok().map(|d| d.memory_info())
+    probe_device_memory().ok()
 }
 
 /// Construct a hybrid Vulkan/CPU backend pinned on the first `layer_limit`

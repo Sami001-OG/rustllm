@@ -12,7 +12,7 @@ use crate::backend::{Backend, CpuBackend};
 use crate::budget::GpuMemoryInfo;
 use crate::config::ModelConfig;
 use crate::error::CoreError;
-use crate::kv_cache::KvCache;
+use crate::kv_cache::{KvCache, KvCacheDtype};
 use crate::model::{FfnWeights, ModelWeights};
 use rustllm_kernels::quant::TensorType;
 use rustllm_kernels::{KernelBackend, MatWeight, QuantScratch, Resolved, RopeLayout};
@@ -429,7 +429,12 @@ impl<D: GpuDevice> Backend for GpuBackend<D> {
         out: &mut [f32],
         prefix_exact_q8_k: bool,
     ) -> Result<(), CoreError> {
-        if layer < self.gpu_layers.load(Ordering::Relaxed) {
+        // GPU FlashAttention reads the F16 GPU KV mirror. Q8_0 KV cache uses
+        // per-channel K scales reconstructed on CPU, so attention falls back to
+        // the CPU path for exact parity while matmuls remain on the GPU.
+        if layer < self.gpu_layers.load(Ordering::Relaxed)
+            && kv.dtype() == KvCacheDtype::F16
+        {
             return self
                 .device
                 .attention_gqa(cfg, layer, q, n_tokens, start_pos, out);
@@ -498,11 +503,13 @@ impl<D: GpuDevice> Backend for GpuBackend<D> {
     ) -> Result<(), CoreError> {
         if layer < self.gpu_layers.load(Ordering::Relaxed) {
             // Keep the CPU KV cache metadata/rollback state in sync so
-            // truncate/reset and Q8/Q16 bookkeeping remain exact.
+            // truncate/reset and Q8/F16 bookkeeping remain exact.
             self.cpu
                 .copy_kv(cfg, kv, layer, start_pos, k, v, n_tokens)?;
-            self.device
-                .copy_kv(cfg, layer, start_pos, k, v, n_tokens)?;
+            if kv.dtype() == KvCacheDtype::F16 {
+                self.device
+                    .copy_kv(cfg, layer, start_pos, k, v, n_tokens)?;
+            }
             return Ok(());
         }
         self.cpu.copy_kv(cfg, kv, layer, start_pos, k, v, n_tokens)
