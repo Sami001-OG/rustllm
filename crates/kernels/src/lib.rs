@@ -39,6 +39,8 @@ mod x86;
 mod x86_decode;
 #[cfg(target_arch = "x86_64")]
 mod x86_prefill;
+#[cfg(target_arch = "x86_64")]
+mod x86_tiles;
 
 /// Raw GGUF kernels for Q4_K/Q6_K need no secondary weight allocation.
 #[inline]
@@ -316,6 +318,8 @@ fn zeroed_vec<T: bytemuck::Zeroable>(len: usize, what: &str) -> Result<Vec<T>, S
 /// Reusable buffers for quantized activations. Allocated once by the engine;
 /// every matvec/matmul call reuses these buffers without heap allocation.
 pub struct QuantScratch {
+    #[cfg(target_arch = "x86_64")]
+    tiles: Vec<x86_tiles::Tile>,
     pub q8_0: Vec<BlockQ8_0>,
     pub q8_k: Vec<BlockQ8_K>,
     /// Reusable F32 row buffer for dequantizing dequant-only weight types.
@@ -323,6 +327,13 @@ pub struct QuantScratch {
 }
 
 impl QuantScratch {
+    pub fn tile_bytes(cols: usize, batch: usize) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        if raw_k_vnni_available() {
+            return cols.div_ceil(256).max(1) * (batch / 16) * core::mem::size_of::<x86_tiles::Tile>();
+        }
+        0
+    }
     pub fn new(max_cols: usize, max_batch: usize) -> Self {
         Self::try_new(max_cols, max_batch).expect("failed to allocate QuantScratch")
     }
@@ -336,6 +347,8 @@ impl QuantScratch {
         // Lazily backed zeroed allocation (calloc-style): pages are only
         // faulted when written, keeping peak RSS equal to actually-used scratch.
         Ok(Self {
+            #[cfg(target_arch = "x86_64")]
+            tiles: zeroed_vec(Self::tile_bytes(max_cols, mb) / core::mem::size_of::<x86_tiles::Tile>(), "VNNI activation tiles")?,
             q8_0: zeroed_vec(nb0 * mb, "Q8_0 activation blocks")?,
             q8_k: zeroed_vec(nbk * mb, "Q8_K activation blocks")?,
             dequant_row: zeroed_vec(max_cols.max(1), "dequantized weight row")?,
@@ -343,7 +356,12 @@ impl QuantScratch {
     }
 
     pub fn bytes(&self) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        let extra = core::mem::size_of_val(self.tiles.as_slice());
+        #[cfg(not(target_arch = "x86_64"))]
+        let extra = 0;
         self.q8_0.len() * core::mem::size_of::<BlockQ8_0>()
+            + extra
             + self.q8_k.len() * core::mem::size_of::<BlockQ8_K>()
             + self.dequant_row.len() * core::mem::size_of::<f32>()
     }
@@ -1345,6 +1363,7 @@ unsafe fn x86_raw_gemm(
     out: *mut f32,
     out_stride: usize,
     exact_batch: bool,
+    tiles: &[x86_tiles::Tile],
 ) -> bool {
     let use512 = x86::avx512f_bw_available();
     let vnni = raw_k_vnni_available();
@@ -1358,7 +1377,10 @@ unsafe fn x86_raw_gemm(
                         x86_decode::gemv_q4(blocks, &y[t * nbk..(t + 1) * nbk], nbk, dst);
                     }
                 } else if vnni {
-                    x86_prefill::gemm_q4(blocks, y, nbk, count, batch, out, out_stride);
+                    let done = x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride);
+                    if done < batch {
+                        x86_prefill::gemm_q4(blocks, &y[done * nbk..], nbk, count, batch - done, out.add(done * out_stride), out_stride);
+                    }
                 } else if use512 {
                     x86::gemm_q4_k_q8_k_avx512(blocks, y, nbk, count, batch, out, out_stride);
                 } else {
@@ -1377,7 +1399,10 @@ unsafe fn x86_raw_gemm(
                         x86_decode::gemv_q6(blocks, &y[t * nbk..(t + 1) * nbk], nbk, dst);
                     }
                 } else if vnni {
-                    x86_prefill::gemm_q6(blocks, y, nbk, count, batch, out, out_stride);
+                    let done = x86_tiles::q6(blocks, tiles, nbk, count, out, out_stride);
+                    if done < batch {
+                        x86_prefill::gemm_q6(blocks, &y[done * nbk..], nbk, count, batch - done, out.add(done * out_stride), out_stride);
+                    }
                 } else if use512 {
                     x86::gemm_q6_k_q8_k_avx512(blocks, y, nbk, count, batch, out, out_stride);
                 } else {
@@ -1693,6 +1718,16 @@ fn matmul_multi_impl(
     // fast paths below are an implementation detail of Auto/Neon backends).
     #[cfg(target_arch = "x86_64")]
     let allow_x86_raw = ctx.backend() != KernelBackend::Scalar;
+    #[cfg(target_arch = "x86_64")]
+    let tiles = if allow_x86_raw && !packed_per_token_batch && nbk > 0 && batch >= 16
+        && raw_k_vnni_available() && scratch.tiles.len() >= (batch / 16) * nbk
+    {
+        let dst = &mut scratch.tiles[..(batch / 16) * nbk];
+        x86_tiles::pack(q8_k_all, nbk, dst);
+        &*dst
+    } else {
+        &[]
+    };
 
     let run_task = move |_wid: usize, task: usize| {
         // Locate the weight owning this task.
@@ -1824,6 +1859,7 @@ fn matmul_multi_impl(
                     out_base.add(r0),
                     mw.nrows,
                     packed_per_token_batch,
+                    tiles,
                 )
             };
             for t in 0..batch {
