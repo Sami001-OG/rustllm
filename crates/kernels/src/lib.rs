@@ -1424,6 +1424,7 @@ unsafe fn x86_raw_gemm(
     out_stride: usize,
     exact_batch: bool,
     tiles: &[x86_tiles::Tile],
+    x86_rows: Option<&[u8]>,
 ) -> bool {
     let use512 = x86::avx512f_bw_available();
     let vnni = raw_k_vnni_available();
@@ -1437,17 +1438,35 @@ unsafe fn x86_raw_gemm(
                         x86_decode::gemv_q4(blocks, &y[t * nbk..(t + 1) * nbk], nbk, dst);
                     }
                 } else if vnni {
-                    let done = x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride);
-                    if done < batch {
-                        x86_prefill::gemm_q4(
-                            blocks,
-                            &y[done * nbk..],
-                            nbk,
-                            count,
-                            batch - done,
-                            out.add(done * out_stride),
-                            out_stride,
-                        );
+                    if let Some(xp) = x86_rows {
+                        let done = if tiles.is_empty() {
+                            0
+                        } else {
+                            x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride)
+                        };
+                        for t in done..batch {
+                            let dst =
+                                core::slice::from_raw_parts_mut(out.add(t * out_stride), count);
+                            x86_packed::gemv_q4(
+                                xp,
+                                nbk,
+                                &y[t * nbk..(t + 1) * nbk],
+                                dst,
+                            );
+                        }
+                    } else {
+                        let done = x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride);
+                        if done < batch {
+                            x86_prefill::gemm_q4(
+                                blocks,
+                                &y[done * nbk..],
+                                nbk,
+                                count,
+                                batch - done,
+                                out.add(done * out_stride),
+                                out_stride,
+                            );
+                        }
                     }
                 } else if use512 {
                     x86::gemm_q4_k_q8_k_avx512(blocks, y, nbk, count, batch, out, out_stride);
@@ -1822,6 +1841,21 @@ fn matmul_multi_impl(
         let q8_0_tok = nb0;
         let q8_k_tok = nbk;
         let out_base = out_ptrs_ref[w].0;
+        #[cfg(target_arch = "x86_64")]
+        let x86_rows: Option<&[u8]> = mw.x86_packed.and_then(|xp| {
+            let block_size = match ty {
+                TensorType::Q4_K => core::mem::size_of::<x86_packed::Q4Block>(),
+                TensorType::Q6_K => core::mem::size_of::<x86_packed::Q6Block>(),
+                _ => return None,
+            };
+            let count = r1 - r0;
+            if !r0.is_multiple_of(8) || !count.is_multiple_of(8) {
+                return None;
+            }
+            let start = (r0 / 8) * nbk * block_size;
+            let end = start + (count / 8) * nbk * block_size;
+            xp.get(start..end)
+        });
 
         // Fast path: decode with a cache-optimal 4-row interleaved packed copy
         // when the model was loaded with repacking enabled. Verification batches
@@ -1981,6 +2015,7 @@ fn matmul_multi_impl(
                     mw.nrows,
                     packed_per_token_batch,
                     tiles,
+                    x86_rows,
                 )
             };
             for t in 0..batch {
