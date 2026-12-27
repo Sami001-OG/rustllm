@@ -42,6 +42,8 @@ mod x86_decode_v1;
 #[cfg(target_arch = "x86_64")]
 mod x86_prefill;
 #[cfg(target_arch = "x86_64")]
+mod x86_packed;
+#[cfg(target_arch = "x86_64")]
 mod x86_tiles;
 
 /// Raw GGUF kernels for Q4_K/Q6_K need no secondary weight allocation.
@@ -3572,6 +3574,19 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             eprintln!("{ty:?} GEMV {rows}x{cols}: new {:.3} ms ({:.1} GB/s), old {:.3} ms ({:.1} GB/s), maxdiff {diff:e}", tn * 1e3, bytes as f64 / tn / 1e9, to * 1e3, bytes as f64 / to / 1e9);
+            let packed = if q4 { x86_packed::pack_q4(&data, rows, cols).unwrap() } else { x86_packed::pack_q6(&data, rows, cols).unwrap() };
+            let mut out_packed = vec![0.0f32; rows];
+            let t = Instant::now();
+            for _ in 0..12 {
+                unsafe {
+                    if q4 { x86_packed::gemv_q4(&packed, nb, &q8[..nb], &mut out_packed); }
+                    else { x86_packed::gemv_q6(&packed, nb, &q8[..nb], &mut out_packed); }
+                }
+                std::hint::black_box(&out_packed);
+            }
+            let tp = t.elapsed().as_secs_f64() / 12.0;
+            let diffp = out_packed.iter().zip(&out_old).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            eprintln!("{ty:?} GEMV packed8 {rows}x{cols}: {:.3} ms ({:.1} GB/s), maxdiff_vs_v1 {diffp:e}", tp * 1e3, bytes as f64 / tp / 1e9);
             for batch in [16usize, 21] {
                 let nb16 = batch / 16 * 16;
                 let mut out_a = vec![0.0f32; rows * batch];
