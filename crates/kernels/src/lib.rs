@@ -1770,10 +1770,19 @@ fn matmul_multi_impl(
     let mut total_tasks = 0usize;
     for w in 0..nw {
         let rows = weights[w].nrows;
-        let target = threads * 8;
+        #[cfg(target_arch = "x86_64")]
+        let x86_packed = batch == 1 && weights[w].x86_packed.is_some();
+        #[cfg(not(target_arch = "x86_64"))]
+        let x86_packed = false;
+        // Packed x86 decode streams a contiguous group-major buffer; longer
+        // per-task runs amortize dispatch and give the hardware prefetcher a
+        // long sequential stream instead of many short interleaved chunks.
+        let target = if x86_packed { threads * 2 } else { threads * 8 };
         // Keep vocabulary projection streams long enough for the prefetcher.
         // Avoid increasing the tail latency of smaller layer projections.
-        let limit = if cfg!(all(target_arch = "aarch64", target_os = "android"))
+        let limit = if x86_packed {
+            512
+        } else if cfg!(all(target_arch = "aarch64", target_os = "android"))
             && batch == 1
             && rows >= 16384
             && weights[w].ty == TensorType::Q8_0
