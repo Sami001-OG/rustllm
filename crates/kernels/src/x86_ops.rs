@@ -34,7 +34,12 @@ pub unsafe fn exp512(x: __m512) -> __m512 {
     p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5));
     p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0));
     p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0));
-    _mm512_scalef_ps(p, nf)
+    let n = _mm512_min_epi32(_mm512_max_epi32(n, _mm512_set1_epi32(-126)), _mm512_set1_epi32(127));
+    let pow2 = _mm512_castsi512_ps(_mm512_slli_epi32(
+        _mm512_add_epi32(n, _mm512_set1_epi32(127)),
+        23,
+    ));
+    _mm512_mul_ps(p, pow2)
 }
 
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw")]

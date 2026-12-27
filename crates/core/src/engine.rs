@@ -372,6 +372,10 @@ impl<'m, B: Backend> Engine<'m, B> {
         // before prefill reads the raw GGUF matrix rows (prefill still uses
         // the zero-copy rows; decode uses the packed sidecar).
         self.model.release_sidecar_pages();
+        let profile = std::env::var_os("RUSTLLM_PROFILE").is_some();
+        let t0 = std::time::Instant::now();
+        let mm0 = crate::backend::MM_NS.load(std::sync::atomic::Ordering::Relaxed);
+        let mc0 = crate::backend::MM_CALLS.load(std::sync::atomic::Ordering::Relaxed);
         let mut off = 0usize;
         while off < total {
             let n = (total - off).min(self.prefill_batch);
@@ -417,6 +421,12 @@ impl<'m, B: Backend> Engine<'m, B> {
                 )?;
             }
             off += n;
+        }
+        if profile {
+            let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let mm = (crate::backend::MM_NS.load(std::sync::atomic::Ordering::Relaxed) - mm0) as f64 / 1e6;
+            let calls = crate::backend::MM_CALLS.load(std::sync::atomic::Ordering::Relaxed) - mc0;
+            eprintln!("profile prefill n={total}: total={total_ms:.2}ms matmul={mm:.2}ms calls={calls} other={:.2}ms", total_ms - mm);
         }
         self.model.release_raw_packed_pages();
         self.pos = start + total;
