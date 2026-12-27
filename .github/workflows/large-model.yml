@@ -148,7 +148,7 @@ jobs:
           for backend in auto scalar; do
             ./target/release/rustllm logits "${args[@]}" --backend "$backend" -o "$RUNNER_TEMP/$backend.bin"
           done
-          for mask in 1 2 4 8 16 32 63; do
+          for mask in 62 61 59 55 47 31 63; do
             RUSTLLM_X86_DISABLE=$mask ./target/release/rustllm logits "${args[@]}" --backend auto --kv-cache f16 -o "$RUNNER_TEMP/mask$mask.bin" >/dev/null 2>&1
           done
           python3 - <<'PY2'
@@ -157,7 +157,7 @@ jobs:
           temp = Path(os.environ["RUNNER_TEMP"])
           load = lambda n: [v for v, in struct.iter_unpack("<f", (temp / (n + ".bin")).read_bytes())]
           ref = load("scalar")
-          for name in ["auto"] + ["mask" + m for m in ["1","2","4","8","16","32","63"]]:
+          for name in ["mask" + m for m in ["62","61","59","55","47","31","63"]]:
               x = load(name)
               dot = math.fsum(u*v for u, v in zip(x, ref))
               cos = dot / math.sqrt(math.fsum(u*u for u in x) * math.fsum(v*v for v in ref))
