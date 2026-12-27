@@ -6,6 +6,9 @@ members = [
     "crates/tokenizer",
     "crates/cli",
     "crates/bench",
+    "crates/gpu-vulkan",
+    "crates/gpu-cuda",
+    "crates/gpu-metal",
 ]
 
 [workspace.package]

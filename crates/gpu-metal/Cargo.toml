@@ -1,0 +1,17 @@
+[package]
+name = "rustllm-gpu-metal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Apple Metal backend (objc2-metal + custom MSL compute shaders, unified memory) for rustllm"
+
+[features]
+default = []
+metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:rustllm-core", "dep:rustllm-kernels"]
+
+[dependencies]
+rustllm-core = { path = "../core", optional = true }
+rustllm-kernels = { path = "../kernels", optional = true }
+objc2 = { version = "0.6", optional = true, default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3.2", optional = true, default-features = false, features = ["std", "NSString", "NSObject", "NSError"] }
+objc2-metal = { version = "0.3.2", optional = true }

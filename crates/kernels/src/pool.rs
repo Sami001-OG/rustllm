@@ -174,6 +174,7 @@ impl ThreadPool {
         // spilling onto efficiency cores only when more threads are requested
         // than there are big cores. The caller's original affinity is restored
         // when the pool is dropped.
+        #[allow(unused_mut)]
         let mut worker_cpus: Vec<Option<usize>> = vec![None; threads];
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let mut saved_affinity: Option<[u64; affinity::MASK_WORDS]> = None;

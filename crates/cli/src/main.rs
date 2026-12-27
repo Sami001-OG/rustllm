@@ -15,6 +15,7 @@
 )]
 //! `rustllm` streaming CLI: run, inspect, plan, tokenize, logits, pack.
 
+mod gpu;
 mod stream;
 
 use rustllm_core::{
@@ -59,6 +60,7 @@ COMMON OPTIONS:
       --max-ram MB        Cap usable CPU memory budget (MiB); run/plan auto-layout
       --max-vram MB       Cap/assume usable GPU VRAM budget (MiB; planning or GPU backend)
       --gpu-layers MODE   auto (default), off, or N leading layers to pin on GPU
+                          (requires a build with --features vulkan|cuda|metal)
       --moe-cache-mb MB   MoE hot-expert cache budget (default 64 MiB; 0 = stream)
       --draft-model PATH  Draft model for lossless speculative decoding
       --draft-k MODE      Draft tokens per step: auto (default) or 1..8
@@ -767,7 +769,7 @@ fn stream_spec_token<W: Write>(
 fn run_spec_ngram<W: Write>(
     a: &Args,
     tok: &Tokenizer,
-    engine: &mut Engine<'_>,
+    engine: &mut Engine<'_, gpu::CliBackend>,
     prompt_ids: &[u32],
     logits: &mut [f32],
     params: &SampleParams,
@@ -916,8 +918,8 @@ fn run_spec_ngram<W: Write>(
 fn run_spec_draft<W: Write>(
     a: &Args,
     tok: &Tokenizer,
-    target: &mut Engine<'_>,
-    draft_engine: &mut Engine<'_>,
+    target: &mut Engine<'_, gpu::CliBackend>,
+    draft_engine: &mut Engine<'_, gpu::CliBackend>,
     target_logits: &mut [f32],
     draft_logits: &mut [f32],
     draft_tmp: &mut [f32],
@@ -1137,22 +1139,27 @@ fn run_spec_draft<W: Write>(
 
 #[inline(never)]
 fn cmd_run(a: &Args) -> Result<(), String> {
-    let plan = if a.auto_memory {
+    let gpu_probe = gpu::probe_gpu();
+    let want_gpu = gpu_probe.is_some() && a.gpu_layers != GpuLayersMode::Off;
+    let plan = if a.auto_memory || want_gpu {
+        let mut budget = a.memory_budget();
+        if let Some(probe) = &gpu_probe {
+            if want_gpu {
+                budget.gpu_backend_active = true;
+                budget.gpu_free_vram_bytes = Some(probe.memory.free_bytes);
+            }
+        }
         let p = if let Some(draft) = a.draft_model.as_deref() {
             plan_model_path_with_draft(
                 Path::new(a.model()?),
                 Path::new(draft),
                 a.alignment(),
-                &a.memory_budget(),
+                &budget,
             )
             .map_err(err_string)?
         } else {
-            plan_model_path(a.model()?, a.alignment(), &a.memory_budget())
-                .map_err(err_string)?
+            plan_model_path(a.model()?, a.alignment(), &budget).map_err(err_string)?
         };
-        if a.stats {
-            print_memory_plan(&p, a.model()?);
-        }
         if !p.fits_cpu {
             return Err(format!(
                 "model does not fit the CPU memory budget (planned {:.1} MiB > usable {:.1} MiB); run `rustllm plan` for details",
@@ -1161,6 +1168,19 @@ fn cmd_run(a: &Args) -> Result<(), String> {
             ));
         }
         Some(p)
+    } else {
+        None
+    };
+    let pinned_layers = if want_gpu {
+        plan.as_ref()
+            .filter(|p| p.gpu_backend_active)
+            .map(|p| p.gpu_layers_pinned)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let active_gpu = if pinned_layers > 0 {
+        gpu_probe.map(|p| p.kind)
     } else {
         None
     };
@@ -1220,9 +1240,19 @@ fn cmd_run(a: &Args) -> Result<(), String> {
             }
         }
     }
-    let mut engine = Engine::new(&model, engine_cfg.clone()).map_err(err_string)?;
+    let threads = engine_cfg.threads;
+    let mut engine = gpu::build_engine(
+        &model,
+        engine_cfg.clone(),
+        active_gpu,
+        pinned_layers,
+        threads,
+    )?;
     let mut draft_engine = if let Some(dm) = &draft_model {
-        Some(Engine::new(dm, engine_cfg.clone()).map_err(|e| format!("draft engine: {e}"))?)
+        Some(
+            gpu::build_engine(dm, engine_cfg.clone(), None, 0, threads)
+                .map_err(|e| format!("draft engine: {e}"))?,
+        )
     } else {
         None
     };
@@ -1269,6 +1299,14 @@ fn cmd_run(a: &Args) -> Result<(), String> {
             engine.kv_dtype(),
             engine.max_seq()
         );
+        if let (Some(kind), Some(probe)) = (active_gpu, gpu_probe) {
+            eprintln!(
+                "GPU: {:?} device {:.1} MiB, pinned {} layers (hybrid GPU/CPU)",
+                kind,
+                probe.memory.total_bytes as f64 / (1024.0 * 1024.0),
+                pinned_layers
+            );
+        }
         if model.repacked_bytes() > 0 {
             if model.using_pack_sidecar() {
                 eprintln!(
@@ -1546,18 +1584,33 @@ fn print_memory_plan(p: &MemoryPlan, model_path: &str) {
 #[inline(never)]
 fn cmd_plan(a: &Args) -> Result<(), String> {
     let model = a.model()?;
+    let gpu_probe = gpu::probe_gpu();
+    let mut budget = a.memory_budget();
+    if let Some(probe) = &gpu_probe {
+        if a.gpu_layers != GpuLayersMode::Off {
+            budget.gpu_backend_active = true;
+            budget.gpu_free_vram_bytes = Some(probe.memory.free_bytes);
+        }
+    }
     let plan = if let Some(draft) = a.draft_model.as_deref() {
         plan_model_path_with_draft(
             Path::new(model),
             Path::new(draft),
             a.alignment(),
-            &a.memory_budget(),
+            &budget,
         )
         .map_err(err_string)?
     } else {
-        plan_model_path(model, a.alignment(), &a.memory_budget()).map_err(err_string)?
+        plan_model_path(model, a.alignment(), &budget).map_err(err_string)?
     };
     print_memory_plan(&plan, model);
+    if let Some(probe) = &gpu_probe {
+        println!(
+            "  GPU backend:      {:?} ({:.1} MiB reported)",
+            probe.kind,
+            probe.memory.total_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
     Ok(())
 }
 

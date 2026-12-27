@@ -21,10 +21,16 @@ required-features = ["uniffi"]
 
 [features]
 default = []
+cuda = ["dep:rustllm-gpu-cuda", "rustllm-gpu-cuda/cuda"]
+metal = ["dep:rustllm-gpu-metal", "rustllm-gpu-metal/metal"]
+vulkan = ["dep:rustllm-gpu-vulkan", "rustllm-gpu-vulkan/vulkan"]
 uniffi = ["dep:uniffi", "uniffi/cli"]
 
 [dependencies]
 rustllm-core = { path = "../core" }
 rustllm-kernels = { path = "../kernels" }
 rustllm-tokenizer = { path = "../tokenizer" }
+rustllm-gpu-cuda = { path = "../gpu-cuda", optional = true }
+rustllm-gpu-metal = { path = "../gpu-metal", optional = true }
+rustllm-gpu-vulkan = { path = "../gpu-vulkan", optional = true }
 uniffi = { version = "0.33", optional = true }

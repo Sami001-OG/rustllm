@@ -8,9 +8,10 @@ optionally repacks decode weights into cache-optimal 4-row interleaved blocks
 at load time (Q4_K/Q6_K/Q5_0 on AArch64; Q4_K with AVX2/AVX-512 kernels on
 x86_64), keeps all decode-time scratch in pre-allocated
 buffers, supports Mixture-of-Experts models with a pre-allocated hot-expert
-cache and background mmap expert prefetch, and ships as a single ~0.86 MB
-stripped binary (strictly <1 MB CPU-only default; all GPU backends are
-feature-gated).
+cache and background mmap expert prefetch, optional feature-gated Vulkan/CUDA/Metal
+GPU backends with hybrid GPU/CPU layer offload, and ships as a single ~0.90 MB
+stripped binary (strictly <1 MB CPU-only default; all GPU backends and their
+dependencies are feature- and target-gated).
 
 > **Status snapshot (honest):** on the development device (2× Cortex-A76 +
 > 6× Cortex-A55, Termux/Android), the latest alternating-order benchmark run
@@ -42,6 +43,12 @@ crates/
               loaded directly from GGUF metadata, HF-compatible pre-tokenizers
   cli/        `rustllm` streaming CLI (run/inspect/tokenize/logits), optional
               UniFFI mobile bindings (feature `uniffi`)
+  gpu-vulkan/ Vulkan 1.2+ compute backend (`--features vulkan`): ash dynamic
+              loader + naga WGSL->SPIR-V, custom quant GEMV/GEMM, FlashAttention
+  gpu-cuda/   CUDA backend (`--features cuda`): cudarc dynamic driver loading +
+              embedded custom PTX kernels (DP4A Q8_0 warp GEMV, etc.)
+  gpu-metal/  Apple Metal backend (`--features metal`): objc2-metal unified
+              memory buffers + custom MSL compute shaders + simdgroup kernel
   bench/      `rustllm-bench` profiler (TTFT, prefill, decode, RSS, page faults)
 bench/        multi-engine benchmark + logit-parity Python drivers & reports
 bindings/     generated Kotlin + Swift UniFFI bindings
@@ -78,6 +85,15 @@ cargo build --release
 ./target/release/rustllm run -m MODEL --draft-model DRAFT.gguf --draft-k auto --stats
 #   Plan target + draft RAM (weights, KV, scratch, runtime overhead) before running:
 ./target/release/rustllm plan -m MODEL --draft-model DRAFT.gguf
+# GPU backends are strictly feature-gated; the default CPU build stays <1 MB:
+#   cargo build --release -p rustllm-cli --features vulkan   (Linux/Android/Windows)
+#   cargo build --release -p rustllm-cli --features cuda     (Linux/Windows x86_64/ARM64)
+#   cargo build --release -p rustllm-cli --features metal    (macOS/iOS Apple Silicon)
+# With a GPU feature compiled in, --gpu-layers auto (default) pins 0..N leading
+# layers + KV mirror on the GPU and runs remaining layers on CPU SIMD:
+./target/release/rustllm plan -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --gpu-layers auto
+./target/release/rustllm run -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --gpu-layers 1 -p "..." -n 32 --stats
+./target/release/rustllm run -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --gpu-layers off -p "..."  # force CPU
 # Memory layout before running (live RAM, safety headroom, repack/KV/context/GPU/MoE plan):
 ./target/release/rustllm plan -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 ./target/release/rustllm plan -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --max-ram 600 --max-vram 2048 --gpu-layers auto
@@ -329,6 +345,64 @@ to help keep the default stripped CPU binary < 1,000,000 bytes.
   verification still evaluates K tokens through per-token compute (see
   `GAPS.md` open performance row); the x86 raw 4-token GEMM is intended to
   close that gap for zero-copy K-quants on x86.
+
+### Upgrade Phase 5 — Native per-platform GPU backends & hybrid GPU/CPU offloading
+- **Three strictly feature-gated + target-gated crates** (inert and dependency-free
+  in the default CPU build, verified by `cargo tree -p rustllm-cli` containing
+  no GPU deps):
+  - **`crates/gpu-vulkan`** (`--features vulkan`, Linux/Android/Windows): `ash`
+    loads `libvulkan` dynamically at runtime; pure-Rust `naga` validates and
+    translates the custom WGSL compute shaders (`matmul.wgsl`, `ops.wgsl`,
+    `attention.wgsl`) to SPIR-V with zero C/C++ toolchain. Compute kernels
+    implement dequant-GEMV/batched GEMM for F32, Q4_K, Q6_K, Q8_0, TQ1_0 and
+    TQ2_0, fused RMSNorm, RoPE (adjacent/NeoX), SwiGLU, Softmax, residual,
+    axpy, dot, and online-softmax tiled FlashAttention over a GPU-resident F32
+    KV mirror per pinned layer.
+  - **`crates/gpu-cuda`** (`--features cuda`, Linux/Windows x86_64/ARM64):
+    `cudarc` 0.19.10 with `dynamic-loading` (only an NVIDIA driver is required;
+    no CUDA Toolkit/runtime link) loads embedded PTX compiled offline from
+    `cuda/kernels.cu` via clang's LLVM NVPTX backend. 15 custom kernels:
+    4-token weight-stationary warp-reduction dequant-GEMV/GEMM for F32, Q4_K,
+    Q6_K, Q8_0, TQ1_0, TQ2_0; a real `dp4a.s32.s32` warp-level Q8_0 GEMV with
+    on-the-fly Q8_0 activation quantization; fused RMSNorm/RoPE/SwiGLU/
+    Softmax/residual/axpy/dot; online FlashAttention.
+  - **`crates/gpu-metal`** (`--features metal`, macOS/iOS Apple Silicon):
+    `objc2-metal` compiles and dispatches custom MSL compute shaders
+    (`matmul.metal`, `ops.metal`, `attention.metal`, plus an optional
+    `simdgroup_matrix` 8x8 F32 micro-kernel) using `MTLStorageModeShared`
+    unified buffers directly as host/GPU storage (zero-copy; `contents`
+    pointers are written/read in place) with `newBufferWithBytesNoCopy`
+    zero-copy wrapping for page-aligned model slices where possible.
+- **Hybrid GPU + CPU layer splitting** (`core::gpu::{GpuDevice, GpuBackend}`):
+  `GpuBackend<D>` implements `Backend` via new hooks
+  `Backend::{prepare_model, begin_layer, reset_kv, truncate_kv}`. During
+  `prepare_model`, layers `0..gpu_layers` preload their supported weight
+  matrices into persistent GPU buffers and allocate pinned staging buffers +
+  per-layer GPU KV mirrors; `begin_layer` routes layers `< gpu_layers` to the
+  GPU and remaining layers to the native CPU SIMD backend. Unsupported weight
+  formats fall back losslessly per operation to CPU; Engine reset/truncate
+  hooks keep GPU KV mirrors coherent with speculative rollback. CLI
+  `--features vulkan|cuda|metal` probes the device at runtime, feeds its
+  reported memory into the planner (`--gpu-layers auto|N|off`, `--max-vram`),
+  and constructs a feature-gated `ActiveBackend` enum without affecting the
+  default CPU code path.
+- **Verification** (`bench/results/gpu_backends.md`): Vulkan was executed on
+  Mesa **lavapipe/llvmpipe** software Vulkan on this phone: all 14 WGSL entry
+  points validate to SPIR-V; parity vs CPU scalar `Backend` for all six GEMM
+  formats reached cosine **1.0000000 / 0.9999985 / 0.9999715 / 0.9999959 /
+  0.9999931 / 0.9999959** (F32/Q8_0/Q4_K/Q6_K/TQ1_0/TQ2_0; all >= 0.9999);
+  vector ops, RoPE and FlashAttention parity pass; `rustllm plan --gpu-layers
+  auto` pins 24/24 Qwen2.5-0.5B layers on the 5.6 GiB lavapipe device and
+  `run --gpu-layers 1` matches CPU greedy output byte-for-byte for 8 tokens
+  (`Paris. It is the largest city in`, VmHWM 471 MiB; software Vulkan
+  throughput is not representative of real GPUs). CUDA and Metal crates were
+  compile/clippy-checked cleanly for x86_64 Linux (build-std) and aarch64
+  macOS (build-std) respectively, including the full Apple workspace; PTX is
+  recompiled from CUDA source by clang in default tests; their parity test
+  suites compile and skip gracefully when no CUDA/Metal device is present.
+  Honest caveat: no NVIDIA/Apple/real GPU hardware was available locally, so
+  real CUDA/Metal runtime execution and hardware performance benchmarks remain
+  to be run on target machines (see `GAPS.md`).
 
 ### Phase 1 — Zero-copy GGUF v3 loader (`core::gguf`, `core::config`, `core::model`)
 - Bounds-checked GGUF v3 parser over `memmap2`; metadata KVs are validated and
@@ -659,17 +733,23 @@ chi2 < 35), `speculative_zero_alloc` (0 allocations across draft, verify,
 forced rejection, rollback and stochastic sampling), `moe_zero_alloc` with
 1 and 2 threads, MoE parallel-decode parity (`parallel_decode_experts_matches_sequential_threads`),
 and conditional real-model greedy parity on Qwen2.5-0.5B and transient
-SmolLM2-135M. On this AArch64 phone **95 tests pass** in
-`cargo test --workspace --release`, clippy is clean for host and x86_64 targets,
-and the default stripped CPU binary is **899,672 bytes**
-(< 1,000,000). The x86_64-unknown-linux-musl cross build (with
-`-Z build-std=std -Z build-std-features=panic-unwind`) is
-**808,648 bytes** (< 1,000,000). Real-model speculative benchmarks
-and exact parity checks are recorded in `bench/results/speculative.md` /
-`.json`. Earlier native x86_64 Linux verification (85 tests, 939,760-byte
-binary before Phase 4 additions, real OLMoE parity/benchmark) remains under
-`bench/results/olmoe_*`; see `GAPS.md` for the honest x86 runtime/benchmark
-status of the new raw kernels.
+SmolLM2-135M. GPU coverage adds: default-build structural shader/PTX validation
+for all three GPU crates (including clang NVPTX recompilation of CUDA source),
+Vulkan runtime parity tests executed on lavapipe (SPIR-V + quant/vector/
+FlashAttention parity), and compile-checked CUDA/Metal parity tests. On this
+AArch64 phone **99 tests pass** in `cargo test --workspace --release`
+(plus 3 Vulkan feature runtime tests executed with lavapipe), clippy is clean
+for host, x86_64-linux-musl, and aarch64-apple-darwin default workspaces and for
+compiled-in GPU features, and the default stripped CPU binary is
+**899,704 bytes** (< 1,000,000). The x86_64-unknown-linux-musl cross
+build (with `-Z build-std=std -Z build-std-features=panic-unwind`) is
+**809,480 bytes** (< 1,000,000). Real-model speculative benchmarks and
+exact parity checks are recorded in `bench/results/speculative.md` / `.json`;
+GPU verification details are in `bench/results/gpu_backends.md`. Earlier
+native x86_64 Linux verification (85 tests, 939,760-byte binary before Phase 4
+additions, real OLMoE parity/benchmark) remains under `bench/results/olmoe_*`;
+see `GAPS.md` for the honest x86 runtime/benchmark status of the new raw
+kernels.
 
 ## Supported models / limitations
 
@@ -698,6 +778,16 @@ and open gaps with next steps). Highlights:
   K-token verification still uses per-token compute on this target (x86 zero-copy
   raw Q4_K/Q6_K/Q5_0/Q8_0 kernels add weight-stationary 4-token GEMM for x86).
   See `bench/results/speculative.md` and `GAPS.md`.
+- GPU backends & hybrid offload: feature-gated `vulkan` (ash + naga WGSL ->
+  SPIR-V), `cuda` (cudarc dynamic driver loading + embedded PTX), and
+  `metal` (objc2-metal + MSL, unified memory) execute layers `0..gpu_layers`
+  on the GPU while remaining layers run on CPU SIMD. GPU kernels natively
+  cover F32, Q4_K, Q6_K, Q8_0, TQ1_0 and TQ2_0; other weight formats and
+  unsupported ops fall back losslessly to the CPU path. Vulkan is runtime
+  verified on lavapipe software Vulkan; CUDA and Metal are compile/clippy
+  checked on their target triples with PTX/MSL validation and hardware-gated
+  parity tests (not executed on real NVIDIA/Apple GPUs here). See
+  `bench/results/gpu_backends.md`.
 - GGUF v3 only. Runnable weight types: F32, F16, Q4_0, Q4_1, Q5_0, Q5_1,
   Q8_0, Q4_K, Q5_K, Q6_K, TQ1_0, TQ2_0, Q2_K, Q3_K, IQ4_XS, BF16, Q8_K.
   Q2_K/Q3_K/IQ4_XS/BF16/Q8_K execute through a sequential dequantize-row +

@@ -238,6 +238,8 @@ impl<'m, B: Backend> Engine<'m, B> {
             max_seq,
             prefill_batch,
         } = build_engine_parts(model, &config)?;
+        let mut backend = backend;
+        backend.prepare_model(&cfg, &weights, max_seq, prefill_batch)?;
         Ok(Self {
             model,
             cfg,
@@ -333,6 +335,7 @@ impl<'m, B: Backend> Engine<'m, B> {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.kv.reset();
+        self.backend.reset_kv();
     }
 
     /// Roll the KV cache and logical position back to `new_len` tokens
@@ -345,6 +348,7 @@ impl<'m, B: Backend> Engine<'m, B> {
             )));
         }
         self.kv.truncate(new_len)?;
+        self.backend.truncate_kv(new_len);
         self.pos = new_len;
         Ok(())
     }
@@ -575,6 +579,7 @@ fn forward_chunk<B: Backend>(
     }
 
     for l in 0..cfg.n_layers {
+        backend.begin_layer(l);
         let lw = &w.layers[l];
 
         // ---- Pre-attention RMSNorm ----

@@ -382,11 +382,10 @@ mod macos_memory {
                         continue;
                     };
                     if matches!(kind, "free" | "inactive" | "speculative") {
-                        if let Some(pages) = count
+                        if let Ok(pages) = count
                             .trim()
                             .trim_end_matches('.')
                             .parse::<u64>()
-                            .ok()
                         {
                             avail_pages = avail_pages.saturating_add(pages);
                             parsed_any = true;

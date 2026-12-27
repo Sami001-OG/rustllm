@@ -32,6 +32,7 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod gguf;
+pub mod gpu;
 pub mod kv_cache;
 pub mod model;
 pub mod moe;
@@ -43,6 +44,7 @@ pub mod scratch;
 pub mod speculative;
 
 pub use backend::{Backend, CpuBackend};
+pub use gpu::{gpu_supported_weight_type, GpuBackend, GpuDevice};
 pub use budget::{
     kv_cache_bytes, plan_model, plan_model_path, plan_model_path_with_draft, plan_model_with,
     query_gpu_vram,

@@ -17,6 +17,7 @@
 use crate::config::ModelConfig;
 use crate::error::CoreError;
 use crate::kv_cache::{KvCache, KvCacheDtype};
+use crate::model::ModelWeights;
 use rustllm_kernels::{
     self as kernels, ComputeContext, KernelBackend, MatWeight, QuantScratch, Resolved, RopeLayout,
 };
@@ -122,6 +123,35 @@ pub trait Backend: Sync {
         v: &[f32],
         n_tokens: usize,
     ) -> Result<(), CoreError>;
+
+    /// Model setup hook called once by `Engine::new_with_backend` before any
+    /// prefill/decode. GPU backends use it to allocate pinned staging buffers,
+    /// KV mirror storage and preload pinned-layer weights; CPU backends keep
+    /// the default no-op.
+    fn prepare_model(
+        &mut self,
+        cfg: &ModelConfig,
+        weights: &ModelWeights<'_>,
+        max_seq: usize,
+        max_batch: usize,
+    ) -> Result<(), CoreError> {
+        let _ = (cfg, weights, max_seq, max_batch);
+        Ok(())
+    }
+
+    /// Notify a hybrid backend which transformer layer is executing. Called
+    /// once per layer in order; CPU backends keep the default no-op.
+    fn begin_layer(&self, layer: usize) {
+        let _ = layer;
+    }
+
+    /// Drop all GPU-resident KV mirror state on sequence reset.
+    fn reset_kv(&self) {}
+
+    /// Truncate GPU-resident KV mirror state after rollback.
+    fn truncate_kv(&self, new_len: usize) {
+        let _ = new_len;
+    }
 
     fn threads(&self) -> usize;
     fn kernel_backend(&self) -> KernelBackend;
