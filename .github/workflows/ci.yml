@@ -46,6 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test -p rustllm-gpu-vulkan --features vulkan --release
+          cargo test -p rustllm-gpu-vulkan --features vulkan --release --test gpu_parity -- --ignored --nocapture
           cargo build --release -p rustllm-cli --features vulkan
           ./target/release/rustllm --help >/dev/null
           ./target/release/rustllm plan -m "$RUNNER_TEMP/synthetic.gguf" --no-repack --gpu-layers auto | tee "$RUNNER_TEMP/vulkan_plan.txt"
@@ -56,6 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test -p rustllm-gpu-cuda --features cuda --release
+          cargo test -p rustllm-gpu-cuda --features cuda --release --test gpu_parity -- --ignored --nocapture
           cargo build --release -p rustllm-cli --features cuda
           ./target/release/rustllm --help >/dev/null
           ./target/release/rustllm plan -m "$RUNNER_TEMP/synthetic.gguf" --no-repack --gpu-layers auto | tee "$RUNNER_TEMP/cuda_plan.txt"
@@ -93,6 +95,8 @@ jobs:
           $ErrorActionPreference = "Stop"
           cargo test -p rustllm-gpu-vulkan --features vulkan --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p rustllm-gpu-vulkan --features vulkan --release --test gpu_parity -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release -p rustllm-cli --features vulkan
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\target\release\rustllm.exe --help | Out-Null
@@ -108,6 +112,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           cargo test -p rustllm-gpu-cuda --features cuda --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p rustllm-gpu-cuda --features cuda --release --test gpu_parity -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release -p rustllm-cli --features cuda
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -149,6 +155,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test -p rustllm-gpu-metal --features metal --release
+          cargo test -p rustllm-gpu-metal --features metal --release --test gpu_parity -- --ignored --nocapture
           cargo build --release -p rustllm-cli --features metal
           codesign --force --sign - target/release/rustllm
           ./target/release/rustllm --help >/dev/null

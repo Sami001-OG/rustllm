@@ -15,9 +15,12 @@ cache and background mmap expert prefetch, 1.58-bit ternary weights
 (TQ1_0/TQ2_0), lossless speculative decoding (draft-model and zero-RAM n-gram),
 and optional feature-gated **Vulkan / CUDA / Metal** GPU backends with hybrid
 GPU/CPU layer offload. The default CPU-only binary is a single stripped
-~0.90 MB executable (strictly <1,000,000 bytes; target <=920 KB AArch64 /
-<=960 KB x86_64); every GPU backend and dependency is feature- and
-target-gated and absent from the default `cargo tree`.
+well-under-1-MB executable (currently **743,200 bytes** AArch64 Termux /
+**752,184 bytes** Android NDK / **840,440 bytes** Linux x86_64 / **629,248
+bytes** Windows x86_64 / **586,088 bytes** x86_64-musl cross; strictly
+<1,000,000 bytes and within <=920 KB AArch64 / <=960 KB x86_64 targets); every
+GPU backend and dependency is feature- and target-gated and absent from the
+default `cargo tree`.
 
 > **Status snapshot (honest):** on the development device (2× Cortex-A76 +
 > 6× Cortex-A55, Termux/Android), the latest alternating-order benchmark run
@@ -72,26 +75,27 @@ force pure CPU without probing any GPU.
 ## Universal Hardware Support Matrix
 
 **Status legend:** **(a) locally verified on silicon** = executed on real local
-hardware (the AArch64 Android/Termux phone, or the earlier native x86_64 Linux
-host where noted); **(b) CI-verified** = GitHub Actions hosted runners (the
-workflows in `.github/workflows/` are committed and locally YAML/shell/release-
-body validated, but have not executed on GitHub until the first push — the
-badges at the top reflect actual runs); **(c) pending real GPU silicon
-benchmark** = no NVIDIA/Apple/real Vulkan GPU hardware was available locally
-and hosted CI runners have no physical GPU, so `gpu_parity --ignored` and
-throughput benchmarks must be run on real GPU machines.
+hardware (the AArch64 Android/Termux phone, or native x86_64 Linux under QEMU
+where noted); **(b) CI-verified** = executed on GitHub Actions hosted runners
+(see the badges at the top and the CI run log in `GAPS.md`; hosted runners
+expose real Windows/Linux/Android and an Apple Paravirtual Metal GPU);
+**(c) pending real GPU silicon benchmark** = no NVIDIA dGPU, real mobile/desktop
+Vulkan ICD, or bare-metal Apple GPU was available for throughput benchmarks, so
+CUDA/real-Vulkan GPU runtime parity and all GPU performance numbers remain to be
+measured on dedicated GPU hardware (macOS CI does execute the Metal parity
+suite on an Apple Paravirtual device).
 
 | OS / target | CPU / GPU backend | Release binary variant | Honest verification status |
 |---|---|---|---|
-| Linux x86_64 | CPU (AVX2 / AVX-512 raw + packed kernels, scalar fallback) | `rustllm-linux-x86_64-cpu.tar.gz` | Locally verified on native x86_64 Linux silicon in the earlier x86_64 verification pass (pre-Phase-4 build; see `GAPS.md`); current Phase 7 build cross-compiled/clippy-checked locally (`x86_64-unknown-linux-musl`, **809,896 bytes**). CI job `linux-x86_64` runs clippy, release tests, GPU-tree isolation, `<1,000,000` size guard and headless Vulkan/CUDA checks on first push. |
+| Linux x86_64 | CPU (AVX2 / AVX-512 raw + packed kernels, scalar fallback) | `rustllm-linux-x86_64-cpu.tar.gz` | **CI-verified** on `ubuntu-latest` (run `52102661445`): clippy, all 100 workspace release tests (native x86_64 AVX2/AVX-512 kernels), zero-GPU tree check, stripped binary **840,440 bytes** (<1,000,000), headless Vulkan/CUDA builds + graceful fallback. Local `x86_64-unknown-linux-musl` cross build is **586,088 bytes**; full x86_64 release test suite also passes under `qemu-x86_64 -cpu max` (AVX2 path). |
 | Linux x86_64 | Vulkan (AMD / Intel / NVIDIA) | `rustllm-linux-x86_64-vulkan.tar.gz` | Compile-checked locally; headless naga/SPIR-V + fallback tests run in CI. **Pending real Vulkan GPU silicon** parity (`gpu_parity --ignored`) and benchmark. |
 | Linux x86_64 | CUDA (NVIDIA, dynamic driver, embedded PTX) | `rustllm-linux-x86_64-cuda.tar.gz` | Compile/clippy clean locally for `x86_64-unknown-linux-musl`; PTX structural + clang NVPTX recompile tests pass; clean no-driver error test. **Pending real NVIDIA GPU silicon** parity and benchmark. |
-| Linux ARM64 (glibc) | CPU (NEON / dotprod / i8mm dispatch) | `rustllm-linux-aarch64-cpu.tar.gz` | Architecture/kernels locally verified on AArch64 Android/Termux silicon (current CPU binary **900,344 bytes**); glibc ARM64 cross-build + `<1,000,000` guard in release CI (awaiting first run). |
-| Android ARM64 (Termux/NDK) | CPU (NEON / dotprod / i8mm dispatch) | `rustllm-android-aarch64-cpu.tar.gz` | Locally verified on this AArch64 phone with the current Phase 7 build (**900,344 bytes**). CI job `android-aarch64` cross-compiles with the NDK, checks zero GPU deps in `cargo tree`, enforces `<1,000,000` bytes, and builds the Vulkan variant on first push. |
+| Linux ARM64 (glibc) | CPU (NEON / dotprod / i8mm dispatch) | `rustllm-linux-aarch64-cpu.tar.gz` | Architecture/kernels locally verified on AArch64 Android/Termux silicon (current CPU binary **743,200 bytes**); glibc ARM64 cross-build + `<1,000,000` guard in release workflow (runs on first tag). |
+| Android ARM64 (Termux/NDK) | CPU (NEON / dotprod / i8mm dispatch) | `rustllm-android-aarch64-cpu.tar.gz` | **CI-verified** on `ubuntu-latest` NDK cross-build (run `52102661445`): **752,184 bytes** (<1,000,000, <=920 KB target), zero GPU deps in `cargo tree`, Vulkan variant builds cleanly. Local Termux AArch64 build is **743,200 bytes**; NEON/dotprod tests verified locally. |
 | Android ARM64 | Vulkan (Mali / Adreno / other vendor ICD) | `rustllm-android-aarch64-vulkan.tar.gz` | Executed locally on this AArch64 phone via Mesa **lavapipe/llvmpipe software Vulkan** (not a mobile GPU): 14 SPIR-V entries, quantized GEMM/vector/FlashAttention parity, CLI greedy parity and synthetic hybrid `gpu_parity` pass. **Pending real mobile GPU silicon** parity/benchmark. |
 | macOS ARM64 (Apple Silicon) | CPU (NEON / dotprod / i8mm dispatch) | `rustllm-macos-aarch64-cpu.tar.gz` | Cross-compiled and `cargo clippy --workspace --all-targets` clean locally for `aarch64-apple-darwin` (build-std); native CI job `macos-aarch64` runs ARM64 release tests + `<1,000,000` size guard on first push. Exact native byte size will be printed by CI/release. |
 | macOS ARM64 (Apple Silicon) | Metal (Apple GPU, `MTLStorageModeShared` unified memory) | `rustllm-macos-aarch64-metal.tar.gz` | Compile/clippy clean locally (cross-target); MSL entry-point/binding structural tests pass; Apple `xcrun -sdk macosx metal -Wall -Werror` validation of every shader (incl. `simdgroup.metal`) and Metal feature tests run in CI `macos-aarch64` on first push. **Pending real Apple GPU silicon** parity (`gpu_parity --ignored`) and benchmark. |
-| Windows x86_64 | CPU (AVX2 / AVX-512 raw + packed kernels, scalar fallback) | `rustllm-windows-x86_64-cpu.zip` | `cargo check --workspace --all-targets` clean locally for `x86_64-pc-windows-msvc` (build-std); native CI job `windows-x86_64` runs release tests + `<1,000,000` PE size guard (MSVC `/OPT:REF,/OPT:ICF`, no unwind-table disable because Windows requires unwind tables) on first push. |
+| Windows x86_64 | CPU (AVX2 / AVX-512 raw + packed kernels, scalar fallback) | `rustllm-windows-x86_64-cpu.zip` | **CI-verified** on `windows-latest` (run `52102661445`): full workspace release tests, zero-GPU tree check, stripped `rustllm.exe` **629,248 bytes** (<1,000,000; MSVC `/OPT:REF,/OPT:ICF`, unwind tables retained because Windows requires them), headless Vulkan/CUDA feature builds + graceful no-GPU fallback. |
 | Windows x86_64 | CUDA (NVIDIA, dynamic `nvcuda.dll`) | `rustllm-windows-x86_64-cuda.zip` | Cross-compile check clean locally (`x86_64-pc-windows-msvc`); headless PTX + graceful no-driver fallback tests run in Windows CI. **Pending real NVIDIA GPU silicon** parity/benchmark. |
 | Windows x86_64 | Vulkan (AMD / Intel / NVIDIA) | `rustllm-windows-x86_64-vulkan.zip` | Cross-compile check clean locally (`x86_64-pc-windows-msvc`); headless naga/SPIR-V + graceful fallback tests run in Windows CI. **Pending real Vulkan GPU silicon** parity/benchmark. |
 | Linux / Android / Windows / macOS | Any GPU backend without hardware (software Vulkan lavapipe on local phone) | `cargo build --release -p rustllm-cli --features vulkan` | Locally executed on real AArch64 CPU silicon with Mesa lavapipe: `gpu_parity` synthetic GGUF (dense F32 + Q8_0 embedding + F16 KV + hybrid 1-of-2 layer split) cosine **1.0000000**, max_abs **0.000002**; Qwen2.5-0.5B 8-token greedy output byte-identical CPU vs GPU for both F16 and Q8_0 KV; missing-driver fallback logs one line and exits 0, `--gpu-strict` exits 2, `--gpu-layers off` emits no GPU probe. |
@@ -118,12 +122,14 @@ throughput benchmarks must be run on real GPU machines.
   Honest caveat: rustllm uses ~2.8× less peak RSS but was ~6–9× slower on
   decode in that pre-Phase-4-kernel benchmark; the newer raw AVX2/AVX-512F+BW
   MoE kernels await a native x86_64 benchmark rerun (`bench/results/olmoe_*`).
-- **Binary sizes (current Phase 7 build):** AArch64 Android/Termux default
-  stripped **900,344 bytes**; `x86_64-unknown-linux-musl` cross build
-  **809,896 bytes** — both strictly <1,000,000 and within the <=920 KB / <=960 KB
-  targets. Default `cargo tree -p rustllm-cli` contains zero GPU crates.
-  Linux x86_64, macOS arm64, Windows x86_64, and Android arm64 release sizes
-  are printed and guarded (`<1,000,000` bytes) by CI/release workflows.
+- **Binary sizes (current size-optimized build):** local AArch64 Android/Termux
+  **743,200 bytes**; CI NDK Android arm64 **752,184 bytes**; CI native Linux
+  x86_64 glibc **840,440 bytes**; CI native Windows x86_64 **629,248 bytes**;
+  local `x86_64-unknown-linux-musl` cross build **586,088 bytes** — all
+  strictly <1,000,000 and within <=920 KB AArch64 / <=960 KB x86_64 targets.
+  Default `cargo tree -p rustllm-cli` contains zero GPU crates. macOS arm64
+  size is printed by the `macos-aarch64` CI job and guarded `<1,000,000` bytes
+  together with the other runners.
 - **GPU status:** Vulkan is runtime-verified via Mesa lavapipe (software
   Vulkan) on the phone; CUDA and Metal are compile/PTX/MSL-validated with
   hardware-gated `gpu_parity` tests and graceful fallback. Real NVIDIA, Apple,
@@ -228,13 +234,16 @@ cargo build --release
 ./target/release/rustllm-bench ... --json
 ```
 
-Release profile: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`,
-`strip = true`, `panic = "abort"` (workspace `Cargo.toml`); `.cargo/config.toml`
-also disables unwind tables on Linux/Android/macOS, drops the build ID on
-Linux/Android, and enables MSVC `/OPT:REF` + `/OPT:ICF` on Windows (Windows
-targets require unwind tables, so that flag is intentionally not disabled
-there). This keeps the default stripped CPU binary strictly <1,000,000 bytes
-on every platform.
+Release profile: `opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`,
+`strip = true`, `panic = "abort"` (workspace `Cargo.toml`). `opt-level = "s"`
+was needed to keep the native Linux x86_64 glibc build below 1,000,000 bytes
+(prebuilt std sections added ~200 KB versus the build-std musl cross build);
+paired AArch64 Qwen2.5 decode timing measured the same 17.5 tok/s as
+`opt-level = 3`. `.cargo/config.toml` also disables unwind tables on
+Linux/Android/macOS, drops the build ID on Linux/Android, and enables MSVC
+`/OPT:REF` + `/OPT:ICF` on Windows (Windows targets require unwind tables, so
+that flag is intentionally not disabled there). This keeps the default
+stripped CPU binary strictly <1,000,000 bytes on every platform.
 
 ## Implementation summary by phase
 
@@ -598,8 +607,10 @@ on every platform.
 - **Synthetic CI fixture**: `scripts/make_synthetic_gguf.py` writes a tiny
   deterministic GGUF v3 model (no downloads) used by headless CI `plan`/fallback
   checks.
-- **Local verification for this phase** (AArch64 phone + cross-target checks):
-  default workspace **100 tests pass** in `cargo test --workspace --release`;
+- **Local verification for this phase** (AArch64 phone + cross-target checks +
+  CI runs `52095535017`, `52099567885`, `52102661445`): default workspace **100
+  tests pass** in `cargo test --workspace --release` under the final
+  `opt-level = "s"` profile;
   zero-alloc tests (`zero_alloc`, `moe_zero_alloc`, `speculative_zero_alloc`)
   pass; Vulkan feature suite **4 lib tests pass** on lavapipe plus ignored
   `gpu_parity` passes; `cargo clippy --workspace --all-targets -- -D warnings`
@@ -610,18 +621,23 @@ on every platform.
   0; `--gpu-strict` exit 2; `--gpu-layers off` zero stderr), lavapipe
   `plan --gpu-layers auto` pins 2/2 synthetic layers, and Qwen2.5-0.5B
   8-token greedy output matches CPU byte-for-byte with `--gpu-layers 1
-  --gpu-strict` for both F16 and Q8_0 KV. Default stripped CPU sizes:
-  **AArch64 900,344 bytes**, **x86_64-unknown-linux-musl 809,896 bytes**;
-  default `cargo tree -p rustllm-cli` contains zero GPU crates. Workflows were
+  --gpu-strict` for both F16 and Q8_0 KV. Default stripped CPU sizes after
+  switching release codegen to `opt-level = "s"`: **AArch64 Android/Termux
+  743,200 bytes**, **CI NDK Android arm64 752,184 bytes**, **CI Linux x86_64
+  glibc 840,440 bytes**, **CI Windows x86_64 629,248 bytes**,
+  **`x86_64-unknown-linux-musl` cross build 586,088 bytes**; default
+  `cargo tree -p rustllm-cli` contains zero GPU crates. Workflows were
   YAML-validated (`PyYAML 6.0.5`), all bash `run` blocks checked with `bash -n`,
   PowerShell blocks balance-checked, and the release job's SHA256SUMS +
   `RELEASE_BODY.md` generation dry-run with 12 mock artifacts (12 table rows,
   12 checksum entries).
-- **Honest audit trail**: GitHub Actions workflows have **not yet run on
-  GitHub** at commit time (push required — badges above show actual status);
-  Windows/macOS native binary sizes and `xcrun metal` compile results are
-  produced by CI on first push; CUDA/Metal/real Vulkan GPU runtime parity and
-  throughput benchmarks remain **pending real GPU silicon** (see `GAPS.md`).
+- **Honest audit trail**: GitHub Actions has now executed on `main` (see
+  `GAPS.md` CI run log). Native Linux x86_64, Windows x86_64 and Android arm64
+  jobs are green including size guards and headless GPU checks; macOS arm64
+  runs real ARM64 tests, prints the native size, and executes Metal parity
+  tests on an Apple Paravirtual GPU. CUDA/real mobile/desktop Vulkan GPU
+  parity and all real-GPU throughput benchmarks remain **pending dedicated GPU
+  silicon** (see `GAPS.md`).
 
 ### Phase 1 — Zero-copy GGUF v3 loader (`core::gguf`, `core::config`, `core::model`)
 - Bounds-checked GGUF v3 parser over `memmap2`; metadata KVs are validated and
@@ -967,10 +983,12 @@ this AArch64 phone **100 tests pass** in `cargo test --workspace --release`
 (plus **4 Vulkan feature lib tests** + ignored `gpu_parity` on lavapipe);
 clippy is clean for host, x86_64-linux-musl, aarch64-apple-darwin, and
 x86_64-pc-windows-msvc cross checks and for compiled-in GPU features. Default
-stripped CPU binary sizes are **900,344 bytes** (AArch64 Android/Termux) and
-**809,896 bytes** (`x86_64-unknown-linux-musl` with `-Z build-std=std
--Z build-std-features=panic-unwind`), both <1,000,000 and within target
-thresholds. Real-model speculative benchmarks and exact parity checks are
+stripped CPU binary sizes are **743,200 bytes** (AArch64 Android/Termux) and
+**586,088 bytes** (`x86_64-unknown-linux-musl` with `-Z build-std=std
+-Z build-std-features=panic-unwind`), both <1,000,000 and well within target
+thresholds; CI native sizes are **840,440 bytes** (Linux x86_64), **752,184
+bytes** (Android NDK arm64), **629,248 bytes** (Windows x86_64), and macOS
+arm64 is measured by the `macos-aarch64` CI job. Real-model speculative benchmarks and exact parity checks are
 recorded in `bench/results/speculative.md` / `.json`; GPU verification details
 are in `bench/results/gpu_backends.md`; CI/release workflows and their local
 validation are logged in `GAPS.md`. Earlier native x86_64 Linux verification
