@@ -14,6 +14,8 @@ struct _mslBufferSizes {
 
 typedef float type_1[1];
 typedef uint type_3[1];
+// Fixed-size params binding avoids Apple clang -Warray-bounds on naga's runtime-sized array[1] lowering.
+typedef uint params_t[16];
 struct type_4 {
     float inner[256];
 };
@@ -42,7 +44,7 @@ kernel void flash_attn(
 , device type_1 const& kbuf [[buffer(1)]]
 , device type_1 const& vbuf [[buffer(2)]]
 , device type_1& out [[buffer(3)]]
-, device type_3 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , threadgroup type_4& acc
 , threadgroup type_5& red
 , threadgroup type_6& sh

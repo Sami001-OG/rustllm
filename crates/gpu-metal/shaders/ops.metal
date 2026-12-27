@@ -13,6 +13,8 @@ struct _mslBufferSizes {
 
 typedef float type_1[1];
 typedef uint type_3[1];
+// Fixed-size params binding avoids Apple clang -Warray-bounds on naga's runtime-sized array[1] lowering.
+typedef uint params_t[16];
 struct type_4 {
     float inner[64];
 };
@@ -28,7 +30,7 @@ kernel void rmsnorm(
 , device type_1 const& a [[buffer(0)]]
 , device type_1 const& b [[buffer(1)]]
 , device type_1& c [[buffer(2)]]
-, device type_3 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , threadgroup type_4& red
 , threadgroup type_5& sh
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
@@ -146,7 +148,7 @@ kernel void rope(
 , device type_1& a [[buffer(0)]]
 , device type_1 const& b [[buffer(1)]]
 , device type_1 const& c [[buffer(2)]]
-, device type_3 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {
     uint ia = {};
@@ -190,7 +192,7 @@ kernel void swiglu(
 , device type_1 const& a [[buffer(0)]]
 , device type_1 const& b [[buffer(1)]]
 , device type_1& c [[buffer(2)]]
-, device type_3 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {
     uint n_1 = params[0];
@@ -211,7 +213,7 @@ kernel void softmax(
   metal::uint3 lid_1 [[thread_position_in_threadgroup]]
 , uint __local_invocation_index [[thread_index_in_threadgroup]]
 , device type_1& a [[buffer(0)]]
-, device type_3 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , threadgroup type_4& red
 , threadgroup type_5& sh
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
@@ -377,7 +379,7 @@ kernel void add_residual(
   metal::uint3 gid_2 [[thread_position_in_grid]]
 , device type_1& a [[buffer(0)]]
 , device type_1 const& b [[buffer(1)]]
-, device type_3 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {
     uint n_3 = params[0];
@@ -398,7 +400,7 @@ kernel void axpy(
   metal::uint3 gid_3 [[thread_position_in_grid]]
 , device type_1& a [[buffer(0)]]
 , device type_1 const& b [[buffer(1)]]
-, device type_3 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {
     uint n_4 = params[0];
@@ -423,7 +425,7 @@ kernel void dot(
 , device type_1 const& a [[buffer(0)]]
 , device type_1 const& b [[buffer(1)]]
 , device type_1& c [[buffer(2)]]
-, device type_3 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , threadgroup type_4& red
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {

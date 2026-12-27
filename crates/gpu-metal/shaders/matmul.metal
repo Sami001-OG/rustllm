@@ -13,6 +13,8 @@ struct _mslBufferSizes {
 
 typedef uint type_1[1];
 typedef float type_3[1];
+// Fixed-size params binding avoids Apple clang -Warray-bounds on naga's runtime-sized array[1] lowering.
+typedef uint params_t[16];
 
 uint byte_at(
     uint off,
@@ -139,7 +141,7 @@ kernel void matmul_f32_(
 , device type_1 const& weights [[buffer(0)]]
 , device type_3 const& xs [[buffer(1)]]
 , device type_3& out [[buffer(2)]]
-, device type_1 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {
     float acc = 0.0;
@@ -192,7 +194,7 @@ kernel void matmul_q4_k(
 , device type_1 const& weights [[buffer(0)]]
 , device type_3 const& xs [[buffer(1)]]
 , device type_3& out [[buffer(2)]]
-, device type_1 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {
     float acc_1 = 0.0;
@@ -310,7 +312,7 @@ kernel void matmul_q6_k(
 , device type_1 const& weights [[buffer(0)]]
 , device type_3 const& xs [[buffer(1)]]
 , device type_3& out [[buffer(2)]]
-, device type_1 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {
     float acc_2 = 0.0;
@@ -449,7 +451,7 @@ kernel void matmul_q8_0_(
 , device type_1 const& weights [[buffer(0)]]
 , device type_3 const& xs [[buffer(1)]]
 , device type_3& out [[buffer(2)]]
-, device type_1 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {
     float acc_3 = 0.0;
@@ -529,7 +531,7 @@ kernel void matmul_tq1_0_(
 , device type_1 const& weights [[buffer(0)]]
 , device type_3 const& xs [[buffer(1)]]
 , device type_3& out [[buffer(2)]]
-, device type_1 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {
     float acc_4 = 0.0;
@@ -738,7 +740,7 @@ kernel void matmul_tq2_0_(
 , device type_1 const& weights [[buffer(0)]]
 , device type_3 const& xs [[buffer(1)]]
 , device type_3& out [[buffer(2)]]
-, device type_1 const& params [[buffer(7)]]
+, device params_t const& params [[buffer(7)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {
     float acc_5 = 0.0;
