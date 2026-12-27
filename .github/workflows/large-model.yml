@@ -76,6 +76,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --release --locked -p rustllm-kernels --lib -- --nocapture 2>&1 | tee logs/kernels.log
+          cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_kernels -- --ignored --nocapture 2>&1 | tee logs/kernel-bench.log
 
       - name: Build pinned llama.cpp CPU llama-bench and llama-tokenize
         shell: bash

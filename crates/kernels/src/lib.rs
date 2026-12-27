@@ -38,6 +38,8 @@ mod x86;
 #[cfg(target_arch = "x86_64")]
 mod x86_decode;
 #[cfg(target_arch = "x86_64")]
+mod x86_decode_v1;
+#[cfg(target_arch = "x86_64")]
 mod x86_prefill;
 #[cfg(target_arch = "x86_64")]
 mod x86_tiles;
@@ -187,7 +189,12 @@ impl ComputeContext {
     }
 
     #[inline]
-    fn par_for_limited<F: Fn(usize, usize) + Sync>(&self, n_tasks: usize, max_threads: usize, f: F) {
+    fn par_for_limited<F: Fn(usize, usize) + Sync>(
+        &self,
+        n_tasks: usize,
+        max_threads: usize,
+        f: F,
+    ) {
         match &self.pool {
             Some(p) => p.parallel_for_limited(n_tasks, max_threads, f),
             None => {
@@ -223,8 +230,12 @@ fn cast_blocks<T: bytemuck::Pod>(bytes: &[u8]) -> Result<&[T], String> {
 /// Dequantize a raw tensor row (or any contiguous run of quant blocks) into
 /// `out`. Returns an error for unsupported types or length mismatches.
 pub fn dequantize_raw(ty: TensorType, bytes: &[u8], out: &mut [f32]) -> Result<(), String> {
-    let be = ty.block_elems().ok_or_else(|| format!("unknown block size for {}", ty.name()))?;
-    let bb = ty.block_bytes().ok_or_else(|| format!("unknown block bytes for {}", ty.name()))?;
+    let be = ty
+        .block_elems()
+        .ok_or_else(|| format!("unknown block size for {}", ty.name()))?;
+    let bb = ty
+        .block_bytes()
+        .ok_or_else(|| format!("unknown block bytes for {}", ty.name()))?;
     if !out.len().is_multiple_of(be) {
         return Err(format!(
             "output length {} is not a multiple of block size {be} for {}",
@@ -271,7 +282,12 @@ pub fn dequantize_raw(ty: TensorType, bytes: &[u8], out: &mut [f32]) -> Result<(
         TensorType::IQ4_XS => dequantize_iq4_xs_dispatch(bytes, out)?,
         TensorType::TQ1_0 => dequantize_tq1_0_dispatch(bytes, out)?,
         TensorType::TQ2_0 => dequantize_tq2_0_dispatch(bytes, out)?,
-        other => return Err(format!("dequantization not implemented for {}", other.name())),
+        other => {
+            return Err(format!(
+                "dequantization not implemented for {}",
+                other.name()
+            ))
+        }
     }
     Ok(())
 }
@@ -330,7 +346,9 @@ impl QuantScratch {
     pub fn tile_bytes(cols: usize, batch: usize) -> usize {
         #[cfg(target_arch = "x86_64")]
         if raw_k_vnni_available() {
-            return cols.div_ceil(256).max(1) * (batch / 16) * core::mem::size_of::<x86_tiles::Tile>();
+            return cols.div_ceil(256).max(1)
+                * (batch / 16)
+                * core::mem::size_of::<x86_tiles::Tile>();
         }
         0
     }
@@ -348,7 +366,10 @@ impl QuantScratch {
         // faulted when written, keeping peak RSS equal to actually-used scratch.
         Ok(Self {
             #[cfg(target_arch = "x86_64")]
-            tiles: zeroed_vec(Self::tile_bytes(max_cols, mb) / core::mem::size_of::<x86_tiles::Tile>(), "VNNI activation tiles")?,
+            tiles: zeroed_vec(
+                Self::tile_bytes(max_cols, mb) / core::mem::size_of::<x86_tiles::Tile>(),
+                "VNNI activation tiles",
+            )?,
             q8_0: zeroed_vec(nb0 * mb, "Q8_0 activation blocks")?,
             q8_k: zeroed_vec(nbk * mb, "Q8_K activation blocks")?,
             dequant_row: zeroed_vec(max_cols.max(1), "dequantized weight row")?,
@@ -977,18 +998,14 @@ unsafe fn gemm_k_dotprod(
                 if x.len() != nrows * nb {
                     return Err("Q4_K GEMM row chunk length mismatch".into());
                 }
-                neon_prefill::gemm_q4_k_q8_k_dotprod(
-                    x, q8_all, nb, nrows, batch, out, out_stride,
-                );
+                neon_prefill::gemm_q4_k_q8_k_dotprod(x, q8_all, nb, nrows, batch, out, out_stride);
             }
             TensorType::Q6_K => {
                 let x: &[BlockQ6_K] = cast_blocks(raw)?;
                 if x.len() != nrows * nb {
                     return Err("Q6_K GEMM row chunk length mismatch".into());
                 }
-                neon_prefill::gemm_q6_k_q8_k_dotprod(
-                    x, q8_all, nb, nrows, batch, out, out_stride,
-                );
+                neon_prefill::gemm_q6_k_q8_k_dotprod(x, q8_all, nb, nrows, batch, out, out_stride);
             }
             _ => return Err("gemm_k_dotprod called with non-K type".into()),
         }
@@ -1287,9 +1304,7 @@ unsafe fn packed_gemv_chunk(
     nbk: usize,
 ) -> Result<(), String> {
     let nb_col = match ty {
-        TensorType::Q4_K | TensorType::Q6_K | TensorType::TQ1_0 | TensorType::TQ2_0 => {
-            ncols / QK_K
-        }
+        TensorType::Q4_K | TensorType::Q6_K | TensorType::TQ1_0 | TensorType::TQ2_0 => ncols / QK_K,
         TensorType::Q5_0 => ncols / QK8_0,
         _ => return Ok(()),
     };
@@ -1309,20 +1324,20 @@ unsafe fn packed_gemv_chunk(
         .ok_or_else(|| "packed weight slice out of bounds".to_string())?;
     match ty {
         TensorType::Q4_K => {
-            let blocks: &[PackedQ4KBlock4] = bytemuck::try_cast_slice(slice)
-                .map_err(|_| "packed Q4_K alignment".to_string())?;
+            let blocks: &[PackedQ4KBlock4] =
+                bytemuck::try_cast_slice(slice).map_err(|_| "packed Q4_K alignment".to_string())?;
             let y = q8_k_all.get_unchecked(tok * nbk..tok * nbk + nb_col);
             gemv_q4k_packed_dispatch(resolved, blocks, nb_col, y, out_slice);
         }
         TensorType::Q6_K => {
-            let blocks: &[PackedQ6KBlock4] = bytemuck::try_cast_slice(slice)
-                .map_err(|_| "packed Q6_K alignment".to_string())?;
+            let blocks: &[PackedQ6KBlock4] =
+                bytemuck::try_cast_slice(slice).map_err(|_| "packed Q6_K alignment".to_string())?;
             let y = q8_k_all.get_unchecked(tok * nbk..tok * nbk + nb_col);
             gemv_q6k_packed_dispatch(resolved, blocks, nb_col, y, out_slice);
         }
         TensorType::Q5_0 => {
-            let blocks: &[PackedQ5_0Block4] = bytemuck::try_cast_slice(slice)
-                .map_err(|_| "packed Q5_0 alignment".to_string())?;
+            let blocks: &[PackedQ5_0Block4] =
+                bytemuck::try_cast_slice(slice).map_err(|_| "packed Q5_0 alignment".to_string())?;
             let y = q8_0_all.get_unchecked(tok * nb0..tok * nb0 + nb_col);
             gemv_q5_0_packed_dispatch(resolved, blocks, nb_col, y, out_slice);
         }
@@ -1379,7 +1394,15 @@ unsafe fn x86_raw_gemm(
                 } else if vnni {
                     let done = x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride);
                     if done < batch {
-                        x86_prefill::gemm_q4(blocks, &y[done * nbk..], nbk, count, batch - done, out.add(done * out_stride), out_stride);
+                        x86_prefill::gemm_q4(
+                            blocks,
+                            &y[done * nbk..],
+                            nbk,
+                            count,
+                            batch - done,
+                            out.add(done * out_stride),
+                            out_stride,
+                        );
                     }
                 } else if use512 {
                     x86::gemm_q4_k_q8_k_avx512(blocks, y, nbk, count, batch, out, out_stride);
@@ -1401,7 +1424,15 @@ unsafe fn x86_raw_gemm(
                 } else if vnni {
                     let done = x86_tiles::q6(blocks, tiles, nbk, count, out, out_stride);
                     if done < batch {
-                        x86_prefill::gemm_q6(blocks, &y[done * nbk..], nbk, count, batch - done, out.add(done * out_stride), out_stride);
+                        x86_prefill::gemm_q6(
+                            blocks,
+                            &y[done * nbk..],
+                            nbk,
+                            count,
+                            batch - done,
+                            out.add(done * out_stride),
+                            out_stride,
+                        );
                     }
                 } else if use512 {
                     x86::gemm_q6_k_q8_k_avx512(blocks, y, nbk, count, batch, out, out_stride);
@@ -1452,7 +1483,9 @@ fn matmul_multi_impl(
 ) -> Result<(), String> {
     let nw = weights.len();
     if nw == 0 || nw > MAX_MULTI_WEIGHTS {
-        return Err(format!("matmul_multi supports 1..={MAX_MULTI_WEIGHTS} weights"));
+        return Err(format!(
+            "matmul_multi supports 1..={MAX_MULTI_WEIGHTS} weights"
+        ));
     }
     if ys.len() != nw {
         return Err("output slice count does not match weight count".into());
@@ -1553,7 +1586,9 @@ fn matmul_multi_impl(
 
     let nb0 = if need_q8_0 {
         if !ncols.is_multiple_of(QK8_0) {
-            return Err(format!("ncols {ncols} not a multiple of 32 for legacy quants"));
+            return Err(format!(
+                "ncols {ncols} not a multiple of 32 for legacy quants"
+            ));
         }
         ncols / QK8_0
     } else {
@@ -1644,7 +1679,8 @@ fn matmul_multi_impl(
     let mut work_units = 0usize;
     for mw in weights.iter() {
         if resolved.f32_dequant || matches!(mw.ty, TensorType::F32 | TensorType::F16) {
-            work_units = work_units.saturating_add(mw.nrows.saturating_mul(ncols).saturating_mul(batch) / 32);
+            work_units = work_units
+                .saturating_add(mw.nrows.saturating_mul(ncols).saturating_mul(batch) / 32);
         } else {
             let nb = match mw.ty {
                 TensorType::Q4_0
@@ -1657,7 +1693,8 @@ fn matmul_multi_impl(
                 TensorType::Q4_K | TensorType::Q5_K | TensorType::Q6_K => ncols / 256,
                 _ => 1,
             };
-            work_units = work_units.saturating_add(mw.nrows.saturating_mul(nb).saturating_mul(batch));
+            work_units =
+                work_units.saturating_add(mw.nrows.saturating_mul(nb).saturating_mul(batch));
         }
     }
     let max_threads = ctx.threads();
@@ -1684,7 +1721,9 @@ fn matmul_multi_impl(
         // Keep vocabulary projection streams long enough for the prefetcher.
         // Avoid increasing the tail latency of smaller layer projections.
         let limit = if cfg!(all(target_arch = "aarch64", target_os = "android"))
-            && batch == 1 && rows >= 16384 && weights[w].ty == TensorType::Q8_0
+            && batch == 1
+            && rows >= 16384
+            && weights[w].ty == TensorType::Q8_0
         {
             128
         } else {
@@ -1719,8 +1758,12 @@ fn matmul_multi_impl(
     #[cfg(target_arch = "x86_64")]
     let allow_x86_raw = ctx.backend() != KernelBackend::Scalar;
     #[cfg(target_arch = "x86_64")]
-    let tiles = if allow_x86_raw && !packed_per_token_batch && nbk > 0 && batch >= 16
-        && raw_k_vnni_available() && scratch.tiles.len() >= (batch / 16) * nbk
+    let tiles = if allow_x86_raw
+        && !packed_per_token_batch
+        && nbk > 0
+        && batch >= 16
+        && raw_k_vnni_available()
+        && scratch.tiles.len() >= (batch / 16) * nbk
     {
         let dst = &mut scratch.tiles[..(batch / 16) * nbk];
         x86_tiles::pack(q8_k_all, nbk, dst);
@@ -1746,7 +1789,6 @@ fn matmul_multi_impl(
         let q8_k_tok = nbk;
         let out_base = out_ptrs_ref[w].0;
 
-
         // Fast path: decode with a cache-optimal 4-row interleaved packed copy
         // when the model was loaded with repacking enabled. Verification batches
         // loop tokens through the same packed GEMV kernel to stay bit-identical
@@ -1766,8 +1808,9 @@ fn matmul_multi_impl(
                 // Q6_K/Q5_0; the packed fallback for those two formats is
                 // scalar-only there, so bypass it in favor of the raw path.
                 #[cfg(target_arch = "x86_64")]
-                let valid_type =
-                    valid_type && allow_x86_raw && !matches!(ty, TensorType::Q6_K | TensorType::Q5_0);
+                let valid_type = valid_type
+                    && allow_x86_raw
+                    && !matches!(ty, TensorType::Q6_K | TensorType::Q5_0);
                 if valid_type {
                     if batch == 1 {
                         let out_slice =
@@ -1891,8 +1934,14 @@ fn matmul_multi_impl(
                         Ok(blocks) => {
                             let y = q8_0_all.get_unchecked(..batch * nb_q8);
                             gemm_tq1_0_dispatch(
-                                resolved, blocks, y, nb_q8, count, batch,
-                                out_base.add(r0), mw.nrows,
+                                resolved,
+                                blocks,
+                                y,
+                                nb_q8,
+                                count,
+                                batch,
+                                out_base.add(r0),
+                                mw.nrows,
                             );
                             true
                         }
@@ -1902,8 +1951,14 @@ fn matmul_multi_impl(
                         Ok(blocks) => {
                             let y = q8_0_all.get_unchecked(..batch * nb_q8);
                             gemm_tq2_0_dispatch(
-                                resolved, blocks, y, nb_q8, count, batch,
-                                out_base.add(r0), mw.nrows,
+                                resolved,
+                                blocks,
+                                y,
+                                nb_q8,
+                                count,
+                                batch,
+                                out_base.add(r0),
+                                mw.nrows,
                             );
                             true
                         }
@@ -2047,17 +2102,18 @@ fn matmul_multi_impl(
                             let row_h = cast_blocks::<u16>(raw).unwrap();
                             dot_f16_f32(ctx, row_h, x)
                         }
-                        TensorType::Q4_0 | TensorType::Q5_0 | TensorType::Q8_0
-                        | TensorType::Q4_1 | TensorType::Q5_1 => {
-                            let q8 = unsafe {
-                                q8_0_all.get_unchecked(t * q8_0_tok..(t + 1) * q8_0_tok)
-                            };
+                        TensorType::Q4_0
+                        | TensorType::Q5_0
+                        | TensorType::Q8_0
+                        | TensorType::Q4_1
+                        | TensorType::Q5_1 => {
+                            let q8 =
+                                unsafe { q8_0_all.get_unchecked(t * q8_0_tok..(t + 1) * q8_0_tok) };
                             unsafe { dot_q8_0_family(resolved, ty, raw, q8).unwrap_or(f32::NAN) }
                         }
                         TensorType::Q4_K | TensorType::Q5_K | TensorType::Q6_K => {
-                            let q8 = unsafe {
-                                q8_k_all.get_unchecked(t * q8_k_tok..(t + 1) * q8_k_tok)
-                            };
+                            let q8 =
+                                unsafe { q8_k_all.get_unchecked(t * q8_k_tok..(t + 1) * q8_k_tok) };
                             unsafe { dot_k_family(resolved, ty, raw, q8).unwrap_or(f32::NAN) }
                         }
                         _ => f32::NAN,
@@ -2090,10 +2146,18 @@ pub fn matvec(
     scratch: &mut QuantScratch,
 ) -> Result<(), String> {
     if x.len() != weight.ncols {
-        return Err(format!("input length {} != ncols {}", x.len(), weight.ncols));
+        return Err(format!(
+            "input length {} != ncols {}",
+            x.len(),
+            weight.ncols
+        ));
     }
     if y.len() != weight.nrows {
-        return Err(format!("output length {} != nrows {}", y.len(), weight.nrows));
+        return Err(format!(
+            "output length {} != nrows {}",
+            y.len(),
+            weight.nrows
+        ));
     }
     let mut ys = [y];
     matmul_multi(ctx, &[*weight], x, 1, &mut ys, scratch)
@@ -2134,7 +2198,9 @@ mod tests {
     use super::*;
 
     fn lcg(state: &mut u64) -> u32 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (*state >> 32) as u32
     }
 
@@ -2164,7 +2230,9 @@ mod tests {
             TensorType::Q4_0 => {
                 let d = 0.05f32;
                 let blocks: Vec<BlockQ4_0> = w
-                    .as_chunks::<32>().0.iter()
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
                     .map(|c| {
                         let mut b = BlockQ4_0::default();
                         b.d = f32_to_f16(d);
@@ -2180,7 +2248,9 @@ mod tests {
             }
             TensorType::Q4_1 => {
                 let blocks: Vec<BlockQ4_1> = w
-                    .as_chunks::<32>().0.iter()
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
                     .map(|_| {
                         let mut b = BlockQ4_1::default();
                         b.d = f32_to_f16(0.02);
@@ -2198,7 +2268,9 @@ mod tests {
             TensorType::Q5_0 => {
                 let d = 0.05f32;
                 let blocks: Vec<BlockQ5_0> = w
-                    .as_chunks::<32>().0.iter()
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
                     .map(|c| {
                         let mut b = BlockQ5_0::default();
                         b.d = f32_to_f16(d);
@@ -2222,7 +2294,9 @@ mod tests {
             }
             TensorType::Q5_1 => {
                 let blocks: Vec<BlockQ5_1> = w
-                    .as_chunks::<32>().0.iter()
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
                     .map(|_| {
                         let mut b = BlockQ5_1::default();
                         b.d = f32_to_f16(0.02);
@@ -2373,10 +2447,16 @@ mod tests {
         x[1024..1280].fill(f32::from_bits(1));
         let mut actual = vec![BlockQ8_0::default(); x.len() / 32];
         quantize_row_q8_0(&ctx, &x, &mut actual);
-        assert_eq!(bytemuck::cast_slice::<_, u8>(&actual), bytemuck::cast_slice::<_, u8>(&make_q8_0(&x)));
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&actual),
+            bytemuck::cast_slice::<_, u8>(&make_q8_0(&x))
+        );
         let mut actual = vec![BlockQ8_K::default(); x.len() / 256];
         quantize_row_q8_k(&ctx, &x, &mut actual);
-        assert_eq!(bytemuck::cast_slice::<_, u8>(&actual), bytemuck::cast_slice::<_, u8>(&make_q8_k(&x)));
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&actual),
+            bytemuck::cast_slice::<_, u8>(&make_q8_k(&x))
+        );
     }
 
     #[test]
@@ -2405,7 +2485,11 @@ mod tests {
                     expected += a * b;
                 }
                 let q8_0 = make_q8_0(&x);
-                let q8_k = if cols % QK_K == 0 { make_q8_k(&x) } else { Vec::new() };
+                let q8_k = if cols % QK_K == 0 {
+                    make_q8_k(&x)
+                } else {
+                    Vec::new()
+                };
                 // Quantized-activation dot is compared against its own reference
                 // using the dequantized activation vector.
                 let xq: Vec<f32> = match ty {
@@ -2437,8 +2521,12 @@ mod tests {
                     TensorType::Q4_K => scalar::dot_q4_k_q8_k(bytemuck::cast_slice(&bytes), &q8_k),
                     TensorType::Q5_K => scalar::dot_q5_k_q8_k(bytemuck::cast_slice(&bytes), &q8_k),
                     TensorType::Q6_K => scalar::dot_q6_k_q8_k(bytemuck::cast_slice(&bytes), &q8_k),
-                    TensorType::TQ1_0 => scalar::dot_tq1_0_q8_0(bytemuck::cast_slice(&bytes), &q8_0),
-                    TensorType::TQ2_0 => scalar::dot_tq2_0_q8_0(bytemuck::cast_slice(&bytes), &q8_0),
+                    TensorType::TQ1_0 => {
+                        scalar::dot_tq1_0_q8_0(bytemuck::cast_slice(&bytes), &q8_0)
+                    }
+                    TensorType::TQ2_0 => {
+                        scalar::dot_tq2_0_q8_0(bytemuck::cast_slice(&bytes), &q8_0)
+                    }
                     _ => unreachable!(),
                 };
                 assert!(
@@ -2538,7 +2626,11 @@ mod tests {
             for r in 0..rows {
                 expected[r] = scalar::dot_f32(&deq_rows[r], &xq);
             }
-            for be in [KernelBackend::Scalar, KernelBackend::NeonBase, KernelBackend::Neon] {
+            for be in [
+                KernelBackend::Scalar,
+                KernelBackend::NeonBase,
+                KernelBackend::Neon,
+            ] {
                 for rows_run in [rows, 4, 1] {
                     let ctx = ComputeContext::new(be, 3).unwrap();
                     let rb = ty.row_bytes(cols).unwrap();
@@ -2550,7 +2642,9 @@ mod tests {
                         assert!(
                             (y[r] - expected[r]).abs() <= 2e-3 * (1.0 + expected[r].abs()),
                             "{be:?} {} rows {rows_run} row {r}: {} vs {}",
-                            ty.name(), y[r], expected[r]
+                            ty.name(),
+                            y[r],
+                            expected[r]
                         );
                     }
                 }
@@ -2592,13 +2686,22 @@ mod tests {
                 for t in 0..batch {
                     let x = &xs[t * cols..(t + 1) * cols];
                     let mut s2 = QuantScratch::new(cols, 1);
-                    matvec(&ctx, &mw, x, &mut expected[t * rows..(t + 1) * rows], &mut s2).unwrap();
+                    matvec(
+                        &ctx,
+                        &mw,
+                        x,
+                        &mut expected[t * rows..(t + 1) * rows],
+                        &mut s2,
+                    )
+                    .unwrap();
                 }
                 for i in 0..batch * rows {
                     assert!(
                         (y[i] - expected[i]).abs() <= 2e-3 * (1.0 + expected[i].abs()),
                         "{} batch {batch} idx {i}: {} vs {}",
-                        ty.name(), y[i], expected[i]
+                        ty.name(),
+                        y[i],
+                        expected[i]
                     );
                 }
             }
@@ -2651,7 +2754,15 @@ mod tests {
             all_ones.push(deq);
         }
         for w in 0..2 {
-            weights.push(MatWeight::new([TensorType::Q4_K, TensorType::Q6_K][w], &all_bytes[w], rows, cols).unwrap());
+            weights.push(
+                MatWeight::new(
+                    [TensorType::Q4_K, TensorType::Q6_K][w],
+                    &all_bytes[w],
+                    rows,
+                    cols,
+                )
+                .unwrap(),
+            );
         }
         let xs: Vec<f32> = (0..batch * cols).map(|_| rand_f32(&mut rng, 1.0)).collect();
         let ctx = ComputeContext::new(KernelBackend::Neon, 3).unwrap();
@@ -2686,7 +2797,9 @@ mod tests {
         // RMSNorm
         let n = 896usize;
         let x: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng, 2.0)).collect();
-        let w: Vec<f32> = (0..n).map(|_| 0.5 + (lcg(&mut rng) % 1000) as f32 / 1000.0).collect();
+        let w: Vec<f32> = (0..n)
+            .map(|_| 0.5 + (lcg(&mut rng) % 1000) as f32 / 1000.0)
+            .collect();
         let mut o_s = vec![0.0f32; n];
         let mut o_n = vec![0.0f32; n];
         rmsnorm(&ctx_scalar, &x, &w, &mut o_s, 1e-5);
@@ -2735,7 +2848,10 @@ mod tests {
             rope(&ctx_scalar, layout, &mut a, heads, hd, hd, &cos, &sin);
             rope(&ctx_neon, layout, &mut b, heads, hd, hd, &cos, &sin);
             for i in 0..a.len() {
-                assert!((a[i] - b[i]).abs() < 1e-5, "rope {layout:?} mismatch at {i}");
+                assert!(
+                    (a[i] - b[i]).abs() < 1e-5,
+                    "rope {layout:?} mismatch at {i}"
+                );
             }
         }
 
@@ -2781,8 +2897,7 @@ mod tests {
                         bytemuck::cast_slice(&data[r * rb..(r + 1) * rb]);
                     let ref_dot = scalar::dot_q4_k_q8_k(row_blocks, &qk);
                     assert!(
-                        (expected_packed[r] - ref_dot).abs()
-                            <= 1e-3 * (1.0 + ref_dot.abs()),
+                        (expected_packed[r] - ref_dot).abs() <= 1e-3 * (1.0 + ref_dot.abs()),
                         "packed scalar mismatch rows={rows} cols={cols} r={r}: {} vs {ref_dot}",
                         expected_packed[r]
                     );
@@ -2859,7 +2974,10 @@ mod tests {
                     }
                     let packed = pack_tensor(ty, &data, rows, cols).unwrap();
                     let packed_bytes = packed.as_bytes();
-                    assert_eq!(packed_bytes.len(), packed_bytes_for(ty, rows, cols).unwrap());
+                    assert_eq!(
+                        packed_bytes.len(),
+                        packed_bytes_for(ty, rows, cols).unwrap()
+                    );
                     let x: Vec<f32> = (0..cols).map(|_| rand_f32(&mut rng, 1.2)).collect();
                     let rb = ty.row_bytes(cols).unwrap();
                     for be in [
@@ -2900,8 +3018,7 @@ mod tests {
                         }
                         for r in 0..rows {
                             assert!(
-                                (y[r] - expected[r]).abs()
-                                    <= 2e-3 * (1.0 + expected[r].abs()),
+                                (y[r] - expected[r]).abs() <= 2e-3 * (1.0 + expected[r].abs()),
                                 "{be:?} packed {} rows={rows} cols={cols} r={r}: {} vs {}",
                                 ty.name(),
                                 y[r],
@@ -2914,7 +3031,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn lowbit_dequant_simd_matches_scalar() {
         let mut rng = 0x55aa_1234_dead_beefu64;
@@ -2924,7 +3040,13 @@ mod tests {
             bytes[off..off + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
         }
         // TQ1_0 and TQ2_0
-        for ty in [TensorType::TQ1_0, TensorType::TQ2_0, TensorType::Q2_K, TensorType::Q3_K, TensorType::IQ4_XS] {
+        for ty in [
+            TensorType::TQ1_0,
+            TensorType::TQ2_0,
+            TensorType::Q2_K,
+            TensorType::Q3_K,
+            TensorType::IQ4_XS,
+        ] {
             let bb = ty.block_bytes().unwrap();
             let nblocks = 4usize;
             let mut bytes = vec![0u8; bb * nblocks];
@@ -2954,11 +3076,21 @@ mod tests {
             // scalar reference
             let mut expected = vec![0.0f32; nblocks * 256];
             match ty {
-                TensorType::TQ1_0 => scalar::dequantize_tq1_0(bytemuck::cast_slice(&bytes), &mut expected),
-                TensorType::TQ2_0 => scalar::dequantize_tq2_0(bytemuck::cast_slice(&bytes), &mut expected),
-                TensorType::Q2_K => scalar::dequantize_q2_k(bytemuck::cast_slice(&bytes), &mut expected),
-                TensorType::Q3_K => scalar::dequantize_q3_k(bytemuck::cast_slice(&bytes), &mut expected),
-                TensorType::IQ4_XS => scalar::dequantize_iq4_xs(bytemuck::cast_slice(&bytes), &mut expected),
+                TensorType::TQ1_0 => {
+                    scalar::dequantize_tq1_0(bytemuck::cast_slice(&bytes), &mut expected)
+                }
+                TensorType::TQ2_0 => {
+                    scalar::dequantize_tq2_0(bytemuck::cast_slice(&bytes), &mut expected)
+                }
+                TensorType::Q2_K => {
+                    scalar::dequantize_q2_k(bytemuck::cast_slice(&bytes), &mut expected)
+                }
+                TensorType::Q3_K => {
+                    scalar::dequantize_q3_k(bytemuck::cast_slice(&bytes), &mut expected)
+                }
+                TensorType::IQ4_XS => {
+                    scalar::dequantize_iq4_xs(bytemuck::cast_slice(&bytes), &mut expected)
+                }
                 _ => unreachable!(),
             }
             let mut actual = vec![0.0f32; nblocks * 256];
@@ -2968,11 +3100,19 @@ mod tests {
                 assert!(a.is_finite() && b.is_finite());
                 max_err = max_err.max((a - b).abs());
             }
-            assert!(max_err < 1e-4, "{} scalar vs SIMD dequant max_abs_err {max_err}", ty.name());
+            assert!(
+                max_err < 1e-4,
+                "{} scalar vs SIMD dequant max_abs_err {max_err}",
+                ty.name()
+            );
             // Hand-check the all-zero TQ blocks decode to -d trits.
             if ty == TensorType::TQ1_0 || ty == TensorType::TQ2_0 {
                 let mut zero = vec![0u8; bb];
-                let d_pos = if ty == TensorType::TQ1_0 { bb - 2 } else { bb - 2 };
+                let d_pos = if ty == TensorType::TQ1_0 {
+                    bb - 2
+                } else {
+                    bb - 2
+                };
                 zero[d_pos..d_pos + 2].copy_from_slice(&f32_to_f16(2.0).to_le_bytes());
                 let mut out = vec![0.0f32; 256];
                 dequantize_raw(ty, &zero, &mut out).unwrap();
@@ -2980,7 +3120,6 @@ mod tests {
             }
         }
     }
-
 
     #[test]
     fn packed_ternary_matvec_matches_raw_reference() {
@@ -2995,7 +3134,10 @@ mod tests {
                     }
                     let packed = pack_tensor(ty, &data, rows, cols).unwrap();
                     let packed_bytes = packed.as_bytes();
-                    assert_eq!(packed_bytes.len(), packed_bytes_for(ty, rows, cols).unwrap());
+                    assert_eq!(
+                        packed_bytes.len(),
+                        packed_bytes_for(ty, rows, cols).unwrap()
+                    );
                     let x: Vec<f32> = (0..cols).map(|_| rand_f32(&mut rng, 1.0)).collect();
                     let mut q8 = vec![BlockQ8_0::default(); cols / 32];
                     scalar::quantize_row_q8_0(&x, &mut q8);
@@ -3073,7 +3215,14 @@ mod tests {
             let mut decoded = vec![0.0; rows * 33];
             for (t, x) in all.chunks_exact(cols).enumerate() {
                 let range = t * rows..(t + 1) * rows;
-                matvec(&scalar_ctx, &mw, x, &mut reference[range.clone()], &mut scratch).unwrap();
+                matvec(
+                    &scalar_ctx,
+                    &mw,
+                    x,
+                    &mut reference[range.clone()],
+                    &mut scratch,
+                )
+                .unwrap();
                 matvec(&ctx, &mw, x, &mut decoded[range], &mut scratch).unwrap();
             }
             for batch in [1, 2, 3, 4, 7, 8, 12, 15, 16, 17, 21, 32, 33] {
@@ -3081,8 +3230,15 @@ mod tests {
                 let mut out = vec![f32::NAN; rows * batch];
                 matmul_multi(&ctx, &[mw], x, batch, &mut [&mut out], &mut scratch).unwrap();
                 for (i, &v) in out.iter().enumerate() {
-                    assert!((v - reference[i]).abs() < 1e-4, "{ty:?} batch={batch} index={i}: {v} vs {}", reference[i]);
-                    assert!((decoded[i] - reference[i]).abs() < 1e-4, "{ty:?} decode index={i}");
+                    assert!(
+                        (v - reference[i]).abs() < 1e-4,
+                        "{ty:?} batch={batch} index={i}: {v} vs {}",
+                        reference[i]
+                    );
+                    assert!(
+                        (decoded[i] - reference[i]).abs() < 1e-4,
+                        "{ty:?} decode index={i}"
+                    );
                 }
                 matmul_multi_verify(&ctx, &[mw], x, batch, &mut [&mut out], &mut scratch).unwrap();
                 assert_eq!(out, decoded[..rows * batch], "{ty:?} verify batch={batch}");
@@ -3154,7 +3310,13 @@ mod tests {
                         let mut y2 = vec![0.0f32; batch * rows];
                         unsafe {
                             x86::gemm_q4_k_q8_k_avx2(
-                                blocks, &qk, nb, rows, batch, y2.as_mut_ptr(), rows,
+                                blocks,
+                                &qk,
+                                nb,
+                                rows,
+                                batch,
+                                y2.as_mut_ptr(),
+                                rows,
                             );
                         }
                         for i in 0..y2.len() {
@@ -3164,11 +3326,20 @@ mod tests {
                             let mut y3 = vec![0.0f32; batch * rows];
                             unsafe {
                                 x86::gemm_q4_k_q8_k_avx512(
-                                    blocks, &qk, nb, rows, batch, y3.as_mut_ptr(), rows,
+                                    blocks,
+                                    &qk,
+                                    nb,
+                                    rows,
+                                    batch,
+                                    y3.as_mut_ptr(),
+                                    rows,
                                 );
                             }
                             for i in 0..y3.len() {
-                                assert!((y3[i] - y_expected[i]).abs() < 1e-4, "Q4_K avx512 gemm {i}");
+                                assert!(
+                                    (y3[i] - y_expected[i]).abs() < 1e-4,
+                                    "Q4_K avx512 gemm {i}"
+                                );
                             }
                         }
                     } else {
@@ -3184,7 +3355,13 @@ mod tests {
                         let mut y2 = vec![0.0f32; batch * rows];
                         unsafe {
                             x86::gemm_q6_k_q8_k_avx2(
-                                blocks, &qk, nb, rows, batch, y2.as_mut_ptr(), rows,
+                                blocks,
+                                &qk,
+                                nb,
+                                rows,
+                                batch,
+                                y2.as_mut_ptr(),
+                                rows,
                             );
                         }
                         for i in 0..y2.len() {
@@ -3194,11 +3371,20 @@ mod tests {
                             let mut y3 = vec![0.0f32; batch * rows];
                             unsafe {
                                 x86::gemm_q6_k_q8_k_avx512(
-                                    blocks, &qk, nb, rows, batch, y3.as_mut_ptr(), rows,
+                                    blocks,
+                                    &qk,
+                                    nb,
+                                    rows,
+                                    batch,
+                                    y3.as_mut_ptr(),
+                                    rows,
                                 );
                             }
                             for i in 0..y3.len() {
-                                assert!((y3[i] - y_expected[i]).abs() < 1e-4, "Q6_K avx512 gemm {i}");
+                                assert!(
+                                    (y3[i] - y_expected[i]).abs() < 1e-4,
+                                    "Q6_K avx512 gemm {i}"
+                                );
                             }
                         }
                     }
@@ -3236,7 +3422,13 @@ mod tests {
                         let mut y2 = vec![0.0f32; batch * rows];
                         unsafe {
                             x86::gemm_q5_0_q8_0_avx2(
-                                blocks, &q8, nb, rows, batch, y2.as_mut_ptr(), rows,
+                                blocks,
+                                &q8,
+                                nb,
+                                rows,
+                                batch,
+                                y2.as_mut_ptr(),
+                                rows,
                             );
                         }
                         for i in 0..y2.len() {
@@ -3246,11 +3438,20 @@ mod tests {
                             let mut y3 = vec![0.0f32; batch * rows];
                             unsafe {
                                 x86::gemm_q5_0_q8_0_avx512(
-                                    blocks, &q8, nb, rows, batch, y3.as_mut_ptr(), rows,
+                                    blocks,
+                                    &q8,
+                                    nb,
+                                    rows,
+                                    batch,
+                                    y3.as_mut_ptr(),
+                                    rows,
                                 );
                             }
                             for i in 0..y3.len() {
-                                assert!((y3[i] - y_expected[i]).abs() < 1e-4, "Q5_0 avx512 gemm {i}");
+                                assert!(
+                                    (y3[i] - y_expected[i]).abs() < 1e-4,
+                                    "Q5_0 avx512 gemm {i}"
+                                );
                             }
                         }
                     } else {
@@ -3266,7 +3467,13 @@ mod tests {
                         let mut y2 = vec![0.0f32; batch * rows];
                         unsafe {
                             x86::gemm_q8_0_q8_0_avx2(
-                                blocks, &q8, nb, rows, batch, y2.as_mut_ptr(), rows,
+                                blocks,
+                                &q8,
+                                nb,
+                                rows,
+                                batch,
+                                y2.as_mut_ptr(),
+                                rows,
                             );
                         }
                         for i in 0..y2.len() {
@@ -3276,11 +3483,20 @@ mod tests {
                             let mut y3 = vec![0.0f32; batch * rows];
                             unsafe {
                                 x86::gemm_q8_0_q8_0_avx512(
-                                    blocks, &q8, nb, rows, batch, y3.as_mut_ptr(), rows,
+                                    blocks,
+                                    &q8,
+                                    nb,
+                                    rows,
+                                    batch,
+                                    y3.as_mut_ptr(),
+                                    rows,
                                 );
                             }
                             for i in 0..y3.len() {
-                                assert!((y3[i] - y_expected[i]).abs() < 1e-4, "Q8_0 avx512 gemm {i}");
+                                assert!(
+                                    (y3[i] - y_expected[i]).abs() < 1e-4,
+                                    "Q8_0 avx512 gemm {i}"
+                                );
                             }
                         }
                     }
@@ -3289,4 +3505,126 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn benchmark_vnni_kernels() {
+        use std::time::Instant;
+        if !raw_k_vnni_available() {
+            eprintln!("VNNI unavailable; skipping kernel benchmark");
+            return;
+        }
+        let cols = 1536;
+        let nb = cols / QK_K;
+        let rows = 3072;
+        let mut rng = 0x29f2_1e0a_bbe7_1111u64;
+        let x: Vec<f32> = (0..cols)
+            .map(|i| rand_f32(&mut rng, 1.5) * ((i % 17) as f32 / 17.0 + 0.2))
+            .collect();
+        let mut q8 = vec![BlockQ8_K::default(); nb * 21];
+        for t in 0..21 {
+            let xt: Vec<f32> = x.iter().map(|v| v * (1.0 + 0.013 * t as f32)).collect();
+            scalar::quantize_row_q8_k(&xt, &mut q8[t * nb..(t + 1) * nb]);
+        }
+        for ty in [TensorType::Q4_K, TensorType::Q6_K] {
+            let mut data = Vec::new();
+            for _ in 0..rows {
+                data.extend_from_slice(&build_row(ty, cols, &mut rng).0);
+            }
+            let bytes = rows * ty.row_bytes(cols).unwrap();
+            assert_eq!(data.len(), bytes);
+            let block_bytes = ty.row_bytes(cols).unwrap() / nb;
+            let q4 = ty == TensorType::Q4_K;
+            let f4: &[BlockQ4_K] = if q4 { bytemuck::cast_slice(&data) } else { &[] };
+            let f6: &[BlockQ6_K] = if !q4 {
+                bytemuck::cast_slice(&data)
+            } else {
+                &[]
+            };
+            let _ = block_bytes;
+            let mut out_new = vec![0.0f32; rows];
+            let mut out_old = vec![0.0f32; rows];
+            let bench_gemv = |new: bool, out: &mut [f32]| {
+                let t = Instant::now();
+                for _ in 0..12 {
+                    unsafe {
+                        if q4 {
+                            if new {
+                                x86_decode::gemv_q4(f4, &q8[..nb], nb, out)
+                            } else {
+                                x86_decode_v1::gemv_q4(f4, &q8[..nb], nb, out)
+                            }
+                        } else if new {
+                            x86_decode::gemv_q6(f6, &q8[..nb], nb, out)
+                        } else {
+                            x86_decode_v1::gemv_q6(f6, &q8[..nb], nb, out)
+                        }
+                    }
+                    std::hint::black_box(&*out);
+                }
+                t.elapsed().as_secs_f64() / 12.0
+            };
+            let tn = bench_gemv(true, &mut out_new);
+            let to = bench_gemv(false, &mut out_old);
+            let diff = out_new
+                .iter()
+                .zip(&out_old)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("{ty:?} GEMV {rows}x{cols}: new {:.3} ms ({:.1} GB/s), old {:.3} ms ({:.1} GB/s), maxdiff {diff:e}", tn * 1e3, bytes as f64 / tn / 1e9, to * 1e3, bytes as f64 / to / 1e9);
+            for batch in [16usize, 21] {
+                let nb16 = batch / 16 * 16;
+                let mut out_a = vec![0.0f32; rows * batch];
+                let mut out_b = vec![0.0f32; rows * batch];
+                let mut tiles: Vec<x86_tiles::Tile> =
+                    vec![bytemuck::Zeroable::zeroed(); nb * (nb16 / 16)];
+                x86_tiles::pack(&q8[..nb16 * nb], nb, &mut tiles);
+                let bench_prefill = |tiled: bool, out: &mut [f32]| {
+                    let t = Instant::now();
+                    for _ in 0..8 {
+                        unsafe {
+                            if q4 {
+                                if tiled {
+                                    x86_tiles::q4(f4, &tiles, nb, rows, out.as_mut_ptr(), rows);
+                                } else {
+                                    x86_prefill::gemm_q4(
+                                        f4,
+                                        &q8[..nb16 * nb],
+                                        nb,
+                                        rows,
+                                        nb16,
+                                        out.as_mut_ptr(),
+                                        rows,
+                                    );
+                                }
+                            } else if tiled {
+                                x86_tiles::q6(f6, &tiles, nb, rows, out.as_mut_ptr(), rows);
+                            } else {
+                                x86_prefill::gemm_q6(
+                                    f6,
+                                    &q8[..nb16 * nb],
+                                    nb,
+                                    rows,
+                                    nb16,
+                                    out.as_mut_ptr(),
+                                    rows,
+                                );
+                            }
+                        }
+                        std::hint::black_box(&*out);
+                    }
+                    t.elapsed().as_secs_f64() / 8.0
+                };
+                let tt = bench_prefill(true, &mut out_a);
+                let tp = bench_prefill(false, &mut out_b);
+                let take = rows * nb16;
+                let diff = out_a[..take]
+                    .iter()
+                    .zip(&out_b[..take])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                eprintln!("{ty:?} GEMM {nb16}x{rows}x{cols}: tile {:.3} ms ({:.1} GB/s), rowtile {:.3} ms ({:.1} GB/s), maxdiff {diff:e}", tt * 1e3, bytes as f64 / tt / 1e9, tp * 1e3, bytes as f64 / tp / 1e9);
+            }
+        }
+    }
 }
