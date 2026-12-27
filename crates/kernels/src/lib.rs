@@ -40,6 +40,8 @@ mod x86_decode;
 #[cfg(target_arch = "x86_64")]
 mod x86_prefill;
 #[cfg(target_arch = "x86_64")]
+mod x86_ops;
+#[cfg(target_arch = "x86_64")]
 mod x86_packed;
 #[cfg(target_arch = "x86_64")]
 mod x86_tiles;
@@ -432,6 +434,13 @@ pub fn quantize_row_q8_k(_ctx: &ComputeContext, x: &[f32], dst: &mut [BlockQ8_K]
 // ---------------------------------------------------------------------------
 
 pub fn dot_f32(ctx: &ComputeContext, a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if ctx.backend() != KernelBackend::Scalar
+        && x86::avx512f_bw_available()
+        && x86::avx2_fma_available()
+    {
+        return unsafe { x86_ops::dot_f32(a, b) };
+    }
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "aarch64")]
     {
@@ -482,6 +491,13 @@ pub fn dot_f16_f32(ctx: &ComputeContext, a: &[u16], b: &[f32]) -> f32 {
 }
 
 pub fn vec_add_inplace(ctx: &ComputeContext, dst: &mut [f32], src: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if ctx.backend() != KernelBackend::Scalar
+        && x86::avx512f_bw_available()
+        && x86::avx2_fma_available()
+    {
+        return unsafe { x86_ops::vec_add_inplace(dst, src) };
+    }
     #[cfg(target_arch = "aarch64")]
     {
         if ctx.resolved().simd != Simd::Scalar {
@@ -493,6 +509,13 @@ pub fn vec_add_inplace(ctx: &ComputeContext, dst: &mut [f32], src: &[f32]) {
 }
 
 pub fn rmsnorm(ctx: &ComputeContext, x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if ctx.backend() != KernelBackend::Scalar
+        && x86::avx512f_bw_available()
+        && x86::avx2_fma_available()
+    {
+        return unsafe { x86_ops::rmsnorm(x, w, out, eps) };
+    }
     #[cfg(target_arch = "aarch64")]
     {
         if ctx.resolved().simd != Simd::Scalar {
@@ -504,6 +527,13 @@ pub fn rmsnorm(ctx: &ComputeContext, x: &[f32], w: &[f32], out: &mut [f32], eps:
 }
 
 pub fn silu(ctx: &ComputeContext, x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if ctx.backend() != KernelBackend::Scalar
+        && x86::avx512f_bw_available()
+        && x86::avx2_fma_available()
+    {
+        return unsafe { x86_ops::silu_mul(x, &[], true) };
+    }
     #[cfg(target_arch = "aarch64")]
     {
         if ctx.resolved().simd != Simd::Scalar {
@@ -516,6 +546,13 @@ pub fn silu(ctx: &ComputeContext, x: &mut [f32]) {
 
 /// In-place fused SwiGLU: `gate[i] = silu(gate[i]) * up[i]`.
 pub fn silu_mul(ctx: &ComputeContext, gate: &mut [f32], up: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if ctx.backend() != KernelBackend::Scalar
+        && x86::avx512f_bw_available()
+        && x86::avx2_fma_available()
+    {
+        return unsafe { x86_ops::silu_mul(gate, up, false) };
+    }
     #[cfg(target_arch = "aarch64")]
     {
         if ctx.resolved().simd != Simd::Scalar {
@@ -528,6 +565,13 @@ pub fn silu_mul(ctx: &ComputeContext, gate: &mut [f32], up: &[f32]) {
 
 /// Numerically stable in-place softmax.
 pub fn softmax(ctx: &ComputeContext, x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if ctx.backend() != KernelBackend::Scalar
+        && x86::avx512f_bw_available()
+        && x86::avx2_fma_available()
+    {
+        return unsafe { x86_ops::softmax(x) };
+    }
     #[cfg(target_arch = "aarch64")]
     {
         if ctx.resolved().simd != Simd::Scalar {
@@ -601,6 +645,13 @@ pub fn weighted_sum(
     n_vec: usize,
     dim: usize,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if ctx.backend() != KernelBackend::Scalar
+        && x86::avx512f_bw_available()
+        && x86::avx2_fma_available()
+    {
+        return unsafe { x86_ops::weighted_sum(weights, v, out, n_vec, dim) };
+    }
     #[cfg(target_arch = "aarch64")]
     {
         if ctx.resolved().simd != Simd::Scalar {
@@ -1781,7 +1832,7 @@ fn matmul_multi_impl(
         // Keep vocabulary projection streams long enough for the prefetcher.
         // Avoid increasing the tail latency of smaller layer projections.
         let limit = if x86_packed {
-            512
+            2048
         } else if cfg!(all(target_arch = "aarch64", target_os = "android"))
             && batch == 1
             && rows >= 16384
