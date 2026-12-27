@@ -495,7 +495,7 @@ fn layer_index(name: &str, n_layers: usize) -> Option<usize> {
     (idx < n_layers).then_some(idx)
 }
 
-fn build_inventory(cfg: &ModelConfig, gguf: &GgufFile, sidecar: bool) -> Inventory {
+fn build_inventory(cfg: &ModelConfig, gguf: &GgufFile) -> Inventory {
     let n = cfg.n_layers;
     let mut inv = Inventory {
         total_tensor_bytes: 0,
@@ -520,9 +520,6 @@ fn build_inventory(cfg: &ModelConfig, gguf: &GgufFile, sidecar: bool) -> Invento
         }
     }
     for (name, ty, rows, cols) in eligible_jobs(gguf) {
-        if !sidecar && !crate::packfile::needs_memory_pack(ty) {
-            continue;
-        }
         let raw = gguf
             .tensor(&name)
             .map(|v| v.info().byte_len as u64)
@@ -1019,7 +1016,7 @@ pub fn plan_model_path_with_draft(
     let mut plan = plan_model_path(target_path, policy, budget)?;
     let draft_gguf = GgufFile::open(draft_path, policy)?;
     let draft_cfg = ModelConfig::from_gguf(&draft_gguf)?;
-    let draft_inv = build_inventory(&draft_cfg, &draft_gguf, false);
+    let draft_inv = build_inventory(&draft_cfg, &draft_gguf);
     let ctx = plan.planned_ctx.max(1);
     let draft_kv = kv_cache_bytes(&draft_cfg, plan.kv_dtype, ctx).ok_or_else(|| {
         CoreError::Config(format!(
@@ -1073,7 +1070,7 @@ pub fn plan_model_with(
         };
         (valid, bytes)
     };
-    let inv = build_inventory(cfg, gguf, sidecar_valid);
+    let inv = build_inventory(cfg, gguf);
     plan_inventory(cfg, &inv, budget, sys, gpu, sidecar_valid, sidecar_file_bytes)
 }
 

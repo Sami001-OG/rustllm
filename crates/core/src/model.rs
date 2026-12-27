@@ -143,7 +143,10 @@ pub enum RepackMode {
 /// A loaded GGUF model: memory map + validated hyper-parameters.
 enum PackedStore {
     None,
-    Memory(HashMap<String, PackedTensorData>),
+    Memory {
+        portable: HashMap<String, PackedTensorData>,
+        x86: HashMap<String, Vec<u8>>,
+    },
     /// Offline `.rustllm-pack` sidecar mapped read-only (no duplicate
     /// resident weight buffers; raw GGUF weight pages are never touched for
     /// packed tensors).
@@ -191,22 +194,27 @@ impl Model {
                 }
                 _ => {
                     let jobs = eligible_jobs(&gguf);
-                    let mut map: HashMap<String, PackedTensorData> = HashMap::new();
+                    let mut portable: HashMap<String, PackedTensorData> = HashMap::new();
+                    let mut x86: HashMap<String, Vec<u8>> = HashMap::new();
                     for (name, ty, rows, cols) in jobs {
-                        if !crate::packfile::needs_memory_pack(ty) {
-                            continue;
-                        }
                         let data = gguf
                             .tensor(&name)
                             .ok_or_else(|| CoreError::Config(format!("missing tensor `{name}`")))?
                             .data();
+                        if let Some(packed) = rustllm_kernels::pack_tensor_x86(ty, data, rows, cols)
+                            .map_err(CoreError::Kernel)?
+                        {
+                            repacked_bytes += packed.len();
+                            x86.insert(name, packed);
+                            continue;
+                        }
                         let packed_data =
                             pack_tensor(ty, data, rows, cols).map_err(CoreError::Kernel)?;
                         repacked_bytes += packed_data.byte_len();
-                        map.insert(name, packed_data);
+                        portable.insert(name, packed_data);
                     }
-                    if !map.is_empty() {
-                        packed = PackedStore::Memory(map);
+                    if !portable.is_empty() || !x86.is_empty() {
+                        packed = PackedStore::Memory { portable, x86 };
                     }
                 }
             }
@@ -233,8 +241,16 @@ impl Model {
     fn packed_bytes<'a>(&'a self, name: &str) -> Option<&'a [u8]> {
         match &self.packed {
             PackedStore::None => None,
-            PackedStore::Memory(map) => map.get(name).map(|p| p.as_bytes()),
+            PackedStore::Memory { portable, .. } => portable.get(name).map(|p| p.as_bytes()),
             PackedStore::Mapped(mapped) => mapped.get(name),
+        }
+    }
+
+    #[inline]
+    fn x86_packed_bytes<'a>(&'a self, name: &str) -> Option<&'a [u8]> {
+        match &self.packed {
+            PackedStore::Memory { x86, .. } => x86.get(name).map(Vec::as_slice),
+            _ => None,
         }
     }
 
@@ -287,6 +303,7 @@ impl Model {
             cfg.n_embd,
             "token_embd.weight",
             self.packed_bytes("token_embd.weight"),
+            self.x86_packed_bytes("token_embd.weight"),
         )?;
         if !token_embd.ty().supports_dequant() {
             return Err(CoreError::Unsupported(format!(
@@ -303,6 +320,7 @@ impl Model {
                     cfg.n_embd,
                     "output.weight",
                     self.packed_bytes("output.weight"),
+                    self.x86_packed_bytes("output.weight"),
                 )?,
                 false,
             ),
@@ -318,10 +336,10 @@ impl Model {
             let attn_k_name = p("attn_k.weight");
             let attn_v_name = p("attn_v.weight");
             let attn_o_name = p("attn_output.weight");
-            let attn_q = projection(gguf, &attn_q_name, cfg.q_dim, cfg.n_embd, &p("attn_q.bias"), self.packed_bytes(&attn_q_name))?;
-            let attn_k = projection(gguf, &attn_k_name, cfg.kv_dim, cfg.n_embd, &p("attn_k.bias"), self.packed_bytes(&attn_k_name))?;
-            let attn_v = projection(gguf, &attn_v_name, cfg.kv_dim, cfg.n_embd, &p("attn_v.bias"), self.packed_bytes(&attn_v_name))?;
-            let attn_output = projection(gguf, &attn_o_name, cfg.n_embd, cfg.q_dim, &p("attn_output.bias"), self.packed_bytes(&attn_o_name))?;
+            let attn_q = projection(gguf, &attn_q_name, cfg.q_dim, cfg.n_embd, &p("attn_q.bias"), self.packed_bytes(&attn_q_name), self.x86_packed_bytes(&attn_q_name))?;
+            let attn_k = projection(gguf, &attn_k_name, cfg.kv_dim, cfg.n_embd, &p("attn_k.bias"), self.packed_bytes(&attn_k_name), self.x86_packed_bytes(&attn_k_name))?;
+            let attn_v = projection(gguf, &attn_v_name, cfg.kv_dim, cfg.n_embd, &p("attn_v.bias"), self.packed_bytes(&attn_v_name), self.x86_packed_bytes(&attn_v_name))?;
+            let attn_output = projection(gguf, &attn_o_name, cfg.n_embd, cfg.q_dim, &p("attn_output.bias"), self.packed_bytes(&attn_o_name), self.x86_packed_bytes(&attn_o_name))?;
             let q_norm = optional_norm_weight(
                 gguf,
                 &p("attn_q_norm.weight"),
@@ -338,15 +356,17 @@ impl Model {
                 )));
             }
             let ffn = if cfg.n_expert > 0 {
-                FfnWeights::Moe(moe_weights(gguf, cfg, &p, |name| self.packed_bytes(name))?)
+                FfnWeights::Moe(moe_weights(gguf, cfg, &p, |name| {
+                    (self.packed_bytes(name), self.x86_packed_bytes(name))
+                })?)
             } else {
                 let gate_name = p("ffn_gate.weight");
                 let up_name = p("ffn_up.weight");
                 let down_name = p("ffn_down.weight");
                 FfnWeights::Dense {
-                    gate: projection(gguf, &gate_name, cfg.n_ffn, cfg.n_embd, &p("ffn_gate.bias"), self.packed_bytes(&gate_name))?,
-                    up: projection(gguf, &up_name, cfg.n_ffn, cfg.n_embd, &p("ffn_up.bias"), self.packed_bytes(&up_name))?,
-                    down: projection(gguf, &down_name, cfg.n_embd, cfg.n_ffn, &p("ffn_down.bias"), self.packed_bytes(&down_name))?,
+                    gate: projection(gguf, &gate_name, cfg.n_ffn, cfg.n_embd, &p("ffn_gate.bias"), self.packed_bytes(&gate_name), self.x86_packed_bytes(&gate_name))?,
+                    up: projection(gguf, &up_name, cfg.n_ffn, cfg.n_embd, &p("ffn_up.bias"), self.packed_bytes(&up_name), self.x86_packed_bytes(&up_name))?,
+                    down: projection(gguf, &down_name, cfg.n_embd, cfg.n_ffn, &p("ffn_down.bias"), self.packed_bytes(&down_name), self.x86_packed_bytes(&down_name))?,
                 }
             };
             layers.push(LayerWeights {
@@ -444,7 +464,7 @@ fn moe_weights<'a, P>(
     gguf: &'a GgufFile,
     cfg: &ModelConfig,
     p: &P,
-    packed_bytes: impl Fn(&str) -> Option<&'a [u8]>,
+    packed_bytes: impl Fn(&str) -> (Option<&'a [u8]>, Option<&'a [u8]>),
 ) -> Result<MoeWeights<'a>, CoreError>
 where
     P: Fn(&str) -> String,
@@ -455,7 +475,8 @@ where
         cfg.n_expert,
         cfg.n_embd,
         &router_name,
-        packed_bytes(&router_name),
+        packed_bytes(&router_name).0,
+        packed_bytes(&router_name).1,
     )?;
     let gate_name = p("ffn_gate_exps.weight");
     let up_name = p("ffn_up_exps.weight");
@@ -507,7 +528,8 @@ where
             cfg.n_ff_shexp,
             cfg.n_embd,
             &p("ffn_gate_shexp.bias"),
-            packed_bytes(&gate_name),
+            packed_bytes(&gate_name).0,
+            packed_bytes(&gate_name).1,
         )?);
         let sup = Some(projection(
             gguf,
@@ -515,7 +537,8 @@ where
             cfg.n_ff_shexp,
             cfg.n_embd,
             &p("ffn_up_shexp.bias"),
-            packed_bytes(&up_name),
+            packed_bytes(&up_name).0,
+            packed_bytes(&up_name).1,
         )?);
         let sdown = Some(projection(
             gguf,
@@ -523,7 +546,8 @@ where
             cfg.n_embd,
             cfg.n_ff_shexp,
             &p("ffn_down_shexp.bias"),
-            packed_bytes(&down_name),
+            packed_bytes(&down_name).0,
+            packed_bytes(&down_name).1,
         )?);
         (sg, sgate, sup, sdown)
     } else {
@@ -568,6 +592,7 @@ fn make_mat<'a>(
     cols: usize,
     what: &str,
     packed: Option<&'a [u8]>,
+    x86_packed: Option<&'a [u8]>,
 ) -> Result<MatWeight<'a>, CoreError> {
     if view.dims().len() != 2 || view.dims()[0] as usize != cols || view.dims()[1] as usize != rows {
         return Err(CoreError::Config(format!(
@@ -583,6 +608,7 @@ fn make_mat<'a>(
     }
     MatWeight::new(view.ty(), view.data(), rows, cols)
         .and_then(|m| m.with_packed(packed))
+        .and_then(|m| m.with_x86_packed(x86_packed))
         .map_err(CoreError::Kernel)
 }
 
@@ -593,9 +619,10 @@ fn projection<'a>(
     cols: usize,
     bias_name: &str,
     packed: Option<&'a [u8]>,
+    x86_packed: Option<&'a [u8]>,
 ) -> Result<MatWeight<'a>, CoreError> {
     let view = required_tensor(gguf, name)?;
-    let mat = make_mat(view, rows, cols, name, packed)?;
+    let mat = make_mat(view, rows, cols, name, packed, x86_packed)?;
     let bias = match gguf.tensor(bias_name) {
         Some(bv) => {
             if bv.dims() != [rows as u64] {

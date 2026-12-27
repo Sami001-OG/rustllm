@@ -55,13 +55,6 @@ fn source_fingerprint(model_path: &Path) -> Result<(u64, u64), CoreError> {
     Ok((len, mtime))
 }
 
-/// Offline sidecars stay portable. For in-memory copies, skip K weights that
-/// can be processed directly by both the VNNI prefill and decode kernels.
-pub(crate) fn needs_memory_pack(ty: TensorType) -> bool {
-    !(matches!(ty, TensorType::Q4_K | TensorType::Q6_K)
-        && rustllm_kernels::raw_k_vnni_available())
-}
-
 /// All tensors eligible for the portable offline sidecar.
 pub(crate) fn eligible_jobs(gguf: &GgufFile) -> Vec<(String, TensorType, usize, usize)> {
     let mut jobs = Vec::new();

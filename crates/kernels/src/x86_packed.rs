@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Eight-row interleaved Q4_K / Q6_K layouts for AVX-512 VNNI decode.
 //!
 //! The packed byte count equals `packed_bytes_for(Q4_K/Q6_K, rows, cols)`
