@@ -482,6 +482,11 @@ impl<'m, B: Backend> Engine<'m, B> {
         validate_logits_buffer(&self.cfg, logits_out)?;
         validate_token_ids(&self.cfg, &[token])?;
         validate_context_room(self.pos, 1, self.max_seq)?;
+        let profile = std::env::var_os("RUSTLLM_PROFILE").is_some();
+        let t0 = std::time::Instant::now();
+        let mm0 = crate::backend::MM_NS.load(std::sync::atomic::Ordering::Relaxed);
+        let mc0 = crate::backend::MM_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let sr0 = crate::backend::MM_SERIAL_NS.load(std::sync::atomic::Ordering::Relaxed);
         forward_chunk(
             &self.cfg,
             &self.weights,
@@ -500,6 +505,13 @@ impl<'m, B: Backend> Engine<'m, B> {
             logits_out,
         )?;
         self.pos += 1;
+        if profile {
+            let total = t0.elapsed().as_secs_f64() * 1e3;
+            let mm = (crate::backend::MM_NS.load(std::sync::atomic::Ordering::Relaxed) - mm0) as f64 / 1e6;
+            let calls = crate::backend::MM_CALLS.load(std::sync::atomic::Ordering::Relaxed) - mc0;
+            let ser = (crate::backend::MM_SERIAL_NS.load(std::sync::atomic::Ordering::Relaxed) - sr0) as f64 / 1e6;
+            eprintln!("profile decode: total={total:.2}ms matmul={mm:.2}ms calls={calls} serial={ser:.2}ms other={:.2}ms", total - mm - ser);
+        }
         Ok(())
     }
 }

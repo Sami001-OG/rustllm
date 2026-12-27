@@ -1442,7 +1442,7 @@ unsafe fn x86_raw_gemm(
                         let done = if tiles.is_empty() {
                             0
                         } else {
-                            x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride)
+                            x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride, xp)
                         };
                         for t in done..batch {
                             let dst =
@@ -1455,7 +1455,7 @@ unsafe fn x86_raw_gemm(
                             );
                         }
                     } else {
-                        let done = x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride);
+                        let done = x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride, &[]);
                         if done < batch {
                             x86_prefill::gemm_q4(
                                 blocks,
@@ -3686,7 +3686,7 @@ mod tests {
                     x86_tiles::pack(&tokens, nb, &mut tiles);
                     let mut out = vec![0.0f32; rows * need];
                     let t = Instant::now();
-                    for _ in 0..8 { unsafe { x86_tiles::q4(f4, &tiles, nb, rows, out.as_mut_ptr(), rows); } std::hint::black_box(&out); }
+                    for _ in 0..8 { unsafe { x86_tiles::q4(f4, &tiles, nb, rows, out.as_mut_ptr(), rows, &packed_data); } std::hint::black_box(&out); }
                     let tt = t.elapsed().as_secs_f64() / 8.0;
                     eprintln!("Q4_K tile {label}: {:.3} ms", tt * 1e3);
                 }
