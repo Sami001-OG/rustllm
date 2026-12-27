@@ -377,6 +377,8 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(obj, dict):
                 raise BenchError(f"{what}: expected one JSON object, got {type(obj).__name__}")
             require_field(obj, "engine", "rustllm", what)
+            require_field(obj, "kv_cache", "F16", what)
+            require_field(obj, "model_size_bytes", model.stat().st_size, what)
             require_field(obj, "prompt_tokens", prompt_tokens, what)
             require_field(obj, "decode_tokens_requested", rust_n_predict, what)
             require_field(obj, "threads", threads, what)

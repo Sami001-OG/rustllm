@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "platform": "Android-13-aarch64-64bit",
+  "machine": "aarch64",
+  "affinity": [
+    4,
+    5,
+    6,
+    7
+  ],
+  "tools": {
+    "rustllm": {
+      "path": "/data/data/com.termux/files/home/rustllm/target/release/rustllm",
+      "bytes": 748696,
+      "sha256": "ab523a0bce992372fb357f9e040ac4b3b763de27f194fbdd7c26e60d0bf67773"
+    },
+    "rustllm-bench": {
+      "path": "/data/data/com.termux/files/home/rustllm/target/release/rustllm-bench",
+      "bytes": 673976,
+      "sha256": "3f99383e6b4e6d83c1a70e88a8e397e8ba9cfe0ecc715a4f81ed6102209157c5"
+    },
+    "llama-bench": {
+      "path": "/data/data/com.termux/files/usr/bin/llama-bench",
+      "bytes": 4136,
+      "sha256": "cca62395789a0566a6c3577172e9cbec48784d6c4f58ce8bceb3e1157f705160"
+    }
+  },
+  "models": [
+    {
+      "path": "/data/data/com.termux/files/home/rustllm/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "bytes": 397808192,
+      "sha256": "6eb923e7d26e9cea28811e1a8e852009b21242fb157b26149d3b188f3a8c8653",
+      "sidecar": null
+    },
+    {
+      "path": "/data/data/com.termux/files/home/rustllm/models/SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "bytes": 105454432,
+      "sha256": "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+      "sidecar": null
+    }
+  ],
+  "threads": [
+    2,
+    4
+  ],
+  "decode": [
+    32
+  ],
+  "prompts": [
+    "The first 100 prime numbers are 2, 3, 5, 7,"
+  ],
+  "repeat": 10,
+  "ctx_size": 2048,
+  "scripts": {
+    "paired_cpu.py": "a4128a30af09d96b47c4ba157efb4e755ad0c46ca5097ed0ce957af1eeb0ddd9",
+    "paired_stats.py": "4d9e35d673f55b51a2218cb6aa1c6a1148fa7e034ac548127efc90cfc163690a",
+    "matrix.py": "4cbd42aa5f9e9d984f3468141b6fa74b1ca3d4be1651d0242a71018b58a8d035"
+  }
+}

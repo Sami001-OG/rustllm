@@ -872,6 +872,40 @@ curl -L -o models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
 The parity and benchmark drivers automatically run every supported model
 present in `models/` and skip missing ones.
 
+### Phase 9 — Paired CPU benchmark matrix
+
+Build both Rust binaries and install `llama-bench` with JSON samples and
+`-d` support. From the repo root with Python 3.10+:
+
+```bash
+cargo build --release --bin rustllm --bin rustllm-bench
+python3 bench/matrix.py -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf \
+  --threads 2 4 --decode-tokens 32 64 --repeat 10 -o bench/results/my-run
+```
+
+Pass additional GGUF paths after `-m`, repeat `--prompt` for multiple prompts,
+or set `--bin-dir` and `--llama-bench` for other installations. Use a **new**
+output directory. Rerun the same command with `--resume` after interruption:
+completed cases are reused when the manifest matches, and the interrupted
+case starts over. The manifest includes model, sidecar, executable and script
+hashes, but not all dynamically loaded libraries. Early EOS stops the matrix
+rather than silently comparing shorter generations. Reports contain prompt
+text and local paths. `python3 bench/test_paired_stats.py` checks the statistics.
+
+**Android results:** [40-pair sweep](bench/results/phase9_android/report.md)
+and [48-pair four-thread confirmation](bench/results/phase9_confirm/report.md)
+on MT6785V/CD, rustllm `b04664d`, Termux llama-cpp 1.2.0 (verified separately
+with `llama-bench --version`). Both used `taskset f0` (CPUs 4–7 on this
+phone) and `--prompt 'The first 100 prime numbers are 2, 3, 5, 7,'`.
+The sweep used Qwen then SmolLM2 at 2 and 4 threads, 32 steps and 10 pairs
+per case. Its decode intervals all included zero. The confirmation reversed
+model order, used 4 threads and 64 steps, and collected 24 pairs per model.
+Median paired decode gains were **+12.47 tok/s** for SmolLM2-135M and
+**+2.39 tok/s** for Qwen2.5-0.5B. These are forward-pass comparisons: the
+reference uses synthetic tokens with matching counts and starting depth,
+not identical token sequences. Thermal drift and engine-specific warmups
+limit generalization. The CPU mask is device-specific.
+
 ### Phase 7 — Profiling, multi-engine benchmark, mobile packaging
 
 **Benchmark driver** (`bench/benchmark.py`):

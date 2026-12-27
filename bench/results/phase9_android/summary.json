@@ -1,0 +1,138 @@
+{
+  "total": 4,
+  "completed": 4,
+  "results": [
+    {
+      "raw": "case-001.json",
+      "model": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "threads": 2,
+      "prompt": 21,
+      "decode": 32,
+      "stats": {
+        "prefill": {
+          "rustllm_median": 51.0045,
+          "llama_cpp_median": 40.16795,
+          "median_pair_delta": 11.340200000000001,
+          "wins": 9,
+          "ties": 0,
+          "pairs": 10,
+          "ci95": [
+            0.7116999999999933,
+            15.095299999999995
+          ]
+        },
+        "decode": {
+          "rustllm_median": 22.538,
+          "llama_cpp_median": 19.43495,
+          "median_pair_delta": 0.7359999999999989,
+          "wins": 5,
+          "ties": 0,
+          "pairs": 10,
+          "ci95": [
+            -3.9787,
+            4.941300000000002
+          ]
+        }
+      }
+    },
+    {
+      "raw": "case-002.json",
+      "model": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "threads": 4,
+      "prompt": 21,
+      "decode": 32,
+      "stats": {
+        "prefill": {
+          "rustllm_median": 45.983999999999995,
+          "llama_cpp_median": 33.276700000000005,
+          "median_pair_delta": 13.764999999999997,
+          "wins": 10,
+          "ties": 0,
+          "pairs": 10,
+          "ci95": [
+            2.0356000000000023,
+            20.851
+          ]
+        },
+        "decode": {
+          "rustllm_median": 18.087,
+          "llama_cpp_median": 16.16095,
+          "median_pair_delta": 2.28285,
+          "wins": 8,
+          "ties": 0,
+          "pairs": 10,
+          "ci95": [
+            -1.1512000000000029,
+            12.0505
+          ]
+        }
+      }
+    },
+    {
+      "raw": "case-003.json",
+      "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "threads": 2,
+      "prompt": 21,
+      "decode": 32,
+      "stats": {
+        "prefill": {
+          "rustllm_median": 121.345,
+          "llama_cpp_median": 83.91975,
+          "median_pair_delta": 54.919850000000004,
+          "wins": 10,
+          "ties": 0,
+          "pairs": 10,
+          "ci95": [
+            26.97550000000001,
+            96.5303
+          ]
+        },
+        "decode": {
+          "rustllm_median": 57.8065,
+          "llama_cpp_median": 54.31285,
+          "median_pair_delta": 4.719099999999997,
+          "wins": 8,
+          "ties": 0,
+          "pairs": 10,
+          "ci95": [
+            -5.495799999999996,
+            12.6004
+          ]
+        }
+      }
+    },
+    {
+      "raw": "case-004.json",
+      "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+      "threads": 4,
+      "prompt": 21,
+      "decode": 32,
+      "stats": {
+        "prefill": {
+          "rustllm_median": 164.3145,
+          "llama_cpp_median": 111.3275,
+          "median_pair_delta": 59.777000000000015,
+          "wins": 8,
+          "ties": 0,
+          "pairs": 10,
+          "ci95": [
+            -24.864000000000004,
+            113.23450000000001
+          ]
+        },
+        "decode": {
+          "rustllm_median": 54.0055,
+          "llama_cpp_median": 36.7313,
+          "median_pair_delta": 10.478550000000004,
+          "wins": 8,
+          "ties": 0,
+          "pairs": 10,
+          "ci95": [
+            -7.364399999999996,
+            41.9652
+          ]
+        }
+      }
+    }
+  ]
+}
