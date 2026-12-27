@@ -223,46 +223,91 @@ pub unsafe fn gemv_q6(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) 
     debug_assert!(blocks.len() >= groups * nb && y.len() >= nb);
     let m4 = _mm512_set1_epi8(0x0f);
     let m3 = _mm512_set1_epi8(0x03);
+    let zero = _mm512_setzero_si512();
     for g in 0..groups {
         let mut fsum = _mm512_setzero_ps();
         for b in 0..nb {
             let blk = blocks.get_unchecked(g * nb + b);
             let yb = y.get_unchecked(b);
-            let dy = yb.d;
-            let mut total = _mm512_setzero_si512();
-            for s in 0..16usize {
-                let h = s / 8;
-                let sl = s % 8;
-                let part = (sl / 2) % 2;
-                let sb16 = sl & 1;
-                let mut acc = _mm512_setzero_si512();
-                for g2 in 0..2usize {
-                    let ql_off = (((h * 2 + part) * 2 + sb16) * 2 + g2) * 64;
-                    let qh_off = ((h * 2 + sb16) * 2 + g2) * 64;
-                    let ql = _mm512_loadu_si512(blk.ql.as_ptr().add(ql_off) as *const __m512i);
-                    let qh = _mm512_loadu_si512(blk.qh.as_ptr().add(qh_off) as *const __m512i);
-                    let ql = if sl >= 4 { _mm512_and_si512(_mm512_srli_epi16(ql, 4), m4) } else { _mm512_and_si512(ql, m4) };
-                    let shift = (sl / 2) * 2;
-                    let qh = _mm512_slli_epi16(
-                        _mm512_and_si512(_mm512_srlv_epi16(qh, _mm512_set1_epi16(shift as i16)), m3),
-                        4,
-                    );
-                    let q = _mm512_or_si512(ql, qh);
-                    let y8 = _mm512_set1_epi64(
-                        yb.qs.as_ptr().add(s * 16 + g2 * 8).cast::<i64>().read_unaligned(),
-                    );
-                    acc = _mm512_dpbusd_epi32(acc, q, y8);
+            let mut total = zero;
+            for h in 0..2usize {
+                for jp in 0..2usize {
+                    let mut dots = [zero; 4];
+                    for hh in 0..2usize {
+                        let j = jp * 2 + hh;
+                        let qh = _mm512_loadu_si512(
+                            blk.qh.as_ptr().add((h * 4 + j) * 64) as *const __m512i,
+                        );
+                        let ql0 = _mm512_loadu_si512(
+                            blk.ql.as_ptr().add((h * 8 + j) * 64) as *const __m512i,
+                        );
+                        let ql1 = _mm512_loadu_si512(
+                            blk.ql.as_ptr().add((h * 8 + 4 + j) * 64) as *const __m512i,
+                        );
+                        let b0 = _mm512_slli_epi16(_mm512_and_si512(qh, m3), 4);
+                        let b2 = _mm512_slli_epi16(
+                            _mm512_and_si512(_mm512_srli_epi16(qh, 2), m3),
+                            4,
+                        );
+                        let b4 = _mm512_slli_epi16(
+                            _mm512_and_si512(_mm512_srli_epi16(qh, 4), m3),
+                            4,
+                        );
+                        let b6 = _mm512_slli_epi16(
+                            _mm512_and_si512(_mm512_srli_epi16(qh, 6), m3),
+                            4,
+                        );
+                        let q1 = _mm512_or_si512(_mm512_and_si512(ql0, m4), b0);
+                        let q3 = _mm512_or_si512(
+                            _mm512_and_si512(_mm512_srli_epi16(ql0, 4), m4),
+                            b4,
+                        );
+                        let q2 = _mm512_or_si512(_mm512_and_si512(ql1, m4), b2);
+                        let q4 = _mm512_or_si512(
+                            _mm512_and_si512(_mm512_srli_epi16(ql1, 4), m4),
+                            b6,
+                        );
+                        let yp = yb.qs.as_ptr().add(h * 128 + j * 8);
+                        dots[0] = _mm512_dpbusd_epi32(
+                            dots[0],
+                            q1,
+                            _mm512_set1_epi64(yp.cast::<i64>().read_unaligned()),
+                        );
+                        dots[1] = _mm512_dpbusd_epi32(
+                            dots[1],
+                            q2,
+                            _mm512_set1_epi64(yp.add(32).cast::<i64>().read_unaligned()),
+                        );
+                        dots[2] = _mm512_dpbusd_epi32(
+                            dots[2],
+                            q3,
+                            _mm512_set1_epi64(yp.add(64).cast::<i64>().read_unaligned()),
+                        );
+                        dots[3] = _mm512_dpbusd_epi32(
+                            dots[3],
+                            q4,
+                            _mm512_set1_epi64(yp.add(96).cast::<i64>().read_unaligned()),
+                        );
+                    }
+                    for k in 0..4usize {
+                        let s = h * 8 + k * 2 + jp;
+                        let dot = _mm512_mask_sub_epi32(
+                            dots[k],
+                            0x5555,
+                            dots[k],
+                            _mm512_set1_epi32(32 * yb.bsums[s] as i32),
+                        );
+                        let sc = dup8_i32(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                            blk.scales.as_ptr().add(s * 8) as *const __m128i,
+                        )));
+                        total = _mm512_add_epi32(total, _mm512_mullo_epi32(dot, sc));
+                    }
                 }
-                let folded = _mm512_add_epi32(acc, swap_pairs(acc));
-                let dot = _mm512_sub_epi32(folded, _mm512_set1_epi32(32 * yb.bsums[s] as i32));
-                let sc = dup8_i32(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
-                    blk.scales.as_ptr().add(s * 8) as *const __m128i,
-                )));
-                total = _mm512_add_epi32(total, _mm512_mullo_epi32(dot, sc));
             }
+            let folded = _mm512_add_epi32(total, swap_pairs(total));
             let d = cvt8_half(blk.d.as_ptr());
-            let scale = _mm512_mul_ps(d, _mm512_set1_ps(dy));
-            fsum = _mm512_add_ps(fsum, _mm512_mul_ps(_mm512_cvtepi32_ps(total), scale));
+            let scale = _mm512_mul_ps(d, _mm512_set1_ps(yb.d));
+            fsum = _mm512_add_ps(fsum, _mm512_mul_ps(_mm512_cvtepi32_ps(folded), scale));
         }
         let values: [f32; 16] = core::mem::transmute(fsum);
         let base = g * 8;
