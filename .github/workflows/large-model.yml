@@ -1,0 +1,354 @@
+name: Large model CPU comparison
+run-name: Qwen2.5-${{ inputs.model }} · ${{ inputs.threads }} threads · ${{ inputs.repeats }} pairs
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Qwen2.5 Instruct Q4_K_M model size"
+        type: choice
+        required: true
+        default: "1.5B"
+        options:
+          - "1.5B"
+          - "3B"
+          - "7B"
+      threads:
+        description: "CPU threads for both engines"
+        type: choice
+        required: true
+        default: "4"
+        options:
+          - "2"
+          - "4"
+      repeats:
+        description: "Paired repetitions per engine"
+        type: choice
+        required: true
+        default: "6"
+        options:
+          - "2"
+          - "6"
+          - "10"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LLAMA_CPP_URL: https://github.com/ggml-org/llama.cpp.git
+  # Verified upstream commit: llama-bench supports -d/--n-depth and -o json
+  # with samples_ts/samples_ns as required by bench/paired_cpu.py.
+  LLAMA_CPP_COMMIT: fd36a77cf9f29abaabf0ab43dbd0667110077e15
+  PROMPT: "The first 100 prime numbers are 2, 3, 5, 7,"
+
+jobs:
+  compare:
+    name: CPU compare (${{ inputs.model }}, ${{ inputs.threads }} threads, ${{ inputs.repeats }} repeats)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare logs directory
+        shell: bash
+        run: mkdir -p logs
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release rustllm and rustllm-bench (locked stable)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version | tee logs/rustc-version.txt
+          cargo --version | tee logs/cargo-version.txt
+          cargo build --release --locked --bin rustllm --bin rustllm-bench 2>&1 | tee logs/build-rustllm.log
+          test -x target/release/rustllm
+          test -x target/release/rustllm-bench
+
+      - name: Build pinned llama.cpp CPU llama-bench and llama-tokenize
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLAMA_DIR="$RUNNER_TEMP/llama.cpp"
+          git init -q "$LLAMA_DIR"
+          git -C "$LLAMA_DIR" remote add origin "$LLAMA_CPP_URL"
+          git -C "$LLAMA_DIR" fetch --depth 1 origin "$LLAMA_CPP_COMMIT" 2>&1 | tee logs/llama-fetch.log
+          git -C "$LLAMA_DIR" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$LLAMA_DIR" rev-parse HEAD)" = "$LLAMA_CPP_COMMIT"
+          git -C "$LLAMA_DIR" rev-parse HEAD | tee logs/llama-commit.txt
+          cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_OPENSSL=OFF 2>&1 | tee logs/cmake-llamacpp.log
+          cmake --build "$LLAMA_DIR/build" --target llama-bench llama-tokenize \
+            -j "$(nproc)" 2>&1 | tee logs/build-llamacpp.log
+          LLAMA_BIN="$LLAMA_DIR/build/bin"
+          test -x "$LLAMA_BIN/llama-bench"
+          test -x "$LLAMA_BIN/llama-tokenize"
+          "$LLAMA_BIN/llama-bench" --version 2>&1 | tee logs/llama-bench-version.txt || true
+          "$LLAMA_BIN/llama-bench" --help > logs/llama-bench-help.txt 2>&1
+          grep -q -- '--n-depth' logs/llama-bench-help.txt
+          grep -q -- 'json' logs/llama-bench-help.txt
+          {
+            echo "LLAMA_BENCH=$LLAMA_BIN/llama-bench"
+            echo "LLAMA_TOKENIZE=$LLAMA_BIN/llama-tokenize"
+          } >> "$GITHUB_ENV"
+
+      - name: Fetch revision-pinned GGUF
+        shell: bash
+        env:
+          SIZE: ${{ inputs.model }}
+        run: |
+          set -euo pipefail
+          python3 scripts/cloud_model.py --size "$SIZE" --output models/test.gguf 2>&1 | tee logs/cloud-model.log
+          ls -l models/test.gguf
+          sha256sum models/test.gguf | tee logs/model-sha256.txt
+
+      - name: CLI smoke test
+        shell: bash
+        env:
+          THREADS: ${{ inputs.threads }}
+        run: |
+          set -euo pipefail
+          ./target/release/rustllm inspect -m models/test.gguf > logs/rustllm-inspect.log 2>&1
+          head -20 logs/rustllm-inspect.log
+          ./target/release/rustllm tokenize -m models/test.gguf -p "$PROMPT" --ids-only | tee logs/rustllm-tokenize.txt
+          ./target/release/rustllm run -m models/test.gguf -p "$PROMPT" \
+            -n 8 -t "$THREADS" --temp 0 --stats > logs/cli-text.txt 2> logs/cli-smoke.log
+          tail -20 logs/cli-smoke.log
+          test -s logs/cli-text.txt
+          grep -q 'generated 8 ' logs/cli-smoke.log
+
+      - name: Compare tokenizer IDs with llama-tokenize
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$LLAMA_TOKENIZE" -m models/test.gguf -p "$PROMPT" \
+            --ids --no-escape --log-disable > logs/llama-tokenize.txt 2> logs/llama-tokenize.stderr
+          cat logs/llama-tokenize.txt
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          def parse_ids(path):
+              text = Path(path).read_text(encoding="utf-8", errors="replace")
+              match = re.search(r"\[[^\]]*\]", text, re.S)
+              if not match:
+                  raise SystemExit(f"no token ID list found in {path}")
+              return json.loads(match.group(0))
+
+          ours = parse_ids("logs/rustllm-tokenize.txt")
+          theirs = parse_ids("logs/llama-tokenize.txt")
+          result = {
+              "prompt": os.environ["PROMPT"],
+              "rustllm": ours,
+              "llama_cpp": theirs,
+              "match": ours == theirs,
+          }
+          Path("logs/tokenizer.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(result))
+          if not ours or not result["match"]:
+              raise SystemExit("Tokenizer parity failed; see logs/tokenizer.json")
+          PY
+
+      - name: Run paired CPU matrix
+        shell: bash
+        env:
+          THREADS: ${{ inputs.threads }}
+          REPEATS: ${{ inputs.repeats }}
+        run: |
+          set -euo pipefail
+          python3 bench/matrix.py \
+            -m models/test.gguf \
+            --threads "$THREADS" \
+            --repeat "$REPEATS" \
+            --decode-tokens 16 \
+            --prompt "$PROMPT" \
+            --timeout 900 \
+            --llama-bench "$LLAMA_BENCH" \
+            -o results 2>&1 | tee logs/matrix.log
+
+      - name: Write hardware/revision metadata and summary
+        if: always()
+        shell: bash
+        env:
+          SIZE: ${{ inputs.model }}
+          THREADS: ${{ inputs.threads }}
+          REPEATS: ${{ inputs.repeats }}
+        run: |
+          set -euo pipefail
+          mkdir -p logs results
+          {
+            echo "== uname =="
+            uname -a
+            echo "== nproc =="
+            nproc
+            echo "== lscpu =="
+            lscpu
+            echo "== memory =="
+            free -h || true
+            echo "== os-release =="
+            cat /etc/os-release || true
+          } > logs/hardware.txt
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, platform, subprocess
+          from pathlib import Path
+
+          def read(path, default=""):
+              p = Path(path)
+              return p.read_text(encoding="utf-8", errors="replace").strip() if p.is_file() else default
+
+          def cmd(args, default=""):
+              try:
+                  return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT).strip()
+              except Exception as exc:
+                  return default or str(exc)
+
+          model_path = Path("models/test.gguf")
+          model_info = {"path": str(model_path), "exists": model_path.is_file()}
+          if model_path.is_file():
+              model_info["bytes"] = model_path.stat().st_size
+              digest = hashlib.sha256()
+              with model_path.open("rb") as src:
+                  for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              model_info["sha256"] = digest.hexdigest()
+
+          hardware_text = read("logs/hardware.txt")
+          lscpu_lines = [
+              line.strip() for line in hardware_text.splitlines()
+              if line.startswith((
+                  "Architecture:", "CPU(s):", "Model name:", "Vendor ID:",
+                  "Thread(s) per core:", "Core(s) per socket:", "Socket(s):",
+                  "Hypervisor vendor:", "Virtualization type:", "L3 cache:",
+              ))
+          ]
+          llama_commit = read("logs/llama-commit.txt") or os.environ.get("LLAMA_CPP_COMMIT", "")
+          metadata = {
+              "schema": 1,
+              "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "workflow": {
+                  "repository": os.environ.get("GITHUB_REPOSITORY"),
+                  "commit": os.environ.get("GITHUB_SHA"),
+                  "ref": os.environ.get("GITHUB_REF"),
+                  "run_id": os.environ.get("GITHUB_RUN_ID"),
+                  "run_number": os.environ.get("GITHUB_RUN_NUMBER"),
+                  "event": os.environ.get("GITHUB_EVENT_NAME"),
+                  "runner_name": os.environ.get("RUNNER_NAME"),
+                  "runner_os": os.environ.get("RUNNER_OS"),
+                  "runner_arch": os.environ.get("RUNNER_ARCH"),
+                  "image_os": os.environ.get("ImageOS"),
+                  "image_version": os.environ.get("ImageVersion"),
+              },
+              "inputs": {
+                  "model": os.environ.get("SIZE"),
+                  "threads": int(os.environ["THREADS"]),
+                  "repeats": int(os.environ["REPEATS"]),
+                  "decode_tokens": 16,
+                  "prompt": os.environ.get("PROMPT"),
+              },
+              "hardware": {
+                  "platform": platform.platform(),
+                  "machine": platform.machine(),
+                  "logical_cpus": os.cpu_count(),
+                  "uname": cmd(["uname", "-a"]),
+                  "lscpu": lscpu_lines,
+                  "memory": cmd(["free", "-h"]),
+              },
+              "model": model_info,
+              "revisions": {
+                  "rustllm_commit": cmd(["git", "rev-parse", "HEAD"]),
+                  "rustc": read("logs/rustc-version.txt") or cmd(["rustc", "--version"]),
+                  "cargo": read("logs/cargo-version.txt") or cmd(["cargo", "--version"]),
+                  "llama_cpp_commit": llama_commit,
+                  "llama_cpp_url": f"https://github.com/ggml-org/llama.cpp/commit/{llama_commit}" if llama_commit else "",
+                  "llama_bench_version": read("logs/llama-bench-version.txt"),
+                  "python": platform.python_version(),
+              },
+              "commands": {
+                  "matrix": [
+                      "python3", "bench/matrix.py", "-m", "models/test.gguf",
+                      "--threads", os.environ["THREADS"],
+                      "--repeat", os.environ["REPEATS"],
+                      "--decode-tokens", "16",
+                      "--prompt", os.environ["PROMPT"],
+                      "--timeout", "900",
+                      "--llama-bench", os.environ.get("LLAMA_BENCH", "llama-bench"),
+                      "-o", "results",
+                  ],
+              },
+          }
+          Path("results/metadata.json").write_text(
+              json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+          )
+
+          tokenizer = None
+          tok_path = Path("logs/tokenizer.json")
+          if tok_path.is_file():
+              try:
+                  tokenizer = json.loads(tok_path.read_text(encoding="utf-8"))
+              except Exception:
+                  tokenizer = None
+
+          cpu_line = next((line for line in lscpu_lines if line.startswith("Model name:")), "")
+          cpu_count = next((line for line in lscpu_lines if line.startswith("CPU(s):")), "")
+          lines = [
+              "# Large-model CPU comparison",
+              "",
+              f"- Repository/commit: `{metadata['workflow']['repository']}` `{metadata['workflow']['commit']}` (run {metadata['workflow']['run_id']}, #{metadata['workflow']['run_number']})",
+              f"- Inputs: model `{metadata['inputs']['model']}`, threads `{metadata['inputs']['threads']}`, repeats `{metadata['inputs']['repeats']}`, decode tokens `16`",
+              f"- Prompt: `{metadata['inputs']['prompt']}`",
+              f"- Runner: `{metadata['workflow']['runner_name']}` / `{metadata['workflow']['image_os']} {metadata['workflow']['image_version'] or ''}`".rstrip(),
+              f"- Hardware: {cpu_count} {cpu_line} ({metadata['hardware']['machine']})",
+              f"- Model: `models/test.gguf` — {model_info.get('bytes', 'missing')} bytes, SHA-256 `{model_info.get('sha256', 'n/a')}`",
+              f"- rustllm revision: `{metadata['revisions']['rustllm_commit']}`; {metadata['revisions']['rustc']}",
+              f"- llama.cpp revision: `{llama_commit}`; {metadata['revisions']['llama_bench_version'] or 'version see logs/llama-bench-version.txt'}",
+              "",
+              "## Tokenizer IDs",
+              "",
+          ]
+          if tokenizer is not None:
+              lines.extend([
+                  f"- Match: **{tokenizer.get('match')}**",
+                  f"- rustllm: `{tokenizer.get('rustllm')}`",
+                  f"- llama.cpp: `{tokenizer.get('llama_cpp')}`",
+              ])
+          else:
+              lines.append("- Tokenizer comparison not available; see `logs/`.")
+          lines.extend(["", "## Paired CPU throughput", ""])
+          report_path = Path("results/report.md")
+          if report_path.is_file():
+              lines.append(report_path.read_text(encoding="utf-8").rstrip())
+          else:
+              lines.append("Matrix report not available; see `logs/matrix.log`.")
+          lines.extend([
+              "", "Artifacts: `results/` (manifest, cases, report, metadata) and `logs/` (builds, smoke, tokenizer, hardware). Models are not uploaded.", "",
+          ])
+          summary = "\n".join(lines)
+          Path("results/summary.md").write_text(summary, encoding="utf-8")
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as dst:
+                  dst.write(summary + "\n")
+          print(summary)
+          PY
+
+      - name: Upload only results and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: large-model-cpu-${{ inputs.model }}-t${{ inputs.threads }}-r${{ inputs.repeats }}-${{ github.run_number }}
+          path: |
+            results/
+            logs/
+          if-no-files-found: warn
+          retention-days: 14
