@@ -36,6 +36,8 @@ mod neon_prefill;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 #[cfg(target_arch = "x86_64")]
+mod x86_amx;
+#[cfg(target_arch = "x86_64")]
 mod x86_decode;
 #[cfg(target_arch = "x86_64")]
 mod x86_prefill;
@@ -74,6 +76,53 @@ pub fn pack_tensor_x86(
         }
     }
     Ok(None)
+}
+
+/// Whether this host can execute the AMX int8 prefill kernels.
+pub fn x86_amx_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_amx::available()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Pack Q4_K/Q6_K for AMX int8 prefill. Returns `Ok(None)` when unsupported.
+pub fn pack_tensor_amx(
+    ty: TensorType,
+    data: &[u8],
+    nrows: usize,
+    ncols: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let _ = (ty, data, nrows, ncols);
+    #[cfg(target_arch = "x86_64")]
+    if x86_amx::available() && nrows.is_multiple_of(32) && ncols.is_multiple_of(QK_K) {
+        match ty {
+            TensorType::Q4_K => return x86_amx::pack_q4(data, nrows, ncols).map(Some),
+            TensorType::Q6_K => return x86_amx::pack_q6(data, nrows, ncols).map(Some),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Bytes required for the AMX A-tile staging buffer for a batch and width.
+pub fn amx_stage_bytes(cols: usize, batch: usize) -> usize {
+    if cols == 0 || batch < 2 {
+        return 0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let b = x86_amx::staged_a_bytes(batch, cols);
+        b.next_multiple_of(64)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
 }
 
 /// Raw GGUF kernels for Q4_K/Q6_K need no secondary weight allocation.
@@ -370,6 +419,8 @@ pub struct QuantScratch {
     tiles: Vec<x86_tiles::Tile>,
     #[cfg(target_arch = "x86_64")]
     tiles8: Vec<x86_tiles::Tile8>,
+    #[cfg(target_arch = "x86_64")]
+    amx_a: Vec<x86_amx::AmxBytes>,
     pub q8_0: Vec<BlockQ8_0>,
     pub q8_k: Vec<BlockQ8_K>,
     /// Reusable F32 row buffer for dequantizing dequant-only weight types.
@@ -383,10 +434,16 @@ impl QuantScratch {
         {
             let nb = cols.div_ceil(256).max(1);
             if raw_k_vnni_available() {
-                return nb * (batch / 16) * core::mem::size_of::<x86_tiles::Tile>();
+                return nb * (batch / 16) * core::mem::size_of::<x86_tiles::Tile>()
+                    + amx_stage_bytes(cols, batch);
             }
             if x86::avx2_fma_available() {
-                return nb * (batch / 8) * core::mem::size_of::<x86_tiles::Tile8>();
+                let mut bytes = nb * (batch / 8) * core::mem::size_of::<x86_tiles::Tile8>();
+                bytes += amx_stage_bytes(cols, batch);
+                return bytes;
+            }
+            if x86_amx::available() {
+                return amx_stage_bytes(cols, batch);
             }
         }
         0
@@ -416,6 +473,15 @@ impl QuantScratch {
             } else {
                 Vec::new()
             },
+            #[cfg(target_arch = "x86_64")]
+            amx_a: if x86_amx::available() {
+                zeroed_vec(
+                    amx_stage_bytes(max_cols, mb) / core::mem::size_of::<x86_amx::AmxBytes>(),
+                    "AMX activation staging",
+                )?
+            } else {
+                Vec::new()
+            },
             q8_0: zeroed_vec(nb0 * mb, "Q8_0 activation blocks")?,
             q8_k: zeroed_vec(nbk * mb, "Q8_K activation blocks")?,
             dequant_row: zeroed_vec(max_cols.max(1), "dequantized weight row")?,
@@ -425,7 +491,8 @@ impl QuantScratch {
     pub fn bytes(&self) -> usize {
         #[cfg(target_arch = "x86_64")]
         let extra = core::mem::size_of_val(self.tiles.as_slice())
-            + core::mem::size_of_val(self.tiles8.as_slice());
+            + core::mem::size_of_val(self.tiles8.as_slice())
+            + core::mem::size_of_val(self.amx_a.as_slice());
         #[cfg(not(target_arch = "x86_64"))]
         let extra = 0;
         self.q8_0.len() * core::mem::size_of::<BlockQ8_0>()
@@ -698,6 +765,8 @@ pub struct MatWeight<'a> {
     /// Optional eight-row x86 VNNI packed layout (Q4_K/Q6_K only). Takes
     /// priority over `packed` for single-token decode and verification.
     pub x86_packed: Option<&'a [u8]>,
+    /// Optional expanded int8 AMX prefill tiles (Q4_K/Q6_K, rows multiple 32).
+    pub amx_packed: Option<&'a [u8]>,
 }
 
 impl<'a> MatWeight<'a> {
@@ -723,7 +792,28 @@ impl<'a> MatWeight<'a> {
             bias: None,
             packed: None,
             x86_packed: None,
+            amx_packed: None,
         })
+    }
+
+    /// Attach AMX int8 prefill tiles for Q4_K/Q6_K.
+    pub fn with_amx_packed(mut self, packed: Option<&'a [u8]>) -> Result<Self, String> {
+        if let Some(p) = packed {
+            let block = match self.ty {
+                TensorType::Q4_K => core::mem::size_of::<x86_amx::Q4AmxBlock>(),
+                TensorType::Q6_K => core::mem::size_of::<x86_amx::Q6AmxBlock>(),
+                _ => return Err("AMX layout supports only Q4_K/Q6_K".into()),
+            };
+            if !self.nrows.is_multiple_of(32) || !self.ncols.is_multiple_of(QK_K) {
+                return Err("AMX layout requires rows % 32 == 0 and cols % 256 == 0".into());
+            }
+            let need = (self.nrows / 16) * (self.ncols / QK_K) * block;
+            if p.len() != need {
+                return Err(format!("AMX packed data length {} != expected {need}", p.len()));
+            }
+        }
+        self.amx_packed = packed;
+        Ok(self)
     }
 
     /// Attach an x86 eight-row interleaved Q4_K/Q6_K layout.
@@ -1842,6 +1932,47 @@ fn matmul_multi_impl(
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    let mut amx_ty: Option<TensorType> = None;
+    #[cfg(target_arch = "x86_64")]
+    if ctx.backend() != KernelBackend::Scalar
+        && !resolved.f32_dequant
+        && batch > 1
+        && !packed_per_token_batch
+        && nbk > 0
+        && x86_amx::available()
+    {
+        let mut kind: Option<TensorType> = None;
+        let mut all_ok = true;
+        for mw in weights.iter() {
+            if mw.amx_packed.is_none() || !matches!(mw.ty, TensorType::Q4_K | TensorType::Q6_K) {
+                all_ok = false;
+                break;
+            }
+            match kind {
+                Some(k) if k != mw.ty => {
+                    all_ok = false;
+                    break;
+                }
+                None => kind = Some(mw.ty),
+                _ => {}
+            }
+        }
+        if all_ok {
+            if let Some(k) = kind {
+                let need = x86_amx::staged_a_bytes(batch, ncols);
+                let have = scratch.amx_a.len() * core::mem::size_of::<x86_amx::AmxBytes>();
+                if have >= need {
+                    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut scratch.amx_a);
+                    unsafe {
+                        x86_amx::stage_a(k, &scratch.q8_k[..batch * nbk], nbk, batch, &mut bytes[..need]);
+                    }
+                    amx_ty = Some(k);
+                }
+            }
+        }
+    }
+
     // Estimate work in units of one 32-element block x one row x one token.
     // Small matrices are faster on 1-2 threads because wake-up/coordination
     // costs exceed the parallel gain; large matrices scale to all threads.
@@ -1893,10 +2024,16 @@ fn matmul_multi_impl(
         // Packed x86 decode streams a contiguous group-major buffer; longer
         // per-task runs amortize dispatch and give the hardware prefetcher a
         // long sequential stream instead of many short interleaved chunks.
-        let target = if x86_packed { threads * 2 } else { threads * 8 };
+        #[cfg(target_arch = "x86_64")]
+        let amx_active = batch > 1 && weights[w].amx_packed.is_some() && amx_ty.is_some();
+        #[cfg(not(target_arch = "x86_64"))]
+        let amx_active = false;
+        let target = if x86_packed || amx_active { threads * 2 } else { threads * 8 };
         // Keep vocabulary projection streams long enough for the prefetcher.
         // Avoid increasing the tail latency of smaller layer projections.
-        let limit = if x86_packed {
+        let limit = if amx_active {
+            4096
+        } else if x86_packed {
             2048
         } else if cfg!(all(target_arch = "aarch64", target_os = "android"))
             && batch == 1
@@ -1908,7 +2045,10 @@ fn matmul_multi_impl(
             max_chunk
         };
         let mut chunk = (rows / target.max(1)).clamp(1, limit);
-        if weights[w].packed.is_some() || weights[w].x86_packed.is_some() {
+        if amx_active {
+            chunk = chunk.max(32);
+            chunk = chunk.div_ceil(32) * 32;
+        } else if weights[w].packed.is_some() || weights[w].x86_packed.is_some() {
             // Packed blocks group rows: keep task starts aligned so each task
             // maps directly to whole packed row groups.
             chunk = chunk.max(8);
@@ -1965,6 +2105,12 @@ fn matmul_multi_impl(
         &[]
     };
 
+    #[cfg(target_arch = "x86_64")]
+    let amx_a_all: &[u8] = if amx_ty.is_some() {
+        bytemuck::cast_slice(&scratch.amx_a)
+    } else {
+        &[]
+    };
     let run_task = move |_wid: usize, task: usize| {
         // Locate the weight owning this task.
         let mut w = 0usize;
@@ -1996,6 +2142,54 @@ fn matmul_multi_impl(
             let end = start + (count / 8) * nbk * block_size;
             xp.get(start..end)
         });
+
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(kind), Some(ap)) = (amx_ty, mw.amx_packed) {
+            let count = r1 - r0;
+            if batch > 1
+                && !packed_per_token_batch
+                && allow_x86_raw
+                && !resolved.f32_dequant
+                && ty == kind
+                && r0.is_multiple_of(32)
+                && count.is_multiple_of(32)
+            {
+                let block = match kind {
+                    TensorType::Q4_K => core::mem::size_of::<x86_amx::Q4AmxBlock>(),
+                    TensorType::Q6_K => core::mem::size_of::<x86_amx::Q6AmxBlock>(),
+                    _ => 0,
+                };
+                if block > 0 {
+                    let start = (r0 / 16) * nbk * block;
+                    let end = start + (count / 16) * nbk * block;
+                    if let Some(slice) = ap.get(start..end) {
+                        unsafe {
+                            match kind {
+                                TensorType::Q4_K => x86_amx::gemm_q4(
+                                    slice, amx_a_all, q8_k_all, nbk, batch, count,
+                                    out_base.add(r0), mw.nrows,
+                                ),
+                                TensorType::Q6_K => x86_amx::gemm_q6(
+                                    slice, amx_a_all, q8_k_all, nbk, batch, count,
+                                    out_base.add(r0), mw.nrows,
+                                ),
+                                _ => {}
+                            }
+                        }
+                        if let Some(b) = mw.bias {
+                            for t in 0..batch {
+                                for i in 0..count {
+                                    unsafe {
+                                        *out_base.add(t * mw.nrows + r0 + i) += *b.get_unchecked(r0 + i);
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
 
         // Fast path: decode with a cache-optimal 4-row interleaved packed copy
         // when the model was loaded with repacking enabled. Verification batches
@@ -4033,6 +4227,82 @@ mod tests {
         let err=os.iter().zip(&oa).map(|(a,b)|(a-b).abs()).fold(0.0f32,f32::max);
         eprintln!("x86_ops weighted max_abs={err:e}");
         assert!(err < 1e-4);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_amx_gemm_matches_scalar() {
+        if !x86_amx::available() {
+            eprintln!("AMX unavailable; skipping AMX parity test");
+            return;
+        }
+        let cols = 512usize;
+        let rows = 64usize;
+        let nb = cols / QK_K;
+        let batch = 21usize;
+        let mut rng = 0x55aa_1122_3344_7788u64;
+        let x: Vec<f32> = (0..batch * cols).map(|i| rand_f32(&mut rng, 1.3) * (1.0 + 0.01 * (i % 11) as f32)).collect();
+        let mut q8 = vec![BlockQ8_K::default(); batch * nb];
+        for t in 0..batch {
+            scalar::quantize_row_q8_k(&x[t * cols..(t + 1) * cols], &mut q8[t * nb..(t + 1) * nb]);
+        }
+        let astage = x86_amx::staged_a_bytes(batch, cols);
+        let mut abuf = zeroed_vec::<x86_amx::AmxBytes>(astage.div_ceil(64), "test AMX A").unwrap();
+        let abytes: &mut [u8] = bytemuck::cast_slice_mut(&mut abuf);
+        for (ty, name) in [(TensorType::Q4_K, "Q4_K"), (TensorType::Q6_K, "Q6_K")] {
+            let mut data = Vec::new();
+            for _ in 0..rows {
+                data.extend_from_slice(&build_row(ty, cols, &mut rng).0);
+            }
+            let packed = if ty == TensorType::Q4_K {
+                x86_amx::pack_q4(&data, rows, cols).unwrap()
+            } else {
+                x86_amx::pack_q6(&data, rows, cols).unwrap()
+            };
+            unsafe { x86_amx::stage_a(ty, &q8, nb, batch, &mut abytes[..astage]) };
+            let mut out = vec![0.0f32; batch * rows];
+            unsafe {
+                if ty == TensorType::Q4_K {
+                    x86_amx::gemm_q4(&packed, &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
+                } else {
+                    x86_amx::gemm_q6(&packed, &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
+                }
+            }
+            let rb = ty.row_bytes(cols).unwrap();
+            let mut maxdiff = 0.0f32;
+            for t in 0..batch {
+                for r in 0..rows {
+                    let row_blocks: &[BlockQ4_K] = if ty == TensorType::Q4_K {
+                        bytemuck::cast_slice(&data[r * rb..(r + 1) * rb])
+                    } else {
+                        &[]
+                    };
+                    let _ = row_blocks;
+                    let refv = if ty == TensorType::Q4_K {
+                        let b: &[BlockQ4_K] = bytemuck::cast_slice(&data[r * rb..(r + 1) * rb]);
+                        scalar::dot_q4_k_q8_k(b, &q8[t * nb..(t + 1) * nb])
+                    } else {
+                        let b: &[BlockQ6_K] = bytemuck::cast_slice(&data[r * rb..(r + 1) * rb]);
+                        scalar::dot_q6_k_q8_k(b, &q8[t * nb..(t + 1) * nb])
+                    };
+                    maxdiff = maxdiff.max((out[t * rows + r] - refv).abs());
+                    assert!((out[t * rows + r] - refv).abs() < 2e-3 * (1.0 + refv.abs()), "AMX {name} mismatch t={t} r={r}: {} vs {refv}", out[t * rows + r]);
+                }
+            }
+            let t0 = std::time::Instant::now();
+            let iters = 8;
+            for _ in 0..iters {
+                unsafe {
+                    if ty == TensorType::Q4_K {
+                        x86_amx::gemm_q4(&packed, &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
+                    } else {
+                        x86_amx::gemm_q6(&packed, &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
+                    }
+                }
+                std::hint::black_box(&out);
+            }
+            eprintln!("AMX {name} {batch}x{rows}x{cols}: {:.3} ms maxdiff={maxdiff:e}", t0.elapsed().as_secs_f64() * 1e3 / iters as f64);
+        }
     }
 
 }
