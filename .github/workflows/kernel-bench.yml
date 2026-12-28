@@ -19,27 +19,6 @@ jobs:
           cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_shapes -- --ignored --nocapture
           cargo test --release --locked -p rustllm-kernels --lib benchmark_decode_profile -- --ignored --nocapture
 
-      - name: Dump Q6 kernel assembly summary
-        run: |
-          touch crates/kernels/src/lib.rs
-          cargo rustc --release --locked -p rustllm-kernels --lib -- --emit=asm=$PWD/q6.s
-          ls -l q6.s
-          python3 - <<'PY2'
-          import re, collections
-          text = open('q6.s').read()
-          for m in re.finditer(r'^([^\s][^:]*gemv_q6_vnni256[^:]*):\n', text, re.M):
-              start = m.start(); end = text.find('.Lfunc_end', start)
-              fn = text[start:end]
-              lines = [l.strip() for l in fn.splitlines() if l.strip() and not l.strip().startswith(('.', '#'))]
-              mn = collections.Counter(l.split()[0] for l in lines)
-              spills = sum(1 for l in lines if '(%rsp)' in l or '(%rbp)' in l)
-              high = sum(1 for l in lines if re.search(r'%ymm(1[6-9]|2[0-9]|3[01])', l))
-              print(f'FUNC {m.group(1)} lines={len(lines)} spills={spills} high_ymm={high}')
-              print('MNEMONICS', mn.most_common(25))
-              for l in lines[:160]:
-                  print('ASM', l)
-          PY2
-
       - name: AMX prefill parity and timing
         run: |
           cargo test --release --locked -p rustllm-kernels --lib x86_amx_gemm_matches_scalar -- --nocapture
