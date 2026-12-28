@@ -521,7 +521,7 @@ pub unsafe fn gemm_q4(
     );
     let ap = a.as_ptr();
     let token_blocks = batch.div_ceil(16);
-    let mut cplane = CPlane([0; 256]);
+    let mut cplanes: [CPlane; 4] = core::array::from_fn(|_| CPlane([0; 256]));
     let mut btile = BTile([0; 512]);
     let mut ac = FPlane([[0.0; 32]; 32]);
     for rg in 0..rows / 32 {
@@ -533,6 +533,34 @@ pub unsafe fn gemm_q4(
             let b0 = &blocks[pair_base + b * 2];
             let b1 = &blocks[pair_base + b * 2 + 1];
             let mut sumi = [[0i32; 16]; 64];
+            macro_rules! scale_group {
+                ($gg:expr) => {{
+                    let g_prev: usize = $gg;
+                    let sc0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        b0.scales.as_ptr().add(g_prev * 16).cast(),
+                    ));
+                    let sc1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        b1.scales.as_ptr().add(g_prev * 16).cast(),
+                    ));
+                    for tb in 0..token_blocks {
+                        let mlim = (batch - tb * 16).min(16);
+                        for half in 0..2 {
+                            let sc = if half == 0 { sc0 } else { sc1 };
+                            let plane = &cplanes[tb * 2 + half];
+                            let base_s = (tb * 2 + half) * 16;
+                            for m in 0..mlim {
+                                let src = _mm512_loadu_si512(
+                                    plane.0.as_ptr().add(m * 16).cast(),
+                                );
+                                let prod = _mm512_mullo_epi32(src, sc);
+                                let dst = sumi[base_s + m].as_mut_ptr();
+                                let cur = _mm512_loadu_si512(dst.cast());
+                                _mm512_storeu_si512(dst.cast(), _mm512_add_epi32(cur, prod));
+                            }
+                        }
+                    }
+                }};
+            }
             for g in 0..8 {
                 unpack_q4_b(b0, g, &mut btile);
                 load_b(0, btile.0.as_ptr().cast());
@@ -546,28 +574,29 @@ pub unsafe fn gemm_q4(
                         load_a(3, aptr, 32);
                     }
                 }
-                let sc0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(b0.scales.as_ptr().add(g * 16).cast()));
-                let sc1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(b1.scales.as_ptr().add(g * 16).cast()));
                 for tb in 0..token_blocks {
-                    let (a_tile, c_left, c_right) = if tb == 0 { (2u8, 4u8, 6u8) } else { (3u8, 5u8, 7u8) };
-                    let mlim = (batch - tb * 16).min(16);
-                    for half in 0..2 {
-                        let ct = if half == 0 { c_left } else { c_right };
-                        let sc = if half == 0 { sc0 } else { sc1 };
-                        zero_tile(ct);
-                        dpbssd(ct, a_tile, half as u8);
-                        store_c(ct, cplane.0.as_mut_ptr());
-                        let base_s = (tb * 2 + half) * 16;
-                        for m in 0..mlim {
-                            let src = _mm512_loadu_si512(cplane.0.as_ptr().add(m * 16).cast());
-                            let prod = _mm512_mullo_epi32(src, sc);
-                            let dst = sumi[base_s + m].as_mut_ptr();
-                            let cur = _mm512_loadu_si512(dst.cast());
-                            _mm512_storeu_si512(dst.cast(), _mm512_add_epi32(cur, prod));
-                        }
-                    }
+                    let (a_tile, c_left, c_right) =
+                        if tb == 0 { (2u8, 4u8, 6u8) } else { (3u8, 5u8, 7u8) };
+                    zero_tile(c_left);
+                    zero_tile(c_right);
+                    dpbssd(c_left, a_tile, 0);
+                    dpbssd(c_right, a_tile, 1);
+                }
+                // On the 4-tile layout (two token blocks x two weight halves)
+                // the tile registers hold group g while AVX-512 scales the
+                // previously stored group g-1, overlapping TMUL latency with
+                // vector work.
+                if g > 0 {
+                    scale_group!(g - 1);
+                }
+                for tb in 0..token_blocks {
+                    let (p_left, p_right) = if tb == 0 { (4u8, 6u8) } else { (5u8, 7u8) };
+                    let l_idx = tb * 2;
+                    store_c(p_left, cplanes[l_idx].0.as_mut_ptr());
+                    store_c(p_right, cplanes[l_idx + 1].0.as_mut_ptr());
                 }
             }
+            scale_group!(7);
             // Fold scales and mins into fp32 accumulators.
             for tb in 0..token_blocks {
                 let mlim = (batch - tb * 16).min(16);
@@ -640,7 +669,7 @@ pub unsafe fn gemm_q6(
     );
     let ap = a.as_ptr();
     let token_blocks = batch.div_ceil(16);
-    let mut cplane = CPlane([0; 256]);
+    let mut cplanes: [CPlane; 4] = core::array::from_fn(|_| CPlane([0; 256]));
     let mut btile = BTile([0; 512]);
     let mut ac = FPlane([[0.0; 32]; 32]);
     for rg in 0..rows / 32 {
@@ -652,6 +681,34 @@ pub unsafe fn gemm_q6(
             let b0 = &blocks[pair_base + b * 2];
             let b1 = &blocks[pair_base + b * 2 + 1];
             let mut sumi = [[0i32; 16]; 64];
+            macro_rules! scale_group {
+                ($gg:expr) => {{
+                    let g_prev: usize = $gg;
+                    let sc0 = _mm512_cvtepi8_epi32(_mm_loadu_si128(
+                        b0.scales.as_ptr().add(g_prev * 16).cast(),
+                    ));
+                    let sc1 = _mm512_cvtepi8_epi32(_mm_loadu_si128(
+                        b1.scales.as_ptr().add(g_prev * 16).cast(),
+                    ));
+                    for tb in 0..token_blocks {
+                        let mlim = (batch - tb * 16).min(16);
+                        for half in 0..2 {
+                            let sc = if half == 0 { sc0 } else { sc1 };
+                            let plane = &cplanes[tb * 2 + half];
+                            let base_s = (tb * 2 + half) * 16;
+                            for m in 0..mlim {
+                                let src = _mm512_loadu_si512(
+                                    plane.0.as_ptr().add(m * 16).cast(),
+                                );
+                                let prod = _mm512_mullo_epi32(src, sc);
+                                let dst = sumi[base_s + m].as_mut_ptr();
+                                let cur = _mm512_loadu_si512(dst.cast());
+                                _mm512_storeu_si512(dst.cast(), _mm512_add_epi32(cur, prod));
+                            }
+                        }
+                    }
+                }};
+            }
             for g in 0..16 {
                 unpack_q6_b(b0, g, &mut btile);
                 load_b(0, btile.0.as_ptr().cast());
@@ -665,28 +722,25 @@ pub unsafe fn gemm_q6(
                         load_a(3, aptr, 16);
                     }
                 }
-                let sc0 = _mm512_cvtepi8_epi32(_mm_loadu_si128(b0.scales.as_ptr().add(g * 16).cast()));
-                let sc1 = _mm512_cvtepi8_epi32(_mm_loadu_si128(b1.scales.as_ptr().add(g * 16).cast()));
                 for tb in 0..token_blocks {
-                    let (a_tile, c_left, c_right) = if tb == 0 { (2u8, 4u8, 6u8) } else { (3u8, 5u8, 7u8) };
-                    let mlim = (batch - tb * 16).min(16);
-                    for half in 0..2 {
-                        let ct = if half == 0 { c_left } else { c_right };
-                        let sc = if half == 0 { sc0 } else { sc1 };
-                        zero_tile(ct);
-                        dpbssd(ct, a_tile, half as u8);
-                        store_c(ct, cplane.0.as_mut_ptr());
-                        let base_s = (tb * 2 + half) * 16;
-                        for m in 0..mlim {
-                            let src = _mm512_loadu_si512(cplane.0.as_ptr().add(m * 16).cast());
-                            let prod = _mm512_mullo_epi32(src, sc);
-                            let dst = sumi[base_s + m].as_mut_ptr();
-                            let cur = _mm512_loadu_si512(dst.cast());
-                            _mm512_storeu_si512(dst.cast(), _mm512_add_epi32(cur, prod));
-                        }
-                    }
+                    let (a_tile, c_left, c_right) =
+                        if tb == 0 { (2u8, 4u8, 6u8) } else { (3u8, 5u8, 7u8) };
+                    zero_tile(c_left);
+                    zero_tile(c_right);
+                    dpbssd(c_left, a_tile, 0);
+                    dpbssd(c_right, a_tile, 1);
+                }
+                if g > 0 {
+                    scale_group!(g - 1);
+                }
+                for tb in 0..token_blocks {
+                    let (p_left, p_right) = if tb == 0 { (4u8, 6u8) } else { (5u8, 7u8) };
+                    let l_idx = tb * 2;
+                    store_c(p_left, cplanes[l_idx].0.as_mut_ptr());
+                    store_c(p_right, cplanes[l_idx + 1].0.as_mut_ptr());
                 }
             }
+            scale_group!(15);
             for tb in 0..token_blocks {
                 let mlim = (batch - tb * 16).min(16);
                 for m in 0..mlim {
