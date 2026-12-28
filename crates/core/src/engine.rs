@@ -584,6 +584,27 @@ fn forward_chunk<B: Backend>(
     }
     if prof { p_emb += pt.elapsed().as_secs_f64() * 1e3; }
 
+    // Cache RoPE tables for every token in this chunk once; all layers reuse
+    // the same positions.
+    let rope_half = sc.rope_inv_freq.len();
+    for t in 0..n {
+        let (cos_t, sin_t) = {
+            let base = t * rope_half;
+            let (cos_all, sin_all) = (&mut sc.rope_cos, &mut sc.rope_sin);
+            (
+                &mut cos_all[base..base + rope_half],
+                &mut sin_all[base..base + rope_half],
+            )
+        };
+        fill_rope_tables(
+            &sc.rope_inv_freq,
+            cos_t,
+            sin_t,
+            start_pos + t,
+            cfg.rope_attn_factor,
+        );
+    }
+
     for l in 0..cfg.n_layers {
         backend.begin_layer(l);
         let lw = &w.layers[l];
@@ -651,14 +672,9 @@ fn forward_chunk<B: Backend>(
 
         // ---- RoPE for Q and K at each token's absolute position ----
         for t in 0..n {
-            let abs_pos = start_pos + t;
-            fill_rope_tables(
-                &sc.rope_inv_freq,
-                &mut sc.rope_cos,
-                &mut sc.rope_sin,
-                abs_pos,
-                cfg.rope_attn_factor,
-            );
+            let base = t * rope_half;
+            let cos_t = &sc.rope_cos[base..base + rope_half];
+            let sin_t = &sc.rope_sin[base..base + rope_half];
             let q_slice = &mut sc.q[t * qd..(t + 1) * qd];
             backend.rope(
                 cfg.rope_layout,
@@ -666,8 +682,8 @@ fn forward_chunk<B: Backend>(
                 n_head,
                 hd,
                 cfg.rope_dim,
-                &sc.rope_cos,
-                &sc.rope_sin,
+                cos_t,
+                sin_t,
             );
             let k_slice = &mut sc.k[t * kvd..(t + 1) * kvd];
             backend.rope(
@@ -676,8 +692,8 @@ fn forward_chunk<B: Backend>(
                 n_kv,
                 hd,
                 cfg.rope_dim,
-                &sc.rope_cos,
-                &sc.rope_sin,
+                cos_t,
+                sin_t,
             );
         }
 

@@ -2136,7 +2136,13 @@ fn matmul_multi_impl(
         };
         #[cfg(not(target_arch = "x86_64"))]
         let amx_active = false;
-        let target = if x86_packed || amx_active { threads * 2 } else { threads * 8 };
+        let target = if amx_active {
+            threads * 4
+        } else if x86_packed {
+            threads * 2
+        } else {
+            threads * 8
+        };
         // Keep vocabulary projection streams long enough for the prefetcher.
         // Avoid increasing the tail latency of smaller layer projections.
         let limit = if amx_active {
