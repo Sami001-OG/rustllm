@@ -838,6 +838,12 @@ pub unsafe fn gemv_q6_vnni256(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut
     if groups == 0 || nb == 0 {
         return;
     }
+    if nb > 128 {
+        // Unusual ultra-wide layers: use the general kernel so the stack
+        // correction table stays bounded.
+        gemv_q6(data, nb, y, out);
+        return;
+    }
     let blocks: &[Q6Block] = bytemuck::cast_slice(data);
     debug_assert!(blocks.len() >= groups * nb && y.len() >= nb);
     let m4 = _mm256_set1_epi8(0x0f);
@@ -848,6 +854,13 @@ pub unsafe fn gemv_q6_vnni256(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut
     let idx_lo = dup4_idx();
     let idx_hi = dup4_hi_idx();
     let swap_idx = _mm256_set_epi32(6, 7, 4, 5, 2, 3, 0, 1);
+    let mut corr_buf = core::mem::MaybeUninit::<[u64; 128 * 16]>::uninit();
+    let corr_ptr = corr_buf.as_mut_ptr() as *mut u64;
+    for (b, yb) in y.iter().enumerate().take(nb) {
+        for s in 0..16 {
+            *corr_ptr.add(b * 16 + s) = (32 * yb.bsums[s] as i32 as u32) as u64;
+        }
+    }
     for g in 0..groups {
         let mut fsum0 = _mm256_setzero_ps();
         let mut fsum1 = _mm256_setzero_ps();
@@ -919,7 +932,7 @@ pub unsafe fn gemv_q6_vnni256(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut
                             macro_rules! apply {
                                 ($d:expr, $s:expr) => {{
                                     let s: usize = $s;
-                                    let corr = _mm256_set1_epi64x((32 * yb.bsums[s] as i32 as u32) as i64);
+                                    let corr = _mm256_set1_epi64x(*corr_ptr.add(b * 16 + s) as i64);
                                     let dc = _mm256_sub_epi32($d, corr);
                                     let sc = _mm256_permutevar8x32_epi32(
                                         _mm256_cvtepi8_epi32(_mm_loadl_epi64(
