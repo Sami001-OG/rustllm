@@ -1523,7 +1523,22 @@ unsafe fn x86_raw_gemm(
                         x86_decode::gemv_q6(blocks, &y[t * nbk..(t + 1) * nbk], nbk, dst);
                     }
                 } else if vnni {
-                    x86_prefill::gemm_q6(blocks, y, nbk, count, batch, out, out_stride);
+                    if tiles.is_empty() {
+                        x86_prefill::gemm_q6(blocks, y, nbk, count, batch, out, out_stride);
+                    } else {
+                        let done = x86_tiles::q6(blocks, tiles, nbk, count, out, out_stride, &[]);
+                        if done < batch {
+                            x86_prefill::gemm_q6(
+                                blocks,
+                                &y[done * nbk..],
+                                nbk,
+                                count,
+                                batch - done,
+                                out.add(done * out_stride),
+                                out_stride,
+                            );
+                        }
+                    }
                 } else if use512 {
                     x86::gemm_q6_k_q8_k_avx512(blocks, y, nbk, count, batch, out, out_stride);
                 } else {
@@ -3722,7 +3737,20 @@ mod tests {
                     std::hint::black_box(&out_b);
                 }
                 let tp = t.elapsed().as_secs_f64() / 8.0;
-                eprintln!("{ty:?} rowtile B={batch}: {:.3} ms", tp * 1e3);
+                if q4 {
+                    eprintln!("{ty:?} rowtile B={batch}: {:.3} ms", tp * 1e3);
+                } else if batch == 16 {
+                    let mut out_t = vec![0.0f32; rows * 16];
+                    let mut tiles6: Vec<x86_tiles::Tile> = vec![bytemuck::Zeroable::zeroed(); nb];
+                    x86_tiles::pack(&q8[..16 * nb], nb, &mut tiles6);
+                    let t = Instant::now();
+                    for _ in 0..8 { unsafe { x86_tiles::q6(f6, &tiles6, nb, rows, out_t.as_mut_ptr(), rows, &[]); } std::hint::black_box(&out_t); }
+                    let tt = t.elapsed().as_secs_f64() / 8.0;
+                    let diff = out_t.iter().zip(&out_b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    eprintln!("{ty:?} rowtile B={batch}: {:.3} ms; tile16 {:.3} ms maxdiff={diff:e}", tp * 1e3, tt * 1e3);
+                } else {
+                    eprintln!("{ty:?} rowtile B={batch}: {:.3} ms", tp * 1e3);
+                }
             }
             if q4 {
                 for (label, need) in [("T16", 16usize), ("T32", 32)] {
