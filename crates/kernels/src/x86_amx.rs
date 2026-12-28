@@ -93,6 +93,33 @@ unsafe impl bytemuck::Zeroable for Q6AmxBlock {
 }
 unsafe impl bytemuck::Pod for Q6AmxBlock {}
 
+#[cfg(target_os = "linux")]
+fn hugepage_hint_raw(ptr: *const u8, len: usize) {
+    if len < (2 << 20) {
+        return;
+    }
+    let start = (ptr as usize) & !4095usize;
+    let end = (ptr as usize + len + 4095) & !4095usize;
+    let ret: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            in("rax") 28i64,
+            in("rdi") start as i64,
+            in("rsi") (end - start) as i64,
+            in("rdx") 14i64,
+            lateout("rcx") _,
+            lateout("r11") _,
+            lateout("rax") ret,
+            options(nostack)
+        );
+    }
+    let _ = ret;
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hugepage_hint_raw(_ptr: *const u8, _len: usize) {}
+
 const _: () = {
     assert!(core::mem::size_of::<TileConfig>() == 64);
     assert!(core::mem::size_of::<Q4AmxBlock>() == 4416);
@@ -286,6 +313,7 @@ pub fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, Str
     let chunks = blocks * (core::mem::size_of::<Q4AmxBlock>() / 64);
     let mut storage: Vec<AmxBytes> = Vec::new();
     storage.try_reserve_exact(chunks).map_err(|_| "AMX Q4_K allocation failed".to_string())?;
+    hugepage_hint_raw(storage.as_ptr().cast(), chunks * core::mem::size_of::<AmxBytes>());
     storage.resize(chunks, AmxBytes::zeroed());
     let out: &mut [Q4AmxBlock] = unsafe {
         core::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<Q4AmxBlock>(), blocks)
@@ -357,6 +385,7 @@ pub fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, Str
     let chunks = blocks * (core::mem::size_of::<Q6AmxBlock>() / 64);
     let mut storage: Vec<AmxBytes> = Vec::new();
     storage.try_reserve_exact(chunks).map_err(|_| "AMX Q6_K allocation failed".to_string())?;
+    hugepage_hint_raw(storage.as_ptr().cast(), chunks * core::mem::size_of::<AmxBytes>());
     storage.resize(chunks, AmxBytes::zeroed());
     let out: &mut [Q6AmxBlock] = unsafe {
         core::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<Q6AmxBlock>(), blocks)
