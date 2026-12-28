@@ -47,18 +47,10 @@ mod x86_packed;
 mod x86_tiles;
 
 #[cfg(target_arch = "x86_64")]
-fn x86_ops_enabled(ctx: &ComputeContext, bit: u32) -> bool {
-    use std::sync::OnceLock;
-    static MASK: OnceLock<u32> = OnceLock::new();
+fn x86_ops_available(ctx: &ComputeContext) -> bool {
     ctx.backend() != KernelBackend::Scalar
         && x86::avx512f_bw_available()
         && x86::avx2_fma_available()
-        && (MASK.get_or_init(|| {
-            std::env::var("RUSTLLM_X86_DISABLE")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0)
-        }) & bit) == 0
 }
 
 /// Pack Q4_K/Q6_K into the in-memory x86 eight-row layout when available.
@@ -450,7 +442,7 @@ pub fn quantize_row_q8_k(_ctx: &ComputeContext, x: &[f32], dst: &mut [BlockQ8_K]
 
 pub fn dot_f32(ctx: &ComputeContext, a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_enabled(ctx, 1) {
+    if x86_ops_available(ctx) {
         return unsafe { x86_ops::dot_f32(a, b) };
     }
     debug_assert_eq!(a.len(), b.len());
@@ -504,7 +496,7 @@ pub fn dot_f16_f32(ctx: &ComputeContext, a: &[u16], b: &[f32]) -> f32 {
 
 pub fn vec_add_inplace(ctx: &ComputeContext, dst: &mut [f32], src: &[f32]) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_enabled(ctx, 32) {
+    if x86_ops_available(ctx) {
         return unsafe { x86_ops::vec_add_inplace(dst, src) };
     }
     #[cfg(target_arch = "aarch64")]
@@ -519,7 +511,7 @@ pub fn vec_add_inplace(ctx: &ComputeContext, dst: &mut [f32], src: &[f32]) {
 
 pub fn rmsnorm(ctx: &ComputeContext, x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_enabled(ctx, 4) {
+    if x86_ops_available(ctx) {
         return unsafe { x86_ops::rmsnorm(x, w, out, eps) };
     }
     #[cfg(target_arch = "aarch64")]
@@ -534,7 +526,7 @@ pub fn rmsnorm(ctx: &ComputeContext, x: &[f32], w: &[f32], out: &mut [f32], eps:
 
 pub fn silu(ctx: &ComputeContext, x: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_enabled(ctx, 8) {
+    if x86_ops_available(ctx) {
         return unsafe { x86_ops::silu_mul(x, &[], true) };
     }
     #[cfg(target_arch = "aarch64")]
@@ -550,7 +542,7 @@ pub fn silu(ctx: &ComputeContext, x: &mut [f32]) {
 /// In-place fused SwiGLU: `gate[i] = silu(gate[i]) * up[i]`.
 pub fn silu_mul(ctx: &ComputeContext, gate: &mut [f32], up: &[f32]) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_enabled(ctx, 8) {
+    if x86_ops_available(ctx) {
         return unsafe { x86_ops::silu_mul(gate, up, false) };
     }
     #[cfg(target_arch = "aarch64")]
@@ -566,7 +558,7 @@ pub fn silu_mul(ctx: &ComputeContext, gate: &mut [f32], up: &[f32]) {
 /// Numerically stable in-place softmax.
 pub fn softmax(ctx: &ComputeContext, x: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_enabled(ctx, 16) {
+    if x86_ops_available(ctx) {
         return unsafe { x86_ops::softmax(x) };
     }
     #[cfg(target_arch = "aarch64")]
@@ -643,7 +635,7 @@ pub fn weighted_sum(
     dim: usize,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_enabled(ctx, 2) {
+    if x86_ops_available(ctx) {
         return unsafe { x86_ops::weighted_sum(weights, v, out, n_vec, dim) };
     }
     #[cfg(target_arch = "aarch64")]
