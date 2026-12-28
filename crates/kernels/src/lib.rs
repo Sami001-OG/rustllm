@@ -96,7 +96,7 @@ pub fn pack_tensor_amx(
     data: &[u8],
     nrows: usize,
     ncols: usize,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<AmxPacked>, String> {
     let _ = (ty, data, nrows, ncols);
     #[cfg(target_arch = "x86_64")]
     if x86_amx::available() && nrows.is_multiple_of(32) && ncols.is_multiple_of(QK_K) {
@@ -144,6 +144,25 @@ pub use packed::{
 };
 pub use pool::ThreadPool;
 pub use quant::*;
+#[cfg(target_arch = "x86_64")]
+pub use x86_amx::AmxPacked;
+
+/// Placeholder on targets without AMX support.
+#[cfg(not(target_arch = "x86_64"))]
+pub struct AmxPacked(Vec<u8>);
+
+#[cfg(not(target_arch = "x86_64"))]
+impl AmxPacked {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 pub use ternary::*;
 
 /// A numerical matrix-vector / matrix-matrix backend selector.
@@ -4271,9 +4290,9 @@ mod tests {
             let mut out = vec![0.0f32; batch * rows];
             unsafe {
                 if ty == TensorType::Q4_K {
-                    x86_amx::gemm_q4(&packed, &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
+                    x86_amx::gemm_q4(packed.as_bytes(), &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
                 } else {
-                    x86_amx::gemm_q6(&packed, &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
+                    x86_amx::gemm_q6(packed.as_bytes(), &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
                 }
             }
             let rb = ty.row_bytes(cols).unwrap();
@@ -4302,9 +4321,9 @@ mod tests {
             for _ in 0..iters {
                 unsafe {
                     if ty == TensorType::Q4_K {
-                        x86_amx::gemm_q4(&packed, &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
+                        x86_amx::gemm_q4(packed.as_bytes(), &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
                     } else {
-                        x86_amx::gemm_q6(&packed, &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
+                        x86_amx::gemm_q6(packed.as_bytes(), &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
                     }
                 }
                 std::hint::black_box(&out);

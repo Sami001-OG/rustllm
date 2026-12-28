@@ -34,6 +34,21 @@ unsafe impl bytemuck::Zeroable for AmxBytes {
 }
 unsafe impl bytemuck::Pod for AmxBytes {}
 
+/// 64-byte aligned AMX packed weight storage.
+pub struct AmxPacked(Vec<AmxBytes>);
+
+impl AmxPacked {
+    pub fn as_bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.0)
+    }
+    pub fn len(&self) -> usize {
+        self.0.len() * 64
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct Q4AmxBlock {
@@ -231,7 +246,7 @@ unsafe fn store_c(tile: u8, ptr: *mut i32) {
 }
 
 /// Expand a Q4_K tensor into AMX-ready tiles. Requires `nrows` multiple of 32.
-pub fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, String> {
+pub fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, String> {
     if nrows == 0 || !nrows.is_multiple_of(32) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err("AMX Q4_K needs rows multiple of 32 and cols multiple of 256".into());
     }
@@ -242,9 +257,13 @@ pub fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, Strin
     }
     let tiles = nrows / 16;
     let blocks = tiles * nb;
-    let mut out: Vec<Q4AmxBlock> = Vec::new();
-    out.try_reserve_exact(blocks).map_err(|_| "AMX Q4_K allocation failed".to_string())?;
-    out.resize(blocks, Q4AmxBlock::zeroed());
+    let chunks = blocks * (core::mem::size_of::<Q4AmxBlock>() / 64);
+    let mut storage: Vec<AmxBytes> = Vec::new();
+    storage.try_reserve_exact(chunks).map_err(|_| "AMX Q4_K allocation failed".to_string())?;
+    storage.resize(chunks, AmxBytes::zeroed());
+    let out: &mut [Q4AmxBlock] = unsafe {
+        core::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<Q4AmxBlock>(), blocks)
+    };
     for g in 0..tiles {
         for b in 0..nb {
             let dst = &mut out[g * nb + b];
@@ -275,7 +294,7 @@ pub fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, Strin
             }
         }
     }
-    Ok(bytemuck::cast_slice(&out).to_vec())
+    Ok(AmxPacked(storage))
 }
 
 #[inline]
@@ -300,7 +319,7 @@ fn q6_value(raw: &[u8], col: usize) -> i8 {
 }
 
 /// Expand a Q6_K tensor into AMX-ready signed int8 tiles. Requires rows multiple of 32.
-pub fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, String> {
+pub fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, String> {
     if nrows == 0 || !nrows.is_multiple_of(32) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err("AMX Q6_K needs rows multiple of 32 and cols multiple of 256".into());
     }
@@ -311,9 +330,13 @@ pub fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, Strin
     }
     let tiles = nrows / 16;
     let blocks = tiles * nb;
-    let mut out: Vec<Q6AmxBlock> = Vec::new();
-    out.try_reserve_exact(blocks).map_err(|_| "AMX Q6_K allocation failed".to_string())?;
-    out.resize(blocks, Q6AmxBlock::zeroed());
+    let chunks = blocks * (core::mem::size_of::<Q6AmxBlock>() / 64);
+    let mut storage: Vec<AmxBytes> = Vec::new();
+    storage.try_reserve_exact(chunks).map_err(|_| "AMX Q6_K allocation failed".to_string())?;
+    storage.resize(chunks, AmxBytes::zeroed());
+    let out: &mut [Q6AmxBlock] = unsafe {
+        core::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<Q6AmxBlock>(), blocks)
+    };
     for g in 0..tiles {
         for b in 0..nb {
             let dst = &mut out[g * nb + b];
@@ -333,7 +356,7 @@ pub fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, Strin
             }
         }
     }
-    Ok(bytemuck::cast_slice(&out).to_vec())
+    Ok(AmxPacked(storage))
 }
 
 /// Total bytes needed to stage A tiles for a batch: same for Q4_K and Q6_K.
@@ -391,7 +414,10 @@ pub unsafe fn gemm_q4(
     stride: usize,
 ) {
     ensure_tiles(true);
-    let blocks: &[Q4AmxBlock] = bytemuck::cast_slice(packed);
+    let blocks: &[Q4AmxBlock] = core::slice::from_raw_parts(
+        packed.as_ptr().cast::<Q4AmxBlock>(),
+        packed.len() / core::mem::size_of::<Q4AmxBlock>(),
+    );
     let ap = a.as_ptr();
     let token_blocks = batch.div_ceil(16);
     let mut cplane = CPlane([0; 256]);
@@ -503,7 +529,10 @@ pub unsafe fn gemm_q6(
     stride: usize,
 ) {
     ensure_tiles(false);
-    let blocks: &[Q6AmxBlock] = bytemuck::cast_slice(packed);
+    let blocks: &[Q6AmxBlock] = core::slice::from_raw_parts(
+        packed.as_ptr().cast::<Q6AmxBlock>(),
+        packed.len() / core::mem::size_of::<Q6AmxBlock>(),
+    );
     let ap = a.as_ptr();
     let token_blocks = batch.div_ceil(16);
     let mut cplane = CPlane([0; 256]);
