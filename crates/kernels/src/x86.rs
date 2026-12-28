@@ -35,14 +35,14 @@ pub fn prefer_vnni256_q6() -> bool {
     {
         return false;
     }
-    let leaf0 = unsafe { core::arch::x86_64::__cpuid(0) };
+    let leaf0 = core::arch::x86_64::__cpuid(0);
     let amd = leaf0.ebx == 0x6874_7541
         && leaf0.edx == 0x6974_6e65
         && leaf0.ecx == 0x444d_4163;
     if !amd {
         return false;
     }
-    let leaf1 = unsafe { core::arch::x86_64::__cpuid(1) };
+    let leaf1 = core::arch::x86_64::__cpuid(1);
     let base_family = (leaf1.eax >> 8) & 0xf;
     let ext_family = (leaf1.eax >> 20) & 0xff;
     let family = if base_family == 0xf { base_family + ext_family } else { base_family };
