@@ -4020,6 +4020,109 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore]
+    fn benchmark_decode_profile() {
+        use std::time::Instant;
+        if !raw_k_vnni_available() {
+            eprintln!("no AVX-512 VNNI; skipping decode profile");
+            return;
+        }
+        let ctx = ComputeContext::new(KernelBackend::Auto, 4).unwrap();
+        // Barrier cost with 8 tiny tasks.
+        let t = Instant::now();
+        let iters = 2000usize;
+        for _ in 0..iters {
+            ctx.par_for_limited(8, 4, |_, _| {});
+        }
+        eprintln!("POOL barrier 8 tasks x4t: {:.2} us/job", t.elapsed().as_secs_f64() * 1e6 / iters as f64);
+        let mut rng = 0x1234_5678_9abc_def1u64;
+        let mut scratch = QuantScratch::new(8960, 1);
+        // Quantize one random activation of each width.
+        let q8_nb = 8960 / QK_K;
+        let x_full: Vec<f32> = (0..8960).map(|i| rand_f32(&mut rng, 1.0) + 0.01 * (i % 13) as f32).collect();
+        let mut q8_full = vec![BlockQ8_K::default(); q8_nb];
+        scalar::quantize_row_q8_k(&x_full, &mut q8_full);
+        let make = |ty: TensorType, rows: usize, cols: usize, rng: &mut u64| -> (Vec<u8>, Vec<u8>) {
+            let mut pat = Vec::new();
+            for _ in 0..64.min(rows) {
+                pat.extend_from_slice(&build_row(ty, cols, rng).0);
+            }
+            let row_bytes = ty.row_bytes(cols).unwrap();
+            let pat_rows = pat.len() / row_bytes;
+            let mut data = vec![0u8; rows * row_bytes];
+            for r in 0..rows {
+                let src = &pat[(r % pat_rows) * row_bytes..][..row_bytes];
+                data[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(src);
+            }
+            let packed = pack_tensor_x86(ty, &data, rows, cols).unwrap().unwrap();
+            (data, packed)
+        };
+        let time_matmul = |label: &str, weights: &[MatWeight<'_>], batch: usize, xs: &[f32], ys: &mut [&mut [f32]], scratch: &mut QuantScratch| -> f64 {
+            let t = Instant::now();
+            let reps = 12usize;
+            for _ in 0..reps {
+                matmul_multi(&ctx, weights, xs, batch, ys, scratch).unwrap();
+            }
+            let ms = t.elapsed().as_secs_f64() * 1e3 / reps as f64;
+            eprintln!("DECODE {label:24} {ms:.3} ms/call");
+            ms
+        };
+        // Fused QKV: q 1536x1536 Q4_K, k 256x1536 Q4_K, v 256x1536 Q6_K.
+        let (qd, qp) = make(TensorType::Q4_K, 1536, 1536, &mut rng);
+        let (kd, kp) = make(TensorType::Q4_K, 256, 1536, &mut rng);
+        let (vd, vp) = make(TensorType::Q6_K, 256, 1536, &mut rng);
+        let wq = MatWeight::new(TensorType::Q4_K, &qd, 1536, 1536).unwrap().with_x86_packed(Some(&qp)).unwrap();
+        let wk = MatWeight::new(TensorType::Q4_K, &kd, 256, 1536).unwrap().with_x86_packed(Some(&kp)).unwrap();
+        let wv = MatWeight::new(TensorType::Q6_K, &vd, 256, 1536).unwrap().with_x86_packed(Some(&vp)).unwrap();
+        let mut yq = vec![0.0f32; 1536];
+        let mut yk = vec![0.0f32; 256];
+        let mut yv = vec![0.0f32; 256];
+        let t_qkv = {
+            let mut ys: [&mut [f32]; 3] = [&mut yq, &mut yk, &mut yv];
+            time_matmul("QKV fused 1536+256+256", &[wq, wk, wv], 1, &x_full[..1536], &mut ys, &mut scratch)
+        };
+        let (od, op) = make(TensorType::Q4_K, 1536, 1536, &mut rng);
+        let wo = MatWeight::new(TensorType::Q4_K, &od, 1536, 1536).unwrap().with_x86_packed(Some(&op)).unwrap();
+        let mut yo = vec![0.0f32; 1536];
+        let t_o = {
+            let mut ys: [&mut [f32]; 1] = [&mut yo];
+            time_matmul("O 1536x1536 Q4", &[wo], 1, &x_full[..1536], &mut ys, &mut scratch)
+        };
+        let (gd, gp) = make(TensorType::Q4_K, 8960, 1536, &mut rng);
+        let (ud, up) = make(TensorType::Q4_K, 8960, 1536, &mut rng);
+        let wg = MatWeight::new(TensorType::Q4_K, &gd, 8960, 1536).unwrap().with_x86_packed(Some(&gp)).unwrap();
+        let wu = MatWeight::new(TensorType::Q4_K, &ud, 8960, 1536).unwrap().with_x86_packed(Some(&up)).unwrap();
+        let mut yg = vec![0.0f32; 8960];
+        let mut yu = vec![0.0f32; 8960];
+        let t_gu = {
+            let mut ys: [&mut [f32]; 2] = [&mut yg, &mut yu];
+            time_matmul("gate+up 8960x1536 Q4", &[wg, wu], 1, &x_full[..1536], &mut ys, &mut scratch)
+        };
+        let (dd, dp) = make(TensorType::Q6_K, 1536, 8960, &mut rng);
+        let wd = MatWeight::new(TensorType::Q6_K, &dd, 1536, 8960).unwrap().with_x86_packed(Some(&dp)).unwrap();
+        let mut yd = vec![0.0f32; 1536];
+        let t_d = {
+            let mut ys: [&mut [f32]; 1] = [&mut yd];
+            time_matmul("down 1536x8960 Q6", &[wd], 1, &x_full[..8960], &mut ys, &mut scratch)
+        };
+        let (outd, outp) = make(TensorType::Q6_K, 151936, 1536, &mut rng);
+        let wout = MatWeight::new(TensorType::Q6_K, &outd, 151936, 1536).unwrap().with_x86_packed(Some(&outp)).unwrap();
+        let mut yout = vec![0.0f32; 151936];
+        let t_out = {
+            let mut ys: [&mut [f32]; 1] = [&mut yout];
+            time_matmul("output 151936x1536 Q6", &[wout], 1, &x_full[..1536], &mut ys, &mut scratch)
+        };
+        let layers = 28usize;
+        let total = layers as f64 * (t_qkv + t_o + t_gu + t_d) + t_out;
+        eprintln!(
+            "DECODE total matmul 28 layers + output: {total:.2} ms/token ({:.2} tok/s), breakdown QKV {:.2} O {:.2} GU {:.2} D {:.2} OUT {:.2} ms/layer",
+            total,
+            t_qkv, t_o, t_gu, t_d, t_out
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
     fn benchmark_amx_kernels() {
         use std::time::Instant;
         if !x86_amx::available() {
