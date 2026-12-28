@@ -402,3 +402,149 @@ pub unsafe fn q6(
 }
 
 kernel!(q4, BlockQ4_K, block4);
+
+/// AVX2 variant: eight output tokens per 256-bit dword lane.
+#[repr(C, align(32))]
+#[derive(Clone, Copy, bytemuck::Zeroable)]
+pub(crate) struct Tile8 {
+    qs: [[i32; 8]; 64],
+    sums: [[i16; 8]; 16],
+    d: [f32; 8],
+}
+
+pub fn pack8(src: &[BlockQ8_K], nb: usize, batch: usize, dst: &mut [Tile8]) {
+    for (group, tiles) in dst.chunks_exact_mut(nb).enumerate() {
+        for (b, tile) in tiles.iter_mut().enumerate() {
+            for t in 0..8 {
+                let row = group * 8 + t;
+                let v = if row < batch { &src[row * nb + b] } else { continue };
+                tile.d[t] = v.d;
+                for j in 0..16 {
+                    tile.sums[j][t] = v.bsums[j];
+                }
+                for j in 0..64 {
+                    tile.qs[j][t] =
+                        unsafe { v.qs.as_ptr().add(j * 4).cast::<i32>().read_unaligned() };
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn block4_avx2(x: &BlockQ4_K, y: &Tile8) -> __m256 {
+    let zero = _mm256_setzero_si256();
+    let ones = _mm256_set1_epi16(1);
+    let mut total = zero;
+    let mut mins = zero;
+    for c in 0..4 {
+        let mut lo = zero;
+        let mut hi = zero;
+        for j in 0..8 {
+            let q = x.qs.as_ptr().add(c * 32 + j * 4).cast::<i32>().read_unaligned();
+            let a = _mm256_load_si256(y.qs[c * 16 + j].as_ptr().cast());
+            let b = _mm256_load_si256(y.qs[c * 16 + 8 + j].as_ptr().cast());
+            let plo = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(_mm256_set1_epi32(q & 0x0f0f0f0f), a),
+                ones,
+            );
+            let phi = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(_mm256_set1_epi32((q >> 4) & 0x0f0f0f0f), b),
+                ones,
+            );
+            lo = _mm256_add_epi32(lo, plo);
+            hi = _mm256_add_epi32(hi, phi);
+        }
+        for i in 0..2 {
+            let s = 2 * c + i;
+            let (scale, min) = get_scale_min_k4(s, &x.scales);
+            let a = _mm_loadu_si128(y.sums[2 * s].as_ptr().cast());
+            let b = _mm_loadu_si128(y.sums[2 * s + 1].as_ptr().cast());
+            let sum = _mm256_cvtepi16_epi32(_mm_add_epi16(a, b));
+            let dot = if i == 0 { lo } else { hi };
+            mins = _mm256_add_epi32(mins, _mm256_mullo_epi32(sum, _mm256_set1_epi32(min as i32)));
+            total = _mm256_add_epi32(total, _mm256_mullo_epi32(dot, _mm256_set1_epi32(scale as i32)));
+        }
+    }
+    let d = _mm256_load_ps(y.d.as_ptr());
+    let scale = _mm256_mul_ps(d, _mm256_set1_ps(f16_to_f32(x.d)));
+    let min = _mm256_mul_ps(d, _mm256_set1_ps(f16_to_f32(x.dmin)));
+    _mm256_sub_ps(
+        _mm256_mul_ps(scale, _mm256_cvtepi32_ps(total)),
+        _mm256_mul_ps(min, _mm256_cvtepi32_ps(mins)),
+    )
+}
+
+#[target_feature(enable = "avx2")]
+pub unsafe fn q4_avx2(
+    x: &[BlockQ4_K],
+    tiles: &[Tile8],
+    nb: usize,
+    rows: usize,
+    out: *mut f32,
+    stride: usize,
+) -> usize {
+    for (g, tile) in tiles.chunks_exact(nb).enumerate() {
+        for r in 0..rows {
+            let mut sum = _mm256_setzero_ps();
+            for b in 0..nb {
+                sum = _mm256_add_ps(sum, block4_avx2(x.get_unchecked(r * nb + b), tile.get_unchecked(b)));
+            }
+            let values: [f32; 8] = core::mem::transmute(sum);
+            for t in 0..8 {
+                *out.add((g * 8 + t) * stride + r) = values[t];
+            }
+        }
+    }
+    tiles.len() / nb * 8
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn block6_avx2(x: &BlockQ6_K, y: &Tile8) -> __m256 {
+    let zero = _mm256_setzero_si256();
+    let ones = _mm256_set1_epi16(1);
+    let mut total = zero;
+    for s in 0..16 {
+        let sum = _mm256_cvtepi16_epi32(_mm_loadu_si128(y.sums[s].as_ptr().cast()));
+        let mut dot = _mm256_sub_epi32(zero, _mm256_slli_epi32(sum, 5));
+        for j in 0..4 {
+            let l = x.ql.as_ptr().add(s / 8 * 64 + s % 4 * 16 + 4 * j).cast::<u32>().read_unaligned();
+            let h = x.qh.as_ptr().add(s / 8 * 32 + s % 2 * 16 + 4 * j).cast::<u32>().read_unaligned();
+            let q = ((l >> (s & 4)) & 0x0f0f0f0f) | (((h >> (s & 6)) & 0x03030303) << 4);
+            let a = _mm256_load_si256(y.qs[s * 4 + j].as_ptr().cast());
+            dot = _mm256_add_epi32(
+                dot,
+                _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi32(q as i32), a), ones),
+            );
+        }
+        total = _mm256_add_epi32(total, _mm256_mullo_epi32(dot, _mm256_set1_epi32(x.scales[s] as i32)));
+    }
+    let d = _mm256_mul_ps(_mm256_load_ps(y.d.as_ptr()), _mm256_set1_ps(f16_to_f32(x.d)));
+    _mm256_mul_ps(d, _mm256_cvtepi32_ps(total))
+}
+
+#[target_feature(enable = "avx2")]
+pub unsafe fn q6_avx2(
+    x: &[BlockQ6_K],
+    tiles: &[Tile8],
+    nb: usize,
+    rows: usize,
+    out: *mut f32,
+    stride: usize,
+) -> usize {
+    for (g, tile) in tiles.chunks_exact(nb).enumerate() {
+        for r in 0..rows {
+            let mut sum = _mm256_setzero_ps();
+            for b in 0..nb {
+                sum = _mm256_add_ps(sum, block6_avx2(x.get_unchecked(r * nb + b), tile.get_unchecked(b)));
+            }
+            let values: [f32; 8] = core::mem::transmute(sum);
+            for t in 0..8 {
+                *out.add((g * 8 + t) * stride + r) = values[t];
+            }
+        }
+    }
+    tiles.len() / nb * 8
+}

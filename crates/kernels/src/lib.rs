@@ -367,6 +367,8 @@ fn zeroed_vec<T: bytemuck::Zeroable>(len: usize, what: &str) -> Result<Vec<T>, S
 pub struct QuantScratch {
     #[cfg(target_arch = "x86_64")]
     tiles: Vec<x86_tiles::Tile>,
+    #[cfg(target_arch = "x86_64")]
+    tiles8: Vec<x86_tiles::Tile8>,
     pub q8_0: Vec<BlockQ8_0>,
     pub q8_k: Vec<BlockQ8_K>,
     /// Reusable F32 row buffer for dequantizing dequant-only weight types.
@@ -376,10 +378,14 @@ pub struct QuantScratch {
 impl QuantScratch {
     pub fn tile_bytes(cols: usize, batch: usize) -> usize {
         #[cfg(target_arch = "x86_64")]
-        if raw_k_vnni_available() {
-            return cols.div_ceil(256).max(1)
-                * (batch / 16)
-                * core::mem::size_of::<x86_tiles::Tile>();
+        {
+            let nb = cols.div_ceil(256).max(1);
+            if raw_k_vnni_available() {
+                return nb * (batch / 16) * core::mem::size_of::<x86_tiles::Tile>();
+            }
+            if x86::avx2_fma_available() {
+                return nb * (batch / 8) * core::mem::size_of::<x86_tiles::Tile8>();
+            }
         }
         0
     }
@@ -397,10 +403,17 @@ impl QuantScratch {
         // faulted when written, keeping peak RSS equal to actually-used scratch.
         Ok(Self {
             #[cfg(target_arch = "x86_64")]
-            tiles: zeroed_vec(
-                Self::tile_bytes(max_cols, mb) / core::mem::size_of::<x86_tiles::Tile>(),
-                "VNNI activation tiles",
-            )?,
+            tiles: if raw_k_vnni_available() {
+                zeroed_vec(nbk * (mb / 16), "VNNI activation tiles")?
+            } else {
+                Vec::new()
+            },
+            #[cfg(target_arch = "x86_64")]
+            tiles8: if !raw_k_vnni_available() && x86::avx2_fma_available() {
+                zeroed_vec(nbk * (mb / 8), "AVX2 activation tiles")?
+            } else {
+                Vec::new()
+            },
             q8_0: zeroed_vec(nb0 * mb, "Q8_0 activation blocks")?,
             q8_k: zeroed_vec(nbk * mb, "Q8_K activation blocks")?,
             dequant_row: zeroed_vec(max_cols.max(1), "dequantized weight row")?,
@@ -409,7 +422,8 @@ impl QuantScratch {
 
     pub fn bytes(&self) -> usize {
         #[cfg(target_arch = "x86_64")]
-        let extra = core::mem::size_of_val(self.tiles.as_slice());
+        let extra = core::mem::size_of_val(self.tiles.as_slice())
+            + core::mem::size_of_val(self.tiles8.as_slice());
         #[cfg(not(target_arch = "x86_64"))]
         let extra = 0;
         self.q8_0.len() * core::mem::size_of::<BlockQ8_0>()
@@ -1464,6 +1478,7 @@ unsafe fn x86_raw_gemm(
     out_stride: usize,
     exact_batch: bool,
     tiles: &[x86_tiles::Tile],
+    tiles8: &[x86_tiles::Tile8],
     x86_rows: Option<&[u8]>,
 ) -> bool {
     let use512 = x86::avx512f_bw_available();
@@ -1508,6 +1523,28 @@ unsafe fn x86_raw_gemm(
                             );
                         }
                     }
+                } else if x86::avx2_fma_available() {
+                    let done = if tiles8.is_empty() {
+                        0
+                    } else {
+                        x86_tiles::q4_avx2(blocks, tiles8, nbk, count, out, out_stride)
+                    };
+                    if let Some(xp) = x86_rows {
+                        for t in done..batch {
+                            let dst = core::slice::from_raw_parts_mut(out.add(t * out_stride), count);
+                            x86_packed::gemv_q4_avx2(xp, nbk, &y[t * nbk..(t + 1) * nbk], dst);
+                        }
+                    } else if done < batch {
+                        x86::gemm_q4_k_q8_k_avx2(
+                            blocks,
+                            &y[done * nbk..],
+                            nbk,
+                            count,
+                            batch - done,
+                            out.add(done * out_stride),
+                            out_stride,
+                        );
+                    }
                 } else if use512 {
                     x86::gemm_q4_k_q8_k_avx512(blocks, y, nbk, count, batch, out, out_stride);
                 } else {
@@ -1541,6 +1578,28 @@ unsafe fn x86_raw_gemm(
                                 out_stride,
                             );
                         }
+                    }
+                } else if x86::avx2_fma_available() {
+                    let done = if tiles8.is_empty() {
+                        0
+                    } else {
+                        x86_tiles::q6_avx2(blocks, tiles8, nbk, count, out, out_stride)
+                    };
+                    if let Some(xp) = x86_rows {
+                        for t in done..batch {
+                            let dst = core::slice::from_raw_parts_mut(out.add(t * out_stride), count);
+                            x86_packed::gemv_q6_avx2(xp, nbk, &y[t * nbk..(t + 1) * nbk], dst);
+                        }
+                    } else if done < batch {
+                        x86::gemm_q6_k_q8_k_avx2(
+                            blocks,
+                            &y[done * nbk..],
+                            nbk,
+                            count,
+                            batch - done,
+                            out.add(done * out_stride),
+                            out_stride,
+                        );
                     }
                 } else if use512 {
                     x86::gemm_q6_k_q8_k_avx512(blocks, y, nbk, count, batch, out, out_stride);
@@ -1888,6 +1947,21 @@ fn matmul_multi_impl(
     } else {
         &[]
     };
+    #[cfg(target_arch = "x86_64")]
+    let tiles8 = if allow_x86_raw
+        && !packed_per_token_batch
+        && nbk > 0
+        && batch >= 8
+        && !raw_k_vnni_available()
+        && x86::avx2_fma_available()
+        && scratch.tiles8.len() >= (batch / 8) * nbk
+    {
+        let dst = &mut scratch.tiles8[..(batch / 8) * nbk];
+        x86_tiles::pack8(q8_k_all, nbk, batch, dst);
+        &*dst
+    } else {
+        &[]
+    };
 
     let run_task = move |_wid: usize, task: usize| {
         // Locate the weight owning this task.
@@ -2094,6 +2168,7 @@ fn matmul_multi_impl(
                     mw.nrows,
                     packed_per_token_batch,
                     tiles,
+                    tiles8,
                     x86_rows,
                 )
             };
@@ -3761,6 +3836,36 @@ mod tests {
             }
             eprintln!("Q6_K AVX2 packed8 GEMV {rows}x{cols}: {:.3} ms ({:.1} GB/s), maxdiff={maxdiff6:e}", tp * 1e3, bytes6 as f64 / tp / 1e9);
             assert!(maxdiff6 < 1e-3);
+            let mut tiles8: Vec<x86_tiles::Tile8> = vec![bytemuck::Zeroable::zeroed(); nb * 2];
+            x86_tiles::pack8(&q8, nb, 16, &mut tiles8);
+            let mut outt = vec![0.0f32; rows * 16];
+            let t = Instant::now();
+            for _ in 0..8 { unsafe { x86_tiles::q4_avx2(bytemuck::cast_slice(&data), &tiles8, nb, rows, outt.as_mut_ptr(), rows); } std::hint::black_box(&outt); }
+            let tp = t.elapsed().as_secs_f64() / 8.0;
+            let mut md = 0.0f32;
+            for r in 0..64 {
+                let row_blocks: &[BlockQ4_K] = bytemuck::cast_slice(&data[r * rb..(r + 1) * rb]);
+                for t in 0..16 {
+                    let refv = scalar::dot_q4_k_q8_k(row_blocks, &q8[t * nb..(t + 1) * nb]);
+                    md = md.max((outt[t * rows + r] - refv).abs());
+                }
+            }
+            eprintln!("Q4_K AVX2 tile8 B16: {:.3} ms, maxdiff={md:e}", tp * 1e3);
+            assert!(md < 1e-3);
+            let mut outt6 = vec![0.0f32; rows * 16];
+            let t = Instant::now();
+            for _ in 0..8 { unsafe { x86_tiles::q6_avx2(bytemuck::cast_slice(&data6), &tiles8, nb, rows, outt6.as_mut_ptr(), rows); } std::hint::black_box(&outt6); }
+            let tp = t.elapsed().as_secs_f64() / 8.0;
+            let mut md = 0.0f32;
+            for r in 0..64 {
+                let row_blocks: &[BlockQ6_K] = bytemuck::cast_slice(&data6[r * rb6..(r + 1) * rb6]);
+                for t in 0..16 {
+                    let refv = scalar::dot_q6_k_q8_k(row_blocks, &q8[t * nb..(t + 1) * nb]);
+                    md = md.max((outt6[t * rows + r] - refv).abs());
+                }
+            }
+            eprintln!("Q6_K AVX2 tile8 B16: {:.3} ms, maxdiff={md:e}", tp * 1e3);
+            assert!(md < 1e-3);
             return;
         }
         for ty in [TensorType::Q4_K, TensorType::Q6_K] {
