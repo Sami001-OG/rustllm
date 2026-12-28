@@ -397,7 +397,7 @@ pub unsafe fn stage_a(
                     let row = tb * 16 + m;
                     let d = dst.add(m * kb);
                     if row < batch {
-                        let src = y[row * nb + b].qs.as_ptr().add(b * QK_K + s * kb);
+                        let src = y[row * nb + b].qs.as_ptr().add(s * kb);
                         core::ptr::copy_nonoverlapping(src.cast::<u8>(), d, kb);
                     } else {
                         core::ptr::write_bytes(d, 0, kb);
