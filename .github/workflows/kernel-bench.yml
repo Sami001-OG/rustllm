@@ -19,6 +19,26 @@ jobs:
           cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_shapes -- --ignored --nocapture
           cargo test --release --locked -p rustllm-kernels --lib benchmark_decode_profile -- --ignored --nocapture
 
+      - name: Dump Q6 kernel assembly summary
+        run: |
+          touch crates/kernels/src/lib.rs
+          cargo rustc --release --locked -p rustllm-kernels --lib -- --emit=asm=$PWD/q6.s
+          python3 - <<'PY2'
+          import re, collections
+          text = open('q6.s').read()
+          for key in ['gemv_q6_16', 'gemv_q6_vnni512_opt', 'gemv_q6_vnni256_amd', 'gemv_q6_vnni25615']:
+              for m in re.finditer(r'^([^\s][^:]*' + key + r'[^:]*):\n', text, re.M):
+                  start = m.start(); end = text.find('.Lfunc_end', start)
+                  fn = text[start:end]
+                  lines = [l.strip() for l in fn.splitlines() if l.strip() and not l.strip().startswith(('.', '#'))]
+                  mn = collections.Counter(l.split()[0] for l in lines)
+                  spills = sum(1 for l in lines if '(%rsp)' in l or '(%rbp)' in l)
+                  vspills = sum(1 for l in lines if ('vmov' in l and ('(%rsp)' in l or '(%rbp)' in l)))
+                  high = sum(1 for l in lines if re.search(r'%zmm(?:1[6-9]|2[0-9]|3[01])', l))
+                  print(f'FUNC {m.group(1)} lines={len(lines)} spills={spills} vspills={vspills} high_zmm={high}')
+                  print('MNEMONICS', mn.most_common(20))
+          PY2
+
       - name: AMX prefill parity and timing
         run: |
           cargo test --release --locked -p rustllm-kernels --lib x86_amx_gemm_matches_scalar -- --nocapture
