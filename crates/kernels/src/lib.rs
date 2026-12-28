@@ -3748,4 +3748,71 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_ops_accuracy() {
+        if !(x86::avx512f_bw_available() && x86::avx2_fma_available()) {
+            eprintln!("x86 ops: AVX-512 unavailable; skipping accuracy test");
+            return;
+        }
+        let mut rng = 0x1357_9bdf_2468_ace0u64;
+        let n = 1000usize;
+        let ctx = ComputeContext::new(KernelBackend::Neon, 1).unwrap();
+        let scalar = ComputeContext::new(KernelBackend::Scalar, 1).unwrap();
+        // exp accuracy over silu/softmax range
+        let xs: Vec<f32> = (0..4096).map(|i| -(i as f32) * 0.02).collect();
+        let mut max_rel = 0.0f32;
+        for c in xs.chunks_exact(16) {
+            let v = unsafe { x86_ops::exp512(core::arch::x86_64::_mm512_loadu_ps(c.as_ptr())) };
+            let mut got = [0.0f32; 16];
+            unsafe { core::arch::x86_64::_mm512_storeu_ps(got.as_mut_ptr(), v) };
+            for (g, &x) in got.iter().zip(c) {
+                let e = x.exp();
+                if e > 1e-30 { max_rel = max_rel.max(((g - e) / e).abs()); }
+            }
+        }
+        eprintln!("x86_ops exp max_rel={max_rel:e}");
+        assert!(max_rel < 1e-5, "exp rel err {max_rel}");
+        // dot_f32
+        let a: Vec<f32> = (0..128).map(|_| rand_f32(&mut rng, 1.5)).collect();
+        let b: Vec<f32> = (0..128).map(|_| rand_f32(&mut rng, 1.5)).collect();
+        let ds = scalar::dot_f32(&a, &b);
+        let dg = dot_f32(&ctx, &a, &b);
+        eprintln!("x86_ops dot scalar={ds} auto={dg} diff={:e}", dg - ds);
+        assert!((dg - ds).abs() < 1e-3);
+        // silu_mul
+        let gate: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng, 8.0)).collect();
+        let up: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng, 2.0)).collect();
+        let mut gs = gate.clone(); let mut ga = gate.clone();
+        silu_mul(&scalar, &mut gs, &up);
+        silu_mul(&ctx, &mut ga, &up);
+        let err = gs.iter().zip(&ga).map(|(a,b)| (a-b).abs()).fold(0.0f32, f32::max);
+        eprintln!("x86_ops silu max_abs={err:e}");
+        assert!(err < 1e-4);
+        // softmax
+        let mut ss: Vec<f32> = (0..777).map(|_| rand_f32(&mut rng, 12.0)).collect();
+        let mut sa = ss.clone();
+        softmax(&scalar, &mut ss); softmax(&ctx, &mut sa);
+        let err = ss.iter().zip(&sa).map(|(a,b)| (a-b).abs()).fold(0.0f32, f32::max);
+        eprintln!("x86_ops softmax max_abs={err:e}");
+        assert!(err < 1e-5);
+        // rmsnorm
+        let x: Vec<f32> = (0..896).map(|_| rand_f32(&mut rng, 2.0)).collect();
+        let w: Vec<f32> = (0..896).map(|_| 0.5 + rand_f32(&mut rng, 0.5).abs()).collect();
+        let mut os=vec![0.0f32;896]; let mut oa=vec![0.0f32;896];
+        rmsnorm(&scalar,&x,&w,&mut os,1e-5); rmsnorm(&ctx,&x,&w,&mut oa,1e-5);
+        let err=os.iter().zip(&oa).map(|(a,b)|(a-b).abs()).fold(0.0f32,f32::max);
+        eprintln!("x86_ops rmsnorm max_abs={err:e}");
+        assert!(err < 1e-4);
+        // weighted_sum
+        let n_vec=37; let dim=64;
+        let ws: Vec<f32>=(0..n_vec).map(|_| rand_f32(&mut rng,1.0)).collect();
+        let v: Vec<f32>=(0..n_vec*dim).map(|_| rand_f32(&mut rng,1.0)).collect();
+        let mut os=vec![0.0f32;dim]; let mut oa=vec![0.0f32;dim];
+        weighted_sum(&scalar,&ws,&v,&mut os,n_vec,dim); weighted_sum(&ctx,&ws,&v,&mut oa,n_vec,dim);
+        let err=os.iter().zip(&oa).map(|(a,b)|(a-b).abs()).fold(0.0f32,f32::max);
+        eprintln!("x86_ops weighted max_abs={err:e}");
+        assert!(err < 1e-4);
+    }
+
 }
