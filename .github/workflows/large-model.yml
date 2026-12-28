@@ -162,7 +162,6 @@ jobs:
           print(json.dumps(dict(logits=len(x), cosine=cosine,
                                 max_abs=max(abs(a-b) for a, b in zip(x, y)),
                                 auto_top=x.index(max(x)), scalar_top=y.index(max(y)))))
-          print(f"Auto-vs-scalar full-logit cosine={cosine:.9f} (normal FP reordering)")
           assert cosine >= 0.99 and x.index(max(x)) == y.index(max(y))
           PY
           ./target/release/rustllm run "${args[@]}" --backend scalar -n 8 --temp 0 --stats \
