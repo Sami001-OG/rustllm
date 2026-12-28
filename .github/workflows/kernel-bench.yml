@@ -14,6 +14,13 @@ jobs:
       - name: Isolated VNNI kernel timing
         run: cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_kernels -- --ignored --nocapture
 
+      - name: Dump emitted AMX instructions
+        run: |
+          BIN=$(find target/release/build/rustllm-kernels -type f -executable | head -1)
+          echo "$BIN"
+          objdump -d --x86-asm-syntax=intel "$BIN" | grep -E -B2 -A2 'tdp|tile|l t il e|ldtile' | head -80 || true
+          objdump -d --x86-asm-syntax=intel "$BIN" | grep -E 'c4 .* (49|4b|5e)' | head -30 || true
+
       - name: C AMX instruction smoke test
         run: |
           cat > /tmp/amx_smoke.c <<'EOF'
@@ -49,13 +56,6 @@ jobs:
           }
           EOF
           gcc -O2 -mamx-tile -mamx-int8 -o /tmp/amx_smoke /tmp/amx_smoke.c && /tmp/amx_smoke
-      - name: Dump emitted AMX instructions
-        run: |
-          BIN=$(find target/release/build/rustllm-kernels -type f -executable | head -1)
-          echo "$BIN"
-          objdump -d --x86-asm-syntax=intel "$BIN" | grep -E -B2 -A2 'tdp|tile|l t il e|ldtile' | head -80 || true
-          objdump -d --x86-asm-syntax=intel "$BIN" | grep -E 'c4 .* (49|4b|5e)' | head -30 || true
-
       - name: AMX prefill parity and timing
         env:
           RUSTLLM_AMX_DEBUG: "1"
