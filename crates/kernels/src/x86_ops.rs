@@ -468,3 +468,96 @@ pub unsafe fn weighted_sum_avx2(weights: &[f32], v: &[f32], out: &mut [f32], n_v
         j += 1;
     }
 }
+
+#[target_feature(enable = "avx2,f16c")]
+pub unsafe fn dequantize_f16(src: &[u16], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let a = _mm256_cvtph_ps(_mm_loadu_si128(sp.add(i).cast()));
+        let b = _mm256_cvtph_ps(_mm_loadu_si128(sp.add(i + 8).cast()));
+        _mm256_storeu_ps(dp.add(i), a);
+        _mm256_storeu_ps(dp.add(i + 8), b);
+        i += 16;
+    }
+    while i + 8 <= n {
+        _mm256_storeu_ps(dp.add(i), _mm256_cvtph_ps(_mm_loadu_si128(sp.add(i).cast())));
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = half_to_f32_scalar(*sp.add(i));
+        i += 1;
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn half_to_f32_scalar(bits: u16) -> f32 {
+    let h = [bits, 0, 0, 0, 0, 0, 0, 0];
+    let v = _mm256_cvtph_ps(_mm_loadu_si128(h.as_ptr().cast()));
+    let mut out = [0.0f32; 8];
+    _mm256_storeu_ps(out.as_mut_ptr(), v);
+    out[0]
+}
+
+/// Fused single-query attention head: scores + softmax + weighted sum with
+/// arithmetic identical to `dot_f32` + `softmax` + `weighted_sum`.
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw")]
+pub unsafe fn attention_head(q: &[f32], k: &[f32], v: &[f32], len: usize, scale: f32, scores: &mut [f32], out: &mut [f32]) {
+    let hd = q.len();
+    let ap = q.as_ptr();
+    for p in 0..len {
+        let bp = k.as_ptr().add(p * hd);
+        let mut acc0 = _mm512_setzero_ps();
+        let mut acc1 = _mm512_setzero_ps();
+        let mut i = 0usize;
+        while i + 32 <= hd {
+            acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(ap.add(i)), _mm512_loadu_ps(bp.add(i)), acc0);
+            acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(ap.add(i + 16)), _mm512_loadu_ps(bp.add(i + 16)), acc1);
+            i += 32;
+        }
+        while i + 16 <= hd {
+            acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(ap.add(i)), _mm512_loadu_ps(bp.add(i)), acc0);
+            i += 16;
+        }
+        let mut s = hsum512(_mm512_add_ps(acc0, acc1));
+        while i < hd {
+            s += *ap.add(i) * *bp.add(i);
+            i += 1;
+        }
+        *scores.get_unchecked_mut(p) = s * scale;
+    }
+    softmax(scores);
+    weighted_sum(scores, &v[..len * hd], out, len, hd);
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn attention_head_avx2(q: &[f32], k: &[f32], v: &[f32], len: usize, scale: f32, scores: &mut [f32], out: &mut [f32]) {
+    let hd = q.len();
+    let ap = q.as_ptr();
+    for p in 0..len {
+        let bp = k.as_ptr().add(p * hd);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= hd {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 8)), _mm256_loadu_ps(bp.add(i + 8)), acc1);
+            i += 16;
+        }
+        while i + 8 <= hd {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), acc0);
+            i += 8;
+        }
+        let mut s = hsum256(_mm256_add_ps(acc0, acc1));
+        while i < hd {
+            s += *ap.add(i) * *bp.add(i);
+            i += 1;
+        }
+        *scores.get_unchecked_mut(p) = s * scale;
+    }
+    softmax_avx2(scores);
+    weighted_sum_avx2(scores, &v[..len * hd], out, len, hd);
+}

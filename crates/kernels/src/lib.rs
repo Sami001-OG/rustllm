@@ -578,6 +578,11 @@ pub fn dequantize_q8_0_slice(ctx: &ComputeContext, src: &[BlockQ8_0], dst: &mut 
 /// Vectorized dequantization of an F16 slice into F32.
 pub fn dequantize_f16_slice(ctx: &ComputeContext, src: &[u16], dst: &mut [f32]) {
     debug_assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "x86_64")]
+    if x86_ops_available(ctx) && is_x86_feature_detected!("f16c") {
+        unsafe { x86_ops::dequantize_f16(src, dst) };
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         if ctx.resolved().simd != Simd::Scalar {
@@ -732,6 +737,37 @@ pub fn rope(
 }
 
 /// `out[j] = sum_t weights[t] * v[t*dim + j]`.
+/// Fused single-query attention head (scores, softmax, weighted sum).
+pub fn attention_head(
+    ctx: &ComputeContext,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    len: usize,
+    scale: f32,
+    scores: &mut [f32],
+    out: &mut [f32],
+) {
+    let hd = q.len();
+    debug_assert!(k.len() >= len * hd && v.len() >= len * hd && scores.len() >= len);
+    #[cfg(target_arch = "x86_64")]
+    if x86_ops_available(ctx) {
+        unsafe {
+            if x86_ops_avx512() {
+                x86_ops::attention_head(q, k, v, len, scale, scores, out);
+            } else {
+                x86_ops::attention_head_avx2(q, k, v, len, scale, scores, out);
+            }
+        }
+        return;
+    }
+    for p in 0..len {
+        scores[p] = dot_f32(ctx, q, &k[p * hd..(p + 1) * hd]) * scale;
+    }
+    softmax(ctx, &mut scores[..len]);
+    weighted_sum(ctx, &scores[..len], &v[..len * hd], out, len, hd);
+}
+
 pub fn weighted_sum(
     ctx: &ComputeContext,
     weights: &[f32],
@@ -1088,6 +1124,20 @@ fn choose_threads(work_units: usize, max_threads: usize) -> usize {
         max_threads
     };
     want.min(max_threads).max(1)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn env_usize(name: &str, default: usize) -> usize {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> = OnceLock::new();
+    let m = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut g = m.lock().unwrap();
+    if let Some(&v) = g.get(name) {
+        return v;
+    }
+    let v = std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default);
+    g.insert(name.to_string(), v);
+    v
 }
 
 const MAX_MULTI_WEIGHTS: usize = 8;
@@ -2064,13 +2114,24 @@ fn matmul_multi_impl(
         };
         #[cfg(not(target_arch = "x86_64"))]
         let amx_active = false;
-        let target = if x86_packed || amx_active { threads * 2 } else { threads * 8 };
+        #[cfg(target_arch = "x86_64")]
+        let x86_mult = if x86_packed { env_usize("RUSTLLM_X86_TASKS_MULT", 2) } else { 2 };
+        #[cfg(not(target_arch = "x86_64"))]
+        let x86_mult = 2usize;
+        let target = if x86_packed || amx_active { threads * x86_mult.max(1) } else { threads * 8 };
         // Keep vocabulary projection streams long enough for the prefetcher.
         // Avoid increasing the tail latency of smaller layer projections.
         let limit = if amx_active {
             4096
         } else if x86_packed {
-            2048
+            #[cfg(target_arch = "x86_64")]
+            {
+                env_usize("RUSTLLM_X86_CHUNK_LIMIT", 2048)
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                2048
+            }
         } else if cfg!(all(target_arch = "aarch64", target_os = "android"))
             && batch == 1
             && rows >= 16384

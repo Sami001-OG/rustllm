@@ -565,8 +565,8 @@ fn forward_chunk<B: Backend>(
         }
     }
     let prof = std::env::var_os("RUSTLLM_PROFILE").is_some();
-    let (mut p_emb, mut p_norm, mut p_qkv, mut p_rope, mut p_attn, mut p_o, mut p_ffn) =
-        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut p_emb, mut p_norm, mut p_qkv, mut p_rope, mut p_attn, mut p_o, mut p_gu, mut p_down) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let mut pt = std::time::Instant::now();
 
     // ---- Token embeddings (dequantize one row per token into the arena) ----
@@ -743,7 +743,7 @@ fn forward_chunk<B: Backend>(
                     let ws = [*gate, *up];
                     backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
                 }
-                if prof { p_ffn += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
+                if prof { p_gu += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
                 for t in 0..n {
                     let (_, gate_after) = sc.gate.split_at_mut(t * ffn);
                     backend.swiglu(&mut gate_after[..ffn], &sc.up[t * ffn..(t + 1) * ffn]);
@@ -757,7 +757,7 @@ fn forward_chunk<B: Backend>(
                     let ws = [*down];
                     backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
                 }
-                if prof { p_ffn += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
+                if prof { p_down += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
             }
             FfnWeights::Moe(m) => {
                 forward_moe_into_proj(
@@ -799,11 +799,12 @@ fn forward_chunk<B: Backend>(
     }
     if prof {
         let p_out = pt.elapsed().as_secs_f64() * 1e3;
+        let p_ffn = p_gu + p_down;
         let total = p_emb + p_norm + p_qkv + p_rope + p_attn + p_o + p_ffn + p_out;
         if n == 1 {
-            eprintln!("PROFILE decode ms total={total:.2} emb={p_emb:.2} norm={p_norm:.2} qkv={p_qkv:.2} rope={p_rope:.2} attn={p_attn:.2} o={p_o:.2} ffn={p_ffn:.2} out={p_out:.2}");
+            eprintln!("PROFILE decode ms total={total:.2} emb={p_emb:.2} norm={p_norm:.2} qkv={p_qkv:.2} rope={p_rope:.2} attn={p_attn:.2} o={p_o:.2} ffn={p_ffn:.2} gu={p_gu:.2} down={p_down:.2} out={p_out:.2}");
         } else {
-            eprintln!("PROFILE prefill n={n} ms total={total:.2} emb={p_emb:.2} norm={p_norm:.2} qkv={p_qkv:.2} rope={p_rope:.2} attn={p_attn:.2} o={p_o:.2} ffn={p_ffn:.2} out={p_out:.2}");
+            eprintln!("PROFILE prefill n={n} ms total={total:.2} emb={p_emb:.2} norm={p_norm:.2} qkv={p_qkv:.2} rope={p_rope:.2} attn={p_attn:.2} o={p_o:.2} ffn={p_ffn:.2} gu={p_gu:.2} down={p_down:.2} out={p_out:.2}");
         }
     }
 

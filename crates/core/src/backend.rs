@@ -286,21 +286,16 @@ impl Backend for CpuBackend {
                         let qh = h * group + g;
                         let q_off = t * qd + qh * hd;
                         let q_slice = &q[q_off..q_off + hd];
-                        let row_scores = &mut scores[..valid];
-                        for p in 0..valid {
-                            let k_slice = &attn_k[p * hd..(p + 1) * hd];
-                            row_scores[p] =
-                                kernels::dot_f32(&self.ctx, q_slice, k_slice) * attn_scale;
-                        }
-                        self.softmax(row_scores);
                         let out_slice = &mut out[q_off..q_off + hd];
-                        kernels::weighted_sum(
+                        kernels::attention_head(
                             &self.ctx,
-                            row_scores,
+                            q_slice,
+                            &attn_k[..valid * hd],
                             &attn_v[..valid * hd],
-                            out_slice,
                             valid,
-                            hd,
+                            attn_scale,
+                            &mut scores[..valid],
+                            out_slice,
                         );
                     }
                 }
@@ -311,21 +306,16 @@ impl Backend for CpuBackend {
                         let valid = start_pos + t + 1;
                         let q_off = t * qd + qh * hd;
                         let q_slice = &q[q_off..q_off + hd];
-                        let row_scores = &mut scores[..valid];
-                        for p in 0..valid {
-                            let k_slice = &attn_k[p * hd..(p + 1) * hd];
-                            row_scores[p] =
-                                kernels::dot_f32(&self.ctx, q_slice, k_slice) * attn_scale;
-                        }
-                        self.softmax(row_scores);
                         let out_slice = &mut out[q_off..q_off + hd];
-                        kernels::weighted_sum(
+                        kernels::attention_head(
                             &self.ctx,
-                            row_scores,
+                            q_slice,
+                            &attn_k[..valid * hd],
                             &attn_v[..valid * hd],
-                            out_slice,
                             valid,
-                            hd,
+                            attn_scale,
+                            &mut scores[..valid],
+                            out_slice,
                         );
                     }
                 }
