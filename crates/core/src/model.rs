@@ -145,7 +145,7 @@ enum PackedStore {
     None,
     Memory {
         portable: HashMap<String, PackedTensorData>,
-        x86: HashMap<String, Vec<u8>>,
+        x86: HashMap<String, rustllm_kernels::X86Packed>,
         amx: HashMap<String, rustllm_kernels::AmxPacked>,
     },
     /// Offline `.rustllm-pack` sidecar mapped read-only (no duplicate
@@ -196,7 +196,7 @@ impl Model {
                 _ => {
                     let jobs = eligible_jobs(&gguf);
                     let mut portable: HashMap<String, PackedTensorData> = HashMap::new();
-                    let mut x86: HashMap<String, Vec<u8>> = HashMap::new();
+                    let mut x86: HashMap<String, rustllm_kernels::X86Packed> = HashMap::new();
                     let mut amx: HashMap<String, rustllm_kernels::AmxPacked> = HashMap::new();
                     // AMX tiles expand quants to int8, so cap the side allocation
                     // to leave headroom for raw mmap pages and decode weights.
@@ -278,7 +278,7 @@ impl Model {
     #[inline]
     fn x86_packed_bytes<'a>(&'a self, name: &str) -> Option<&'a [u8]> {
         match &self.packed {
-            PackedStore::Memory { x86, .. } => x86.get(name).map(Vec::as_slice),
+            PackedStore::Memory { x86, .. } => x86.get(name).map(|p| p.as_slice()),
             _ => None,
         }
     }

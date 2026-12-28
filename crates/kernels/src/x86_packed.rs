@@ -12,20 +12,22 @@ use bytemuck::{Pod, Zeroable};
 
 use core::arch::x86_64::*;
 
-#[repr(C)]
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub(crate) struct Q4Block {
     pub qs: [u8; 1024],
     pub meta: [u8; 160],
+    pub pad: [u8; 32],
 }
 
-#[repr(C)]
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub(crate) struct Q6Block {
     pub ql: [u8; 1024],
     pub qh: [u8; 512],
     pub scales: [u8; 128],
     pub d: [u16; 8],
+    pub pad: [u8; 48],
 }
 
 unsafe impl Zeroable for Q4Block { fn zeroed() -> Self { unsafe { core::mem::zeroed() } } }
@@ -34,9 +36,65 @@ unsafe impl Zeroable for Q6Block { fn zeroed() -> Self { unsafe { core::mem::zer
 unsafe impl Pod for Q6Block {}
 
 const _: () = {
-    assert!(core::mem::size_of::<Q4Block>() == 1184);
-    assert!(core::mem::size_of::<Q6Block>() == 1680);
+    assert!(core::mem::size_of::<Q4Block>() == 1216);
+    assert!(core::mem::size_of::<Q6Block>() == 1728);
+    assert!(core::mem::size_of::<Q4Block>() == 19 * 64);
+    assert!(core::mem::size_of::<Q6Block>() == 27 * 64);
 };
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct AlignedChunk([u8; 64]);
+unsafe impl Zeroable for AlignedChunk {
+    fn zeroed() -> Self {
+        Self([0; 64])
+    }
+}
+unsafe impl Pod for AlignedChunk {}
+
+/// 64-byte aligned packed weight storage for the x86 GEMV layouts.
+pub struct X86Packed {
+    chunks: Vec<AlignedChunk>,
+    bytes: usize,
+}
+
+impl X86Packed {
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.chunks.as_ptr().cast::<u8>(), self.bytes) }
+    }
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+}
+
+impl core::ops::Deref for X86Packed {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for X86Packed {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+/// Expected byte length of the aligned x86 packed layout, if supported.
+pub fn packed_bytes_x86(ty: TensorType, nrows: usize, ncols: usize) -> Option<usize> {
+    if nrows == 0 || !nrows.is_multiple_of(8) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
+        return None;
+    }
+    let blocks = (nrows / 8) * (ncols / QK_K);
+    match ty {
+        TensorType::Q4_K => blocks.checked_mul(core::mem::size_of::<Q4Block>()),
+        TensorType::Q6_K => blocks.checked_mul(core::mem::size_of::<Q6Block>()),
+        _ => None,
+    }
+}
 /// Ask Linux to back large packed weight buffers with transparent huge pages
 /// to cut TLB pressure during long decode sweeps. Best-effort only.
 #[cfg(target_os = "linux")]
@@ -66,11 +124,7 @@ fn hugepage_hint(bytes: &[u8]) {
 #[cfg(not(target_os = "linux"))]
 fn hugepage_hint(_bytes: &[u8]) {}
 
-fn finish_packed(out: &[u8]) -> Vec<u8> {
-    let bytes = out.to_vec();
-    hugepage_hint(&bytes);
-    bytes
-}
+
 
 /// Experimental 16-row expanded Q6_K block for 512-bit VNNI decode.
 #[cfg(test)]
@@ -91,7 +145,7 @@ const _: () = {
     assert!(core::mem::size_of::<Q6Block16>() == 4384);
 };
 
-pub(crate) fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<X86Packed, String> {
     if nrows == 0 || !nrows.is_multiple_of(8) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err("x86 Q4_K packing needs non-zero rows multiple of 8 and cols multiple of 256".into());
     }
@@ -101,9 +155,13 @@ pub(crate) fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>
         return Err(format!("Q4_K raw length {} != {need}", data.len()));
     }
     let blocks = nrows / 8 * nb;
-    let mut out: Vec<Q4Block> = Vec::new();
-    out.try_reserve_exact(blocks).map_err(|_| "Q4_K packed allocation failed".to_string())?;
-    out.resize(blocks, Q4Block::zeroed());
+    let chunks = blocks * (core::mem::size_of::<Q4Block>() / 64);
+    let mut storage: Vec<AlignedChunk> = Vec::new();
+    storage.try_reserve_exact(chunks).map_err(|_| "Q4_K packed allocation failed".to_string())?;
+    storage.resize(chunks, AlignedChunk::zeroed());
+    let out: &mut [Q4Block] = unsafe {
+        core::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<Q4Block>(), blocks)
+    };
     for g in 0..nrows / 8 {
         for b in 0..nb {
             let dst = &mut out[g * nb + b];
@@ -128,10 +186,13 @@ pub(crate) fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>
             }
         }
     }
-    Ok(finish_packed(bytemuck::cast_slice(&out)))
+    let bytes = blocks * core::mem::size_of::<Q4Block>();
+    let packed = X86Packed { chunks: storage, bytes };
+    hugepage_hint(packed.as_slice());
+    Ok(packed)
 }
 
-pub(crate) fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<X86Packed, String> {
     if nrows == 0 || !nrows.is_multiple_of(8) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err("x86 Q6_K packing needs non-zero rows multiple of 8 and cols multiple of 256".into());
     }
@@ -141,9 +202,13 @@ pub(crate) fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>
         return Err(format!("Q6_K raw length {} != {need}", data.len()));
     }
     let blocks = nrows / 8 * nb;
-    let mut out: Vec<Q6Block> = Vec::new();
-    out.try_reserve_exact(blocks).map_err(|_| "Q6_K packed allocation failed".to_string())?;
-    out.resize(blocks, Q6Block::zeroed());
+    let chunks = blocks * (core::mem::size_of::<Q6Block>() / 64);
+    let mut storage: Vec<AlignedChunk> = Vec::new();
+    storage.try_reserve_exact(chunks).map_err(|_| "Q6_K packed allocation failed".to_string())?;
+    storage.resize(chunks, AlignedChunk::zeroed());
+    let out: &mut [Q6Block] = unsafe {
+        core::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<Q6Block>(), blocks)
+    };
     for g in 0..nrows / 8 {
         for b in 0..nb {
             let dst = &mut out[g * nb + b];
@@ -164,7 +229,10 @@ pub(crate) fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>
             }
         }
     }
-    Ok(finish_packed(bytemuck::cast_slice(&out)))
+    let bytes = blocks * core::mem::size_of::<Q6Block>();
+    let packed = X86Packed { chunks: storage, bytes };
+    hugepage_hint(packed.as_slice());
+    Ok(packed)
 }
 
 #[inline]
@@ -679,7 +747,7 @@ pub(crate) fn pack_q6_16(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<
             }
         }
     }
-    Ok(finish_packed(bytemuck::cast_slice(&out)))
+    Ok(bytemuck::cast_slice(&out).to_vec())
 }
 
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]

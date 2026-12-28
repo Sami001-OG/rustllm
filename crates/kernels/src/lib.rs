@@ -65,7 +65,7 @@ pub fn pack_tensor_x86(
     data: &[u8],
     nrows: usize,
     ncols: usize,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<X86Packed>, String> {
     let _ = (ty, data, nrows, ncols);
     #[cfg(target_arch = "x86_64")]
     if x86::avx2_fma_available() && nrows.is_multiple_of(8) {
@@ -146,6 +146,8 @@ pub use pool::ThreadPool;
 pub use quant::*;
 #[cfg(target_arch = "x86_64")]
 pub use x86_amx::AmxPacked;
+#[cfg(target_arch = "x86_64")]
+pub use x86_packed::X86Packed;
 
 /// Placeholder on targets without AMX support.
 #[cfg(not(target_arch = "x86_64"))]
@@ -889,7 +891,8 @@ impl<'a> MatWeight<'a> {
             {
                 return Err("x86 packed layout requires Q4_K/Q6_K with rows % 8 == 0".into());
             }
-            let need = packed_bytes_for(self.ty, self.nrows, self.ncols)?;
+            let need = x86_packed::packed_bytes_x86(self.ty, self.nrows, self.ncols)
+                .ok_or_else(|| "x86 packed layout requires Q4_K/Q6_K rows % 8 == 0".to_string())?;
             if p.len() != need {
                 return Err(format!(
                     "x86 packed {} data length {} != expected {need}",
@@ -4081,7 +4084,7 @@ mod tests {
         let x_full: Vec<f32> = (0..8960).map(|i| rand_f32(&mut rng, 1.0) + 0.01 * (i % 13) as f32).collect();
         let mut q8_full = vec![BlockQ8_K::default(); q8_nb];
         scalar::quantize_row_q8_k(&x_full, &mut q8_full);
-        let make = |ty: TensorType, rows: usize, cols: usize, rng: &mut u64| -> (Vec<u8>, Vec<u8>) {
+        let make = |ty: TensorType, rows: usize, cols: usize, rng: &mut u64| -> (Vec<u8>, X86Packed) {
             let mut pat = Vec::new();
             for _ in 0..64.min(rows) {
                 pat.extend_from_slice(&build_row(ty, cols, rng).0);
