@@ -2156,8 +2156,10 @@ fn matmul_multi_impl(
         };
         #[cfg(not(target_arch = "x86_64"))]
         let amx_active = false;
-        let target = if amx_active || x86_packed {
+        let target = if amx_active {
             threads * 2
+        } else if x86_packed {
+            threads
         } else {
             threads * 8
         };
