@@ -505,14 +505,30 @@ pub unsafe fn q4_avx2(
 unsafe fn block6_avx2(x: &BlockQ6_K, y: &Tile8) -> __m256 {
     let zero = _mm256_setzero_si256();
     let ones = _mm256_set1_epi16(1);
+    let m4 = _mm_set1_epi8(0x0f);
+    let m3 = _mm_set1_epi8(0x03);
     let mut total = zero;
-    for s in 0..16 {
+    for s in 0..16usize {
         let sum = _mm256_cvtepi16_epi32(_mm_loadu_si128(y.sums[s].as_ptr().cast()));
         let mut dot = _mm256_sub_epi32(zero, _mm256_slli_epi32(sum, 5));
-        for j in 0..4 {
-            let l = x.ql.as_ptr().add(s / 8 * 64 + s % 4 * 16 + 4 * j).cast::<u32>().read_unaligned();
-            let h = x.qh.as_ptr().add(s / 8 * 32 + s % 2 * 16 + 4 * j).cast::<u32>().read_unaligned();
-            let q = ((l >> (s & 4)) & 0x0f0f0f0f) | (((h >> (s & 6)) & 0x03030303) << 4);
+        let ql0 = _mm_loadu_si128(
+            x.ql.as_ptr().add(s / 8 * 64 + s % 4 * 16).cast(),
+        );
+        let qh0 = _mm_loadu_si128(
+            x.qh.as_ptr().add(s / 8 * 32 + s % 2 * 16).cast(),
+        );
+        let ql = if (s & 4) != 0 {
+            _mm_and_si128(_mm_srli_epi16(ql0, 4), m4)
+        } else {
+            _mm_and_si128(ql0, m4)
+        };
+        let shift = (s & 6) as i32;
+        let qh = if shift == 0 { qh0 } else { _mm_srl_epi16(qh0, _mm_cvtsi32_si128(shift)) };
+        let qbytes = _mm_or_si128(ql, _mm_slli_epi16(_mm_and_si128(qh, m3), 4));
+        let mut qarr = [0u8; 16];
+        _mm_storeu_si128(qarr.as_mut_ptr().cast(), qbytes);
+        for j in 0..4usize {
+            let q = u32::from_ne_bytes(qarr[j * 4..j * 4 + 4].try_into().unwrap());
             let a = _mm256_load_si256(y.qs[s * 4 + j].as_ptr().cast());
             dot = _mm256_add_epi32(
                 dot,
