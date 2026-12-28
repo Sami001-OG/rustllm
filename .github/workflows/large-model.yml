@@ -138,19 +138,6 @@ jobs:
           test -s logs/cli-text.txt
           grep -q 'generated 8 ' logs/cli-smoke.log
 
-      - name: Kernel slice tuning (temporary)
-        shell: bash
-        env:
-          THREADS: ${{ inputs.threads }}
-        run: |
-          set -euo pipefail
-          for cfg in "2 2048" "4 2048" "8 2048" "16 2048" "32 2048" "8 1024" "16 512"; do
-            set -- $cfg
-            out=$(RUSTLLM_X86_TASKS_MULT=$1 RUSTLLM_X86_CHUNK_LIMIT=$2 ./target/release/rustllm-bench -m models/test.gguf -p "$PROMPT" -n 17 -t "$THREADS" --repeat 1 --json 2>/dev/null | tail -1)
-            printf 'TUNE mult=%s limit=%s ' "$1" "$2"
-            printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("prefill_tok_s=%.2f decode_tok_s=%.2f prefill_ms=%.2f decode_ms=%.3f" % (d["prefill_tok_s"], d["decode_tok_s"], d["prefill_ms"], d["decode_ms_per_tok"]))' || echo "parse-error $out"
-          done
-
       - name: Compare real-model logits and greedy text with scalar CPU
         shell: bash
         env:

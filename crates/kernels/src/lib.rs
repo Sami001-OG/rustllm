@@ -1126,20 +1126,6 @@ fn choose_threads(work_units: usize, max_threads: usize) -> usize {
     want.min(max_threads).max(1)
 }
 
-#[cfg(target_arch = "x86_64")]
-fn env_usize(name: &str, default: usize) -> usize {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> = OnceLock::new();
-    let m = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut g = m.lock().unwrap();
-    if let Some(&v) = g.get(name) {
-        return v;
-    }
-    let v = std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default);
-    g.insert(name.to_string(), v);
-    v
-}
-
 const MAX_MULTI_WEIGHTS: usize = 8;
 const F32_DEQUANT_MAX_COLS: usize = 16384;
 
@@ -2114,24 +2100,13 @@ fn matmul_multi_impl(
         };
         #[cfg(not(target_arch = "x86_64"))]
         let amx_active = false;
-        #[cfg(target_arch = "x86_64")]
-        let x86_mult = if x86_packed { env_usize("RUSTLLM_X86_TASKS_MULT", 2) } else { 2 };
-        #[cfg(not(target_arch = "x86_64"))]
-        let x86_mult = 2usize;
-        let target = if x86_packed || amx_active { threads * x86_mult.max(1) } else { threads * 8 };
+        let target = if x86_packed || amx_active { threads * 2 } else { threads * 8 };
         // Keep vocabulary projection streams long enough for the prefetcher.
         // Avoid increasing the tail latency of smaller layer projections.
         let limit = if amx_active {
             4096
         } else if x86_packed {
-            #[cfg(target_arch = "x86_64")]
-            {
-                env_usize("RUSTLLM_X86_CHUNK_LIMIT", 2048)
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                2048
-            }
+            2048
         } else if cfg!(all(target_arch = "aarch64", target_os = "android"))
             && batch == 1
             && rows >= 16384

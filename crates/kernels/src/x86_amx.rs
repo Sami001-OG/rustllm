@@ -164,6 +164,7 @@ pub fn available() -> bool {
         && cpu_has_amx()
         && is_x86_feature_detected!("avx512f")
         && is_x86_feature_detected!("avx512bw")
+        && is_x86_feature_detected!("avx512vnni")
         && requested()
 }
 
@@ -347,7 +348,9 @@ pub fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, Str
                     for s in 0..8 {
                         let (scale, min) = get_scale_min_k4(s, &sc);
                         dst.scales[s * 16 + n] = scale;
-                        dst.mins[s * 16 + n] = min;
+                        // Pair adjacent super-groups so the fold can use
+                        // signed 16-bit dot products (two groups per i32 lane).
+                        dst.mins[(s / 2) * 32 + n * 2 + (s & 1)] = min;
                     }
                     for s in 0..8 {
                         let base = s * 32;
@@ -502,7 +505,7 @@ struct FPlane([[f32; 32]; 32]);
 #[repr(C, align(64))]
 struct BTile([i8; 512]);
 
-#[target_feature(enable = "avx2,fma,avx512f,avx512bw")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
 pub unsafe fn gemm_q4(
     packed: &[u8],
     a: &[u8],
@@ -598,6 +601,10 @@ pub unsafe fn gemm_q4(
             }
             scale_group!(7);
             // Fold scales and mins into fp32 accumulators.
+            let d0f = _mm512_cvtph_ps(_mm256_loadu_si256(b0.d.as_ptr().cast()));
+            let dm0f = _mm512_cvtph_ps(_mm256_loadu_si256(b0.dmin.as_ptr().cast()));
+            let d1f = _mm512_cvtph_ps(_mm256_loadu_si256(b1.d.as_ptr().cast()));
+            let dm1f = _mm512_cvtph_ps(_mm256_loadu_si256(b1.dmin.as_ptr().cast()));
             for tb in 0..token_blocks {
                 let mlim = (batch - tb * 16).min(16);
                 for m in 0..mlim {
@@ -614,16 +621,21 @@ pub unsafe fn gemm_q4(
                         (yb.bsums[12] as i32 + yb.bsums[13] as i32),
                         (yb.bsums[14] as i32 + yb.bsums[15] as i32),
                     ];
-                    let d0 = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(b0.d.as_ptr().cast())), dy);
-                    let dm0 = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(b0.dmin.as_ptr().cast())), dy);
-                    let d1 = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(b1.d.as_ptr().cast())), dy);
-                    let dm1 = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(b1.dmin.as_ptr().cast())), dy);
+                    let d0 = _mm512_mul_ps(d0f, dy);
+                    let dm0 = _mm512_mul_ps(dm0f, dy);
+                    let d1 = _mm512_mul_ps(d1f, dy);
+                    let dm1 = _mm512_mul_ps(dm1f, dy);
                     for half in 0..2 {
                         let blk = if half == 0 { b0 } else { b1 };
                         let mut minv = _mm512_setzero_si512();
-                        for g in 0..8 {
-                            let mn = _mm512_cvtepu8_epi32(_mm_loadu_si128(blk.mins.as_ptr().add(g * 16).cast()));
-                            minv = _mm512_add_epi32(minv, _mm512_mullo_epi32(mn, _mm512_set1_epi32(pair[g])));
+                        for k in 0..4 {
+                            let lo = pair[2 * k] as i16 as u16 as u32;
+                            let hi = pair[2 * k + 1] as i16 as u16 as u32;
+                            let va = _mm512_set1_epi32((lo | (hi << 16)) as i32);
+                            let vb = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+                                blk.mins.as_ptr().add(k * 32).cast(),
+                            ));
+                            minv = _mm512_dpwssd_epi32(minv, va, vb);
                         }
                         let ti = (tb * 2 + half) * 16 + m;
                         let sv = _mm512_cvtepi32_ps(_mm512_loadu_si512(sumi[ti].as_ptr().cast()));
@@ -650,7 +662,7 @@ pub unsafe fn gemm_q4(
     }
 }
 
-#[target_feature(enable = "avx2,fma,avx512f,avx512bw")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
 pub unsafe fn gemm_q6(
     packed: &[u8],
     a: &[u8],
@@ -741,13 +753,15 @@ pub unsafe fn gemm_q6(
                 }
             }
             scale_group!(15);
+            let d0f = _mm512_cvtph_ps(_mm256_loadu_si256(b0.d.as_ptr().cast()));
+            let d1f = _mm512_cvtph_ps(_mm256_loadu_si256(b1.d.as_ptr().cast()));
             for tb in 0..token_blocks {
                 let mlim = (batch - tb * 16).min(16);
                 for m in 0..mlim {
                     let row = tb * 16 + m;
                     let dy = _mm512_set1_ps(y[row * nb + b].d);
-                    let d0 = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(b0.d.as_ptr().cast())), dy);
-                    let d1 = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(b1.d.as_ptr().cast())), dy);
+                    let d0 = _mm512_mul_ps(d0f, dy);
+                    let d1 = _mm512_mul_ps(d1f, dy);
                     for half in 0..2 {
                         let ti = (tb * 2 + half) * 16 + m;
                         let sv = _mm512_cvtepi32_ps(_mm512_loadu_si512(sumi[ti].as_ptr().cast()));

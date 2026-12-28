@@ -37,6 +37,40 @@ const _: () = {
     assert!(core::mem::size_of::<Q4Block>() == 1184);
     assert!(core::mem::size_of::<Q6Block>() == 1680);
 };
+/// Ask Linux to back large packed weight buffers with transparent huge pages
+/// to cut TLB pressure during long decode sweeps. Best-effort only.
+#[cfg(target_os = "linux")]
+fn hugepage_hint(bytes: &[u8]) {
+    if bytes.len() < (2 << 20) {
+        return;
+    }
+    let start = (bytes.as_ptr() as usize) & !4095usize;
+    let end = (bytes.as_ptr() as usize + bytes.len() + 4095) & !4095usize;
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            in("rax") 28i64,
+            in("rdi") start as i64,
+            in("rsi") (end - start) as i64,
+            in("rdx") 14i64,
+            lateout("rcx") _,
+            lateout("r11") _,
+            lateout("rax") ret,
+            options(nostack)
+        );
+    }
+    let _ = ret;
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hugepage_hint(_bytes: &[u8]) {}
+
+fn finish_packed(out: &[u8]) -> Vec<u8> {
+    let bytes = out.to_vec();
+    hugepage_hint(&bytes);
+    bytes
+}
 
 /// Experimental 16-row expanded Q6_K block for 512-bit VNNI decode.
 #[cfg(test)]
@@ -94,7 +128,7 @@ pub(crate) fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>
             }
         }
     }
-    Ok(bytemuck::cast_slice(&out).to_vec())
+    Ok(finish_packed(bytemuck::cast_slice(&out)))
 }
 
 pub(crate) fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, String> {
@@ -130,7 +164,7 @@ pub(crate) fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>
             }
         }
     }
-    Ok(bytemuck::cast_slice(&out).to_vec())
+    Ok(finish_packed(bytemuck::cast_slice(&out)))
 }
 
 #[inline]
@@ -645,7 +679,7 @@ pub(crate) fn pack_q6_16(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<
             }
         }
     }
-    Ok(bytemuck::cast_slice(&out).to_vec())
+    Ok(finish_packed(bytemuck::cast_slice(&out)))
 }
 
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
