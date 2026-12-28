@@ -11,30 +11,18 @@ pub(crate) struct Tile {
     d: [f32; 16],
 }
 
-/// Pack `batch` tokens into 16-lane tiles, zero-filling lanes past `batch`.
-pub fn pack_padded(src: &[BlockQ8_K], nb: usize, batch: usize, dst: &mut [Tile]) {
+pub fn pack(src: &[BlockQ8_K], nb: usize, dst: &mut [Tile]) {
     for (group, tiles) in dst.chunks_exact_mut(nb).enumerate() {
         for (b, tile) in tiles.iter_mut().enumerate() {
             for t in 0..16 {
-                let row = group * 16 + t;
-                if row < batch {
-                    let v = &src[row * nb + b];
-                    tile.d[t] = v.d;
-                    for j in 0..16 {
-                        tile.sums[j][t] = v.bsums[j];
-                    }
-                    for j in 0..64 {
-                        tile.qs[j][t] =
-                            unsafe { v.qs.as_ptr().add(j * 4).cast::<i32>().read_unaligned() };
-                    }
-                } else {
-                    tile.d[t] = 0.0;
-                    for j in 0..16 {
-                        tile.sums[j][t] = 0;
-                    }
-                    for j in 0..64 {
-                        tile.qs[j][t] = 0;
-                    }
+                let v = &src[(group * 16 + t) * nb + b];
+                tile.d[t] = v.d;
+                for j in 0..16 {
+                    tile.sums[j][t] = v.bsums[j];
+                }
+                for j in 0..64 {
+                    tile.qs[j][t] =
+                        unsafe { v.qs.as_ptr().add(j * 4).cast::<i32>().read_unaligned() };
                 }
             }
         }
@@ -148,47 +136,58 @@ macro_rules! kernel {
             out: *mut f32,
             stride: usize,
             x86_rows: &[u8],
-            valid_tokens: usize,
         ) -> usize {
-            let _ = x86_rows;
             for (g, tile) in tiles.chunks_exact(nb).enumerate() {
-                let valid = valid_tokens.saturating_sub(g * 16).min(16);
                 let mut r = 0usize;
-                while r + 2 <= rows {
-                    let mut s0 = _mm512_setzero_ps();
-                    let mut s1 = _mm512_setzero_ps();
-                    for b in 0..nb {
-                        let (a, c) = block4_pair(
-                            x.get_unchecked(r * nb + b),
-                            x.get_unchecked((r + 1) * nb + b),
-                            tile.get_unchecked(b),
-                            core::ptr::null(),
-                            core::ptr::null(),
-                            0,
-                            0,
-                        );
-                        s0 = _mm512_add_ps(s0, a);
-                        s1 = _mm512_add_ps(s1, c);
+                if !x86_rows.is_empty() {
+                    while r + 2 <= rows {
+                        let mut s0 = _mm512_setzero_ps();
+                        let mut s1 = _mm512_setzero_ps();
+                        let m0base = x86_rows.as_ptr().add((r / 8) * nb * 1216 + 1024);
+                        let m1base = x86_rows.as_ptr().add(((r + 1) / 8) * nb * 1216 + 1024);
+                        for b in 0..nb {
+                            let (a, c) = block4_pair(
+                                x.get_unchecked(r * nb + b),
+                                x.get_unchecked((r + 1) * nb + b),
+                                tile.get_unchecked(b),
+                                m0base.add(b * 1216),
+                                m1base.add(b * 1216),
+                                r % 8,
+                                (r + 1) % 8,
+                            );
+                            s0 = _mm512_add_ps(s0, a);
+                            s1 = _mm512_add_ps(s1, c);
+                        }
+                        let v0: [f32; 16] = core::mem::transmute(s0);
+                        let v1: [f32; 16] = core::mem::transmute(s1);
+                        for t in 0..16 {
+                            let base = out.add((g * 16 + t) * stride + r);
+                            *base = v0[t];
+                            *base.add(1) = v1[t];
+                        }
+                        r += 2;
                     }
-                    let v0: [f32; 16] = core::mem::transmute(s0);
-                    let v1: [f32; 16] = core::mem::transmute(s1);
-                    for t in 0..valid {
-                        let base = out.add((g * 16 + t) * stride + r);
-                        *base = v0[t];
-                        *base.add(1) = v1[t];
-                    }
-                    r += 2;
                 }
                 while r < rows {
                     let mut sum = _mm512_setzero_ps();
+                    let row_meta = if x86_rows.is_empty() {
+                        core::ptr::null()
+                    } else {
+                        unsafe { x86_rows.as_ptr().add((r / 8) * nb * 1216 + 1024) }
+                    };
                     for b in 0..nb {
+                        let meta = if row_meta.is_null() {
+                            row_meta
+                        } else {
+                            unsafe { row_meta.add(b * 1216) }
+                        };
                         sum = _mm512_add_ps(
                             sum,
-                            $block(x.get_unchecked(r * nb + b), tile.get_unchecked(b), core::ptr::null(), 0),
+                            $block(x.get_unchecked(r * nb + b), tile.get_unchecked(b), meta, r % 8),
                         );
                     }
                     let values: [f32; 16] = core::mem::transmute(sum);
-                    for t in 0..valid {
+                    for t in 0..16 {
                         *out.add((g * 16 + t) * stride + r) = values[t];
                     }
                     r += 1;
@@ -347,10 +346,8 @@ pub unsafe fn q6(
     out: *mut f32,
     stride: usize,
     _x86_rows: &[u8],
-    valid_tokens: usize,
 ) -> usize {
     for (g, tile) in tiles.chunks_exact(nb).enumerate() {
-        let valid = valid_tokens.saturating_sub(g * 16).min(16);
         let mut r = 0usize;
         while r + 2 <= rows {
             let mut s0 = _mm512_setzero_ps();
@@ -366,7 +363,7 @@ pub unsafe fn q6(
             }
             let v0: [f32; 16] = core::mem::transmute(s0);
             let v1: [f32; 16] = core::mem::transmute(s1);
-            for t in 0..valid {
+            for t in 0..16 {
                 let base = out.add((g * 16 + t) * stride + r);
                 *base = v0[t];
                 *base.add(1) = v1[t];
@@ -379,7 +376,7 @@ pub unsafe fn q6(
                 sum = _mm512_add_ps(sum, block6(x.get_unchecked(r * nb + b), tile.get_unchecked(b), core::ptr::null(), 0));
             }
             let values: [f32; 16] = core::mem::transmute(sum);
-            for t in 0..valid {
+            for t in 0..16 {
                 *out.add((g * 16 + t) * stride + r) = values[t];
             }
             r += 1;
@@ -517,10 +514,8 @@ pub unsafe fn q4_avx2(
     rows: usize,
     out: *mut f32,
     stride: usize,
-    valid_tokens: usize,
 ) -> usize {
     for (g, tile) in tiles.chunks_exact(nb).enumerate() {
-        let valid = valid_tokens.saturating_sub(g * 8).min(8);
         let mut r = 0usize;
         while r + 2 <= rows {
             let mut s0 = _mm256_setzero_ps();
@@ -536,7 +531,7 @@ pub unsafe fn q4_avx2(
             }
             let v0: [f32; 8] = core::mem::transmute(s0);
             let v1: [f32; 8] = core::mem::transmute(s1);
-            for t in 0..valid {
+            for t in 0..8 {
                 let o = out.add((g * 8 + t) * stride + r);
                 *o = v0[t];
                 *o.add(1) = v1[t];
@@ -549,7 +544,7 @@ pub unsafe fn q4_avx2(
                 sum = _mm256_add_ps(sum, block4_avx2(x.get_unchecked(r * nb + b), tile.get_unchecked(b)));
             }
             let values: [f32; 8] = core::mem::transmute(sum);
-            for t in 0..valid {
+            for t in 0..8 {
                 *out.add((g * 8 + t) * stride + r) = values[t];
             }
             r += 1;
@@ -655,10 +650,8 @@ pub unsafe fn q6_avx2(
     rows: usize,
     out: *mut f32,
     stride: usize,
-    valid_tokens: usize,
 ) -> usize {
     for (g, tile) in tiles.chunks_exact(nb).enumerate() {
-        let valid = valid_tokens.saturating_sub(g * 8).min(8);
         let mut r = 0usize;
         while r + 2 <= rows {
             let mut s0 = _mm256_setzero_ps();
@@ -674,7 +667,7 @@ pub unsafe fn q6_avx2(
             }
             let v0: [f32; 8] = core::mem::transmute(s0);
             let v1: [f32; 8] = core::mem::transmute(s1);
-            for t in 0..valid {
+            for t in 0..8 {
                 let o = out.add((g * 8 + t) * stride + r);
                 *o = v0[t];
                 *o.add(1) = v1[t];
@@ -687,7 +680,7 @@ pub unsafe fn q6_avx2(
                 sum = _mm256_add_ps(sum, block6_avx2(x.get_unchecked(r * nb + b), tile.get_unchecked(b)));
             }
             let values: [f32; 8] = core::mem::transmute(sum);
-            for t in 0..valid {
+            for t in 0..8 {
                 *out.add((g * 8 + t) * stride + r) = values[t];
             }
             r += 1;

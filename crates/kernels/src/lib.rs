@@ -488,11 +488,11 @@ impl QuantScratch {
             let nb = cols.div_ceil(256).max(1);
             let amx_bytes = 2 * amx_stage_bytes(cols, batch);
             if raw_k_vnni_available() {
-                return nb * batch.div_ceil(16) * core::mem::size_of::<x86_tiles::Tile>()
+                return nb * (batch / 16) * core::mem::size_of::<x86_tiles::Tile>()
                     + amx_bytes;
             }
             if x86::avx2_fma_available() {
-                let mut bytes = nb * batch.div_ceil(8) * core::mem::size_of::<x86_tiles::Tile8>();
+                let mut bytes = nb * (batch / 8) * core::mem::size_of::<x86_tiles::Tile8>();
                 bytes += amx_bytes;
                 return bytes;
             }
@@ -517,13 +517,13 @@ impl QuantScratch {
         Ok(Self {
             #[cfg(target_arch = "x86_64")]
             tiles: if raw_k_vnni_available() {
-                zeroed_vec(nbk * mb.div_ceil(16), "VNNI activation tiles")?
+                zeroed_vec(nbk * (mb / 16), "VNNI activation tiles")?
             } else {
                 Vec::new()
             },
             #[cfg(target_arch = "x86_64")]
             tiles8: if !raw_k_vnni_available() && x86::avx2_fma_available() {
-                zeroed_vec(nbk * mb.div_ceil(8), "AVX2 activation tiles")?
+                zeroed_vec(nbk * (mb / 8), "AVX2 activation tiles")?
             } else {
                 Vec::new()
             },
@@ -1707,7 +1707,7 @@ unsafe fn x86_raw_gemm(
                         let done = if tiles.is_empty() {
                             0
                         } else {
-                            x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride, xp, batch)
+                            x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride, xp)
                         };
                         for t in done..batch {
                             let dst =
@@ -1729,7 +1729,7 @@ unsafe fn x86_raw_gemm(
                             }
                         }
                     } else {
-                        let done = x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride, &[], batch);
+                        let done = x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride, &[]);
                         if done < batch {
                             x86_prefill::gemm_q4(
                                 blocks,
@@ -1746,7 +1746,7 @@ unsafe fn x86_raw_gemm(
                     let done = if tiles8.is_empty() {
                         0
                     } else {
-                        x86_tiles::q4_avx2(blocks, tiles8, nbk, count, out, out_stride, batch)
+                        x86_tiles::q4_avx2(blocks, tiles8, nbk, count, out, out_stride)
                     };
                     if let Some(xp) = x86_rows {
                         for t in done..batch {
@@ -1785,7 +1785,7 @@ unsafe fn x86_raw_gemm(
                     if tiles.is_empty() {
                         x86_prefill::gemm_q6(blocks, y, nbk, count, batch, out, out_stride);
                     } else {
-                        let done = x86_tiles::q6(blocks, tiles, nbk, count, out, out_stride, &[], batch);
+                        let done = x86_tiles::q6(blocks, tiles, nbk, count, out, out_stride, &[]);
                         if done < batch {
                             x86_prefill::gemm_q6(
                                 blocks,
@@ -1802,7 +1802,7 @@ unsafe fn x86_raw_gemm(
                     let done = if tiles8.is_empty() {
                         0
                     } else {
-                        x86_tiles::q6_avx2(blocks, tiles8, nbk, count, out, out_stride, batch)
+                        x86_tiles::q6_avx2(blocks, tiles8, nbk, count, out, out_stride)
                     };
                     if let Some(xp) = x86_rows {
                         for t in done..batch {
@@ -2217,53 +2217,29 @@ fn matmul_multi_impl(
     #[cfg(target_arch = "x86_64")]
     let allow_x86_raw = ctx.backend() != KernelBackend::Scalar;
     #[cfg(target_arch = "x86_64")]
-    let tile_groups = if batch >= 16 {
-        let r = batch % 16;
-        if r == 0 {
-            batch / 16
-        } else if r >= 3 {
-            batch.div_ceil(16)
-        } else {
-            batch / 16
-        }
-    } else {
-        0
-    };
     let tiles = if allow_x86_raw
         && !packed_per_token_batch
         && nbk > 0
         && batch >= 16
         && raw_k_vnni_available()
-        && scratch.tiles.len() >= tile_groups * nbk
+        && scratch.tiles.len() >= (batch / 16) * nbk
     {
-        let dst = &mut scratch.tiles[..tile_groups * nbk];
-        x86_tiles::pack_padded(q8_k_all, nbk, batch, dst);
+        let dst = &mut scratch.tiles[..(batch / 16) * nbk];
+        x86_tiles::pack(q8_k_all, nbk, dst);
         &*dst
     } else {
         &[]
     };
     #[cfg(target_arch = "x86_64")]
-    let tile_groups8 = if batch >= 8 {
-        let r = batch % 8;
-        if r == 0 {
-            batch / 8
-        } else if r >= 3 {
-            batch.div_ceil(8)
-        } else {
-            batch / 8
-        }
-    } else {
-        0
-    };
     let tiles8 = if allow_x86_raw
         && !packed_per_token_batch
         && nbk > 0
         && batch >= 8
         && !raw_k_vnni_available()
         && x86::avx2_fma_available()
-        && scratch.tiles8.len() >= tile_groups8 * nbk
+        && scratch.tiles8.len() >= (batch / 8) * nbk
     {
-        let dst = &mut scratch.tiles8[..tile_groups8 * nbk];
+        let dst = &mut scratch.tiles8[..(batch / 8) * nbk];
         x86_tiles::pack8(q8_k_all, nbk, batch, dst);
         &*dst
     } else {
@@ -4462,7 +4438,7 @@ mod tests {
             x86_tiles::pack8(&q8, nb, 16, &mut tiles8);
             let mut outt = vec![0.0f32; rows * 16];
             let t = Instant::now();
-            for _ in 0..8 { unsafe { x86_tiles::q4_avx2(bytemuck::cast_slice(&data), &tiles8, nb, rows, outt.as_mut_ptr(), rows, 16); } std::hint::black_box(&outt); }
+            for _ in 0..8 { unsafe { x86_tiles::q4_avx2(bytemuck::cast_slice(&data), &tiles8, nb, rows, outt.as_mut_ptr(), rows); } std::hint::black_box(&outt); }
             let tp = t.elapsed().as_secs_f64() / 8.0;
             let mut md = 0.0f32;
             for r in 0..64 {
@@ -4476,7 +4452,7 @@ mod tests {
             assert!(md < 1e-3);
             let mut outt6 = vec![0.0f32; rows * 16];
             let t = Instant::now();
-            for _ in 0..8 { unsafe { x86_tiles::q6_avx2(bytemuck::cast_slice(&data6), &tiles8, nb, rows, outt6.as_mut_ptr(), rows, 16); } std::hint::black_box(&outt6); }
+            for _ in 0..8 { unsafe { x86_tiles::q6_avx2(bytemuck::cast_slice(&data6), &tiles8, nb, rows, outt6.as_mut_ptr(), rows); } std::hint::black_box(&outt6); }
             let tp = t.elapsed().as_secs_f64() / 8.0;
             let mut md = 0.0f32;
             for r in 0..64 {
@@ -4535,9 +4511,9 @@ mod tests {
                 } else if batch == 16 {
                     let mut out_t = vec![0.0f32; rows * 16];
                     let mut tiles6: Vec<x86_tiles::Tile> = vec![bytemuck::Zeroable::zeroed(); nb];
-                    x86_tiles::pack_padded(&q8[..16 * nb], nb, 16, &mut tiles6);
+                    x86_tiles::pack(&q8[..16 * nb], nb, &mut tiles6);
                     let t = Instant::now();
-                    for _ in 0..8 { unsafe { x86_tiles::q6(f6, &tiles6, nb, rows, out_t.as_mut_ptr(), rows, &[], 16); } std::hint::black_box(&out_t); }
+                    for _ in 0..8 { unsafe { x86_tiles::q6(f6, &tiles6, nb, rows, out_t.as_mut_ptr(), rows, &[]); } std::hint::black_box(&out_t); }
                     let tt = t.elapsed().as_secs_f64() / 8.0;
                     let diff = out_t.iter().zip(&out_b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                     eprintln!("{ty:?} rowtile B={batch}: {:.3} ms; tile16 {:.3} ms maxdiff={diff:e}", tp * 1e3, tt * 1e3);
@@ -4545,7 +4521,7 @@ mod tests {
                     x86_tiles::pack8(&q8, nb, 16, &mut tiles8);
                     let mut out8 = vec![0.0f32; rows * 16];
                     let t = Instant::now();
-                    for _ in 0..8 { unsafe { x86_tiles::q6_avx2(f6, &tiles8, nb, rows, out8.as_mut_ptr(), rows, 16); } std::hint::black_box(&out8); }
+                    for _ in 0..8 { unsafe { x86_tiles::q6_avx2(f6, &tiles8, nb, rows, out8.as_mut_ptr(), rows); } std::hint::black_box(&out8); }
                     let ta = t.elapsed().as_secs_f64() / 8.0;
                     let diff8 = out8.iter().zip(&out_b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                     eprintln!("{ty:?} tile AVX2 B16: {:.3} ms maxdiff={diff8:e}", ta * 1e3);
@@ -4558,10 +4534,10 @@ mod tests {
                     let mut tokens = vec![BlockQ8_K::default(); need * nb];
                     tokens[..16 * nb].copy_from_slice(&q8[..16 * nb]);
                     let mut tiles: Vec<x86_tiles::Tile> = vec![bytemuck::Zeroable::zeroed(); nb * (need / 16)];
-                    x86_tiles::pack_padded(&tokens, nb, need, &mut tiles);
+                    x86_tiles::pack(&tokens, nb, &mut tiles);
                     let mut out = vec![0.0f32; rows * need];
                     let t = Instant::now();
-                    for _ in 0..8 { unsafe { x86_tiles::q4(f4, &tiles, nb, rows, out.as_mut_ptr(), rows, &packed_data, need); } std::hint::black_box(&out); }
+                    for _ in 0..8 { unsafe { x86_tiles::q4(f4, &tiles, nb, rows, out.as_mut_ptr(), rows, &packed_data); } std::hint::black_box(&out); }
                     let tt = t.elapsed().as_secs_f64() / 8.0;
                     let mut out_ref = vec![0.0f32; rows * need];
                     unsafe { x86_prefill::gemm_q4(f4, &q8[..16 * nb], nb, rows, 16, out_ref.as_mut_ptr(), rows); }
@@ -4572,7 +4548,7 @@ mod tests {
                 x86_tiles::pack8(&q8, nb, 16, &mut tiles8);
                 let mut out8 = vec![0.0f32; rows * 16];
                 let t = Instant::now();
-                for _ in 0..8 { unsafe { x86_tiles::q4_avx2(f4, &tiles8, nb, rows, out8.as_mut_ptr(), rows, 16); } std::hint::black_box(&out8); }
+                for _ in 0..8 { unsafe { x86_tiles::q4_avx2(f4, &tiles8, nb, rows, out8.as_mut_ptr(), rows); } std::hint::black_box(&out8); }
                 let tp = t.elapsed().as_secs_f64() / 8.0;
                 eprintln!("Q4_K tile AVX2 B16: {:.3} ms", tp * 1e3);
             }
@@ -4739,104 +4715,6 @@ mod tests {
                 let tc4 = t.elapsed().as_secs_f64() / 3.0;
                 let dca = out.iter().zip(&outa2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                 eprintln!("Q6_K VNNI256AMD STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {dca:e}", bytes as f64 / tc1 / 1e9, bytes as f64 / tc4 / 1e9);
-                let mut outr = vec![0.0f32; big_rows];
-                let t = Instant::now();
-                for _ in 0..3 {
-                    unsafe { x86_packed::gemv_q6_vnni256_compact_rolled(&packed_amd, nb, &q8[..nb], &mut outr); }
-                    std::hint::black_box(&outr);
-                }
-                let tr1 = t.elapsed().as_secs_f64() / 3.0;
-                let t = Instant::now();
-                for _ in 0..3 {
-                    std::thread::scope(|scope| {
-                        for (i, chunk) in outr.chunks_mut(rp).enumerate() {
-                            let start = i * (rp / 8) * nb * block_amd;
-                            let end = start + (rp / 8) * nb * block_amd;
-                            let pslice = &packed_amd[start..end];
-                            let yref = &q8[..nb];
-                            scope.spawn(move || unsafe {
-                                x86_packed::gemv_q6_vnni256_compact_rolled(pslice, nb, yref, chunk);
-                            });
-                        }
-                    });
-                }
-                let tr4 = t.elapsed().as_secs_f64() / 3.0;
-                let dr = out.iter().zip(&outr).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                eprintln!("Q6_K VNNI256ROLL STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {dr:e}", bytes as f64 / tr1 / 1e9, bytes as f64 / tr4 / 1e9);
-                let mut outa3 = vec![0.0f32; big_rows];
-                let t = Instant::now();
-                for _ in 0..3 {
-                    unsafe { x86_packed::gemv_q6_vnni256_amd2(&packed_amd, nb, &q8[..nb], &mut outa3); }
-                    std::hint::black_box(&outa3);
-                }
-                let te1 = t.elapsed().as_secs_f64() / 3.0;
-                let t = Instant::now();
-                for _ in 0..3 {
-                    std::thread::scope(|scope| {
-                        for (i, chunk) in outa3.chunks_mut(rp).enumerate() {
-                            let start = i * (rp / 8) * nb * block_amd;
-                            let end = start + (rp / 8) * nb * block_amd;
-                            let pslice = &packed_amd[start..end];
-                            let yref = &q8[..nb];
-                            scope.spawn(move || unsafe {
-                                x86_packed::gemv_q6_vnni256_amd2(pslice, nb, yref, chunk);
-                            });
-                        }
-                    });
-                }
-                let te4 = t.elapsed().as_secs_f64() / 3.0;
-                let dca2 = out.iter().zip(&outa3).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                eprintln!("Q6_K VNNI256AMD2 STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {dca2:e}", bytes as f64 / te1 / 1e9, bytes as f64 / te4 / 1e9);
-                let mut outa4 = vec![0.0f32; big_rows];
-                let t = Instant::now();
-                for _ in 0..3 {
-                    unsafe { x86_packed::gemv_q6_vnni256_amd3(&packed_amd, nb, &q8[..nb], &mut outa4); }
-                    std::hint::black_box(&outa4);
-                }
-                let tf1 = t.elapsed().as_secs_f64() / 3.0;
-                let t = Instant::now();
-                for _ in 0..3 {
-                    std::thread::scope(|scope| {
-                        for (i, chunk) in outa4.chunks_mut(rp).enumerate() {
-                            let start = i * (rp / 8) * nb * block_amd;
-                            let end = start + (rp / 8) * nb * block_amd;
-                            let pslice = &packed_amd[start..end];
-                            let yref = &q8[..nb];
-                            scope.spawn(move || unsafe {
-                                x86_packed::gemv_q6_vnni256_amd3(pslice, nb, yref, chunk);
-                            });
-                        }
-                    });
-                }
-                let tf4 = t.elapsed().as_secs_f64() / 3.0;
-                let dca3 = out.iter().zip(&outa4).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                eprintln!("Q6_K VNNI256AMD3 STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {dca3:e}", bytes as f64 / tf1 / 1e9, bytes as f64 / tf4 / 1e9);
-                for (label, kernel) in [("AMD5", x86_packed::gemv_q6_vnni256_amd5 as unsafe fn(&[u8], usize, &[BlockQ8_K], &mut [f32])), ("AMD4", x86_packed::gemv_q6_vnni256_amd4)] {
-                    let mut outx = vec![0.0f32; big_rows];
-                    let t = Instant::now();
-                    for _ in 0..3 {
-                        unsafe { kernel(&packed_amd, nb, &q8[..nb], &mut outx); }
-                        std::hint::black_box(&outx);
-                    }
-                    let tx1 = t.elapsed().as_secs_f64() / 3.0;
-                    let t = Instant::now();
-                    for _ in 0..3 {
-                        std::thread::scope(|scope| {
-                            for (i, chunk) in outx.chunks_mut(rp).enumerate() {
-                                let start = i * (rp / 8) * nb * block_amd;
-                                let end = start + (rp / 8) * nb * block_amd;
-                                let pslice = &packed_amd[start..end];
-                                let yref = &q8[..nb];
-                                scope.spawn(move || unsafe {
-                                    kernel(pslice, nb, yref, chunk);
-                                });
-                            }
-                        });
-                    }
-                    let tx4 = t.elapsed().as_secs_f64() / 3.0;
-                    let dx = out.iter().zip(&outx).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                    eprintln!("Q6_K VNNI256{label} STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {dx:e}", bytes as f64 / tx1 / 1e9, bytes as f64 / tx4 / 1e9);
-                }
                 let mut out5 = vec![0.0f32; big_rows];
                 let t = Instant::now();
                 for _ in 0..3 {
