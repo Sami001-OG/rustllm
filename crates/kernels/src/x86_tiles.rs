@@ -279,6 +279,80 @@ unsafe fn block6(
     _mm512_mul_ps(d, _mm512_cvtepi32_ps(total))
 }
 
+#[inline]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+unsafe fn block6_pair(x0: &BlockQ6_K, x1: &BlockQ6_K, y: &Tile) -> (__m512, __m512) {
+    let zero = _mm512_setzero_si512();
+    let m4 = _mm512_set1_epi8(0x0f);
+    let three = _mm512_set1_epi8(0x03);
+    let mut total0 = zero;
+    let mut total1 = zero;
+    macro_rules! plane_pair {
+        ($a:expr, $b:expr, $p:expr) => {{
+            let qa: __m512i = $a;
+            let qb: __m512i = $b;
+            let p: usize = $p;
+            for q in 0..4usize {
+                let s = p * 4 + q;
+                let sum = _mm512_cvtepi16_epi32(_mm256_load_si256(y.sums[s].as_ptr().cast()));
+                let neg = _mm512_sub_epi32(zero, _mm512_slli_epi32(sum, 5));
+                let mut d0 = neg;
+                let mut d1 = neg;
+                for jj in 0..4usize {
+                    let idx = _mm512_set1_epi32((q * 4 + jj) as i32);
+                    let w0 = _mm512_permutexvar_epi32(idx, qa);
+                    let w1 = _mm512_permutexvar_epi32(idx, qb);
+                    let a = _mm512_load_si512(y.qs[p * 16 + q * 4 + jj].as_ptr().cast());
+                    d0 = _mm512_dpbusd_epi32(d0, w0, a);
+                    d1 = _mm512_dpbusd_epi32(d1, w1, a);
+                }
+                total0 = _mm512_add_epi32(total0, _mm512_mullo_epi32(d0, _mm512_set1_epi32(x0.scales[s] as i32)));
+                total1 = _mm512_add_epi32(total1, _mm512_mullo_epi32(d1, _mm512_set1_epi32(x1.scales[s] as i32)));
+            }
+        }};
+    }
+    for half in 0..2usize {
+        let qlo0 = _mm512_loadu_si512(x0.ql.as_ptr().add(half * 64) as *const __m512i);
+        let qh0 = _mm512_broadcast_i64x4(_mm256_loadu_si256(x0.qh.as_ptr().add(half * 32) as *const __m256i));
+        let qlo1 = _mm512_loadu_si512(x1.ql.as_ptr().add(half * 64) as *const __m512i);
+        let qh1 = _mm512_broadcast_i64x4(_mm256_loadu_si256(x1.qh.as_ptr().add(half * 32) as *const __m256i));
+        macro_rules! decode_planes {
+            ($ql:expr, $qh:expr) => {{
+                let ql: __m512i = $ql;
+                let qh: __m512i = $qh;
+                let l0 = _mm512_and_si512(ql, m4);
+                let l1 = _mm512_and_si512(_mm512_srli_epi16(ql, 4), m4);
+                let h0 = _mm512_slli_epi16(
+                    _mm512_and_si512(_mm512_mask_blend_epi64(0xf0, qh, _mm512_srli_epi16(qh, 2)), three),
+                    4,
+                );
+                let h1 = _mm512_slli_epi16(
+                    _mm512_and_si512(
+                        _mm512_mask_blend_epi64(0xf0, _mm512_srli_epi16(qh, 4), _mm512_srli_epi16(qh, 6)),
+                        three,
+                    ),
+                    4,
+                );
+                (_mm512_or_si512(l0, h0), _mm512_or_si512(l1, h1))
+            }};
+        }
+        let (p00, p01) = decode_planes!(qlo0, qh0);
+        let (p10, p11) = decode_planes!(qlo1, qh1);
+        plane_pair!(p00, p10, half * 2);
+        plane_pair!(p01, p11, half * 2 + 1);
+    }
+    let d = _mm512_load_ps(y.d.as_ptr());
+    let out0 = _mm512_mul_ps(
+        _mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x0.d))),
+        _mm512_cvtepi32_ps(total0),
+    );
+    let out1 = _mm512_mul_ps(
+        _mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x1.d))),
+        _mm512_cvtepi32_ps(total1),
+    );
+    (out0, out1)
+}
+
 #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
 pub unsafe fn q6(
     x: &[BlockQ6_K],
@@ -290,7 +364,29 @@ pub unsafe fn q6(
     _x86_rows: &[u8],
 ) -> usize {
     for (g, tile) in tiles.chunks_exact(nb).enumerate() {
-        for r in 0..rows {
+        let mut r = 0usize;
+        while r + 2 <= rows {
+            let mut s0 = _mm512_setzero_ps();
+            let mut s1 = _mm512_setzero_ps();
+            for b in 0..nb {
+                let (a, c) = block6_pair(
+                    x.get_unchecked(r * nb + b),
+                    x.get_unchecked((r + 1) * nb + b),
+                    tile.get_unchecked(b),
+                );
+                s0 = _mm512_add_ps(s0, a);
+                s1 = _mm512_add_ps(s1, c);
+            }
+            let v0: [f32; 16] = core::mem::transmute(s0);
+            let v1: [f32; 16] = core::mem::transmute(s1);
+            for t in 0..16 {
+                let base = out.add((g * 16 + t) * stride + r);
+                *base = v0[t];
+                *base.add(1) = v1[t];
+            }
+            r += 2;
+        }
+        while r < rows {
             let mut sum = _mm512_setzero_ps();
             for b in 0..nb {
                 sum = _mm512_add_ps(sum, block6(x.get_unchecked(r * nb + b), tile.get_unchecked(b), core::ptr::null(), 0));
@@ -299,6 +395,7 @@ pub unsafe fn q6(
             for t in 0..16 {
                 *out.add((g * 16 + t) * stride + r) = values[t];
             }
+            r += 1;
         }
     }
     tiles.len() / nb * 16
