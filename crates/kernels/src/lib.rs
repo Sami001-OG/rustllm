@@ -4744,6 +4744,32 @@ mod tests {
                 let tf4 = t.elapsed().as_secs_f64() / 3.0;
                 let dca3 = out.iter().zip(&outa4).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                 eprintln!("Q6_K VNNI256AMD3 STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {dca3:e}", bytes as f64 / tf1 / 1e9, bytes as f64 / tf4 / 1e9);
+                for (label, kernel) in [("AMD5", x86_packed::gemv_q6_vnni256_amd5 as unsafe fn(&[u8], usize, &[BlockQ8_K], &mut [f32])), ("AMD4", x86_packed::gemv_q6_vnni256_amd4)] {
+                    let mut outx = vec![0.0f32; big_rows];
+                    let t = Instant::now();
+                    for _ in 0..3 {
+                        unsafe { kernel(&packed_amd, nb, &q8[..nb], &mut outx); }
+                        std::hint::black_box(&outx);
+                    }
+                    let tx1 = t.elapsed().as_secs_f64() / 3.0;
+                    let t = Instant::now();
+                    for _ in 0..3 {
+                        std::thread::scope(|scope| {
+                            for (i, chunk) in outx.chunks_mut(rp).enumerate() {
+                                let start = i * (rp / 8) * nb * block_amd;
+                                let end = start + (rp / 8) * nb * block_amd;
+                                let pslice = &packed_amd[start..end];
+                                let yref = &q8[..nb];
+                                scope.spawn(move || unsafe {
+                                    kernel(pslice, nb, yref, chunk);
+                                });
+                            }
+                        });
+                    }
+                    let tx4 = t.elapsed().as_secs_f64() / 3.0;
+                    let dx = out.iter().zip(&outx).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    eprintln!("Q6_K VNNI256{label} STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {dx:e}", bytes as f64 / tx1 / 1e9, bytes as f64 / tx4 / 1e9);
+                }
                 let mut out5 = vec![0.0f32; big_rows];
                 let t = Instant::now();
                 for _ in 0..3 {
