@@ -21,10 +21,13 @@ jobs:
 
       - name: Dump Q6 kernel assembly summary
         run: |
-          cargo rustc --release --locked -p rustllm-kernels --lib -- --emit=asm
+          touch crates/kernels/src/lib.rs
+          RUSTFLAGS='--emit=asm' cargo build --release --locked -p rustllm-kernels --lib
+          ls target/release/deps/*.s | head
           python3 - <<'PY2'
           import glob, re, collections
-          files = glob.glob('target/release/deps/rustllm_kernels-*.s')
+          files = glob.glob('target/release/deps/*.s')
+          print('ASM_FILES', files)
           text = open(max(files, key=lambda f: __import__('os').path.getmtime(f))).read()
           for m in re.finditer(r'^([^\s][^:]*gemv_q6_vnni256[^:]*):\n', text, re.M):
               start = m.start(); end = text.find('.Lfunc_end', start)
