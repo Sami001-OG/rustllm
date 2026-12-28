@@ -299,18 +299,6 @@ unsafe fn unpack_field6(ptr: *const u8) -> u64 {
     out
 }
 
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn spread6_scalar(raw: u64) -> u64 {
-    let mut out = 0u64;
-    let mut r = 0usize;
-    while r < 8 {
-        out |= ((raw >> (6 * r)) & 0x3f) << (8 * r);
-        r += 1;
-    }
-    out
-}
-
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
 pub unsafe fn gemv_q4(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
     let groups = out.len().div_ceil(8);
@@ -518,12 +506,10 @@ pub unsafe fn gemv_q4_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f
             for c in 0..4usize {
                 let fb = meta.add(32 + c * 24);
                 let mn_lo = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(
-                    spread6_scalar((fb.add(12) as *const u64).read_unaligned() & 0x0000_FFFF_FFFF_FFFF)
-                        as i64,
+                    unpack_field6(fb.add(12)) as i64,
                 ));
                 let mn_hi = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(
-                    spread6_scalar((fb.add(18) as *const u64).read_unaligned() & 0x0000_FFFF_FFFF_FFFF)
-                        as i64,
+                    unpack_field6(fb.add(18)) as i64,
                 ));
                 let p0 = yb.bsums[4 * c] as i32 + yb.bsums[4 * c + 1] as i32;
                 let p1 = yb.bsums[4 * c + 2] as i32 + yb.bsums[4 * c + 3] as i32;
@@ -559,13 +545,13 @@ pub unsafe fn gemv_q4_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f
                     let fb = meta.add(32 + c * 24);
                     let sc_lo = _mm256_permutevar8x32_epi32(
                         _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(
-                            spread6_scalar((fb as *const u64).read_unaligned() & 0x0000_FFFF_FFFF_FFFF) as i64,
+                            unpack_field6(fb) as i64,
                         )),
                         idx,
                     );
                     let sc_hi = _mm256_permutevar8x32_epi32(
                         _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(
-                            spread6_scalar((fb.add(6) as *const u64).read_unaligned() & 0x0000_FFFF_FFFF_FFFF) as i64,
+                            unpack_field6(fb.add(6)) as i64,
                         )),
                         idx,
                     );

@@ -68,7 +68,7 @@ pub fn pack_tensor_x86(
 ) -> Result<Option<X86Packed>, String> {
     let _ = (ty, data, nrows, ncols);
     #[cfg(target_arch = "x86_64")]
-    if x86::avx2_fma_available() && nrows.is_multiple_of(8) {
+    if x86::avx2_fma_available() && x86::bmi2_available() && nrows.is_multiple_of(8) {
         match ty {
             TensorType::Q4_K => return x86_packed::pack_q4(data, nrows, ncols).map(Some),
             TensorType::Q6_K => return x86_packed::pack_q6(data, nrows, ncols).map(Some),
@@ -2372,7 +2372,9 @@ fn matmul_multi_impl(
                                         x86_packed::gemv_q4(slice, nbk, y, dst);
                                         true
                                     }
-                                    TensorType::Q4_K if x86::avx2_fma_available() => {
+                                    TensorType::Q4_K
+                                        if x86::avx2_fma_available() && x86::bmi2_available() =>
+                                    {
                                         x86_packed::gemv_q4_avx2(slice, nbk, y, dst);
                                         true
                                     }
