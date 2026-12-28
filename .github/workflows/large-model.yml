@@ -73,6 +73,8 @@ jobs:
 
       - name: Verify matrix kernels on the benchmark CPU
         shell: bash
+        env:
+          RUSTLLM_AMX_DEBUG: "1"
         run: |
           set -euo pipefail
           cargo test --release --locked -p rustllm-kernels --lib -- --nocapture 2>&1 | tee logs/kernels.log
