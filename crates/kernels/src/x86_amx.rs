@@ -2,18 +2,20 @@
 //!
 //! Rust stdarch does not yet expose stable AMX tile intrinsics, so the tile
 //! instructions are emitted through inline assembly. Weights are prepacked at
-//! load time into 16-output-row by K-group expanded int8 tiles (VNNI layout),
-//! plus pre-unpacked int32 scales/mins and f32 d/dmin metadata. Q8_K
-//! activations are staged into 16-token A tiles once per matmul.
+//! load time into compact 16-output-row tiles in VNNI order: the 4-bit (Q4_K)
+//! or 6-bit (Q6_K) quants stay packed in memory, and AVX-512 expands each
+//! K-group into a 64-byte-aligned thread-local B tile right before `tileloadd`.
+//! That keeps the AMX weight copy close to the raw GGUF size instead of
+//! doubling it with pre-expanded int8 values. Q8_K activations are staged into
+//! 16-token A tiles once per matmul.
 #![cfg(target_arch = "x86_64")]
-#![allow(clippy::too_many_arguments)]
+#![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use crate::quant::*;
 use core::arch::asm;
 use core::arch::x86_64::*;
 use bytemuck::Zeroable;
 use std::cell::Cell;
-
 
 #[repr(C, align(64))]
 struct TileConfig {
@@ -49,29 +51,43 @@ impl AmxPacked {
     }
 }
 
+/// Compact AMX tile for 16 output rows over one 256-column Q4_K block.
+///
+/// `qs` holds four 64-byte chunks per 32-column super-group. In chunk `i`,
+/// byte `4*n + j` stores the nibble for output column `n`, column
+/// `32*g + 8*i + j` in its low half and `32*g + 8*i + 4 + j` in its high half.
+/// Expanding a chunk with AVX-512 therefore produces two 64-byte VNNI B rows
+/// (16 output columns x 4 K values) with simple masks and shifts.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct Q4AmxBlock {
-    pub qs: [u8; 8 * 512],
-    pub scales: [i32; 128],
-    pub mins: [i32; 128],
-    pub d: [f32; 16],
-    pub dmin: [f32; 16],
+    pub qs: [u8; 8 * 256],
+    pub scales: [u8; 128],
+    pub mins: [u8; 128],
+    pub d: [u16; 16],
+    pub dmin: [u16; 16],
 }
 unsafe impl bytemuck::Zeroable for Q4AmxBlock {
     fn zeroed() -> Self {
-        // All fields are valid at zero; pad bytes are covered by the size assert.
         unsafe { core::mem::zeroed() }
     }
 }
 unsafe impl bytemuck::Pod for Q4AmxBlock {}
 
+/// Compact AMX tile for 16 output rows over one 256-column Q6_K block.
+///
+/// Each 16-column super-group stores 128 bytes of packed 4-bit low parts (`lo`)
+/// plus 64 bytes of 2-bit high parts (`hi`). `hi` is two 64-bit masks per
+/// 4-row VNNI group (bit 4 and bit 5 of each quant), which `vpmovm2b`-style
+/// masked broadcasts expand directly into signed `(q - 32)` bytes.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct Q6AmxBlock {
-    pub qs: [u8; 16 * 256],
-    pub scales: [i32; 256],
-    pub d: [f32; 16],
+    pub lo: [u8; 16 * 128],
+    pub hi: [u8; 16 * 64],
+    pub scales: [u8; 256],
+    pub d: [u16; 16],
+    pub pad: [u8; 32],
 }
 unsafe impl bytemuck::Zeroable for Q6AmxBlock {
     fn zeroed() -> Self {
@@ -82,10 +98,10 @@ unsafe impl bytemuck::Pod for Q6AmxBlock {}
 
 const _: () = {
     assert!(core::mem::size_of::<TileConfig>() == 64);
-    assert!(core::mem::size_of::<Q4AmxBlock>() == 5248);
-    assert!(core::mem::size_of::<Q6AmxBlock>() == 5184);
-    assert!(core::mem::size_of::<Q4AmxBlock>().is_multiple_of(64));
-    assert!(core::mem::size_of::<Q6AmxBlock>().is_multiple_of(64));
+    assert!(core::mem::size_of::<Q4AmxBlock>() == 2368);
+    assert!(core::mem::size_of::<Q6AmxBlock>() == 3392);
+    assert!(core::mem::size_of::<Q4AmxBlock>() == 37 * 64);
+    assert!(core::mem::size_of::<Q6AmxBlock>() == 53 * 64);
 };
 
 pub fn requested() -> bool {
@@ -245,7 +261,60 @@ unsafe fn store_c(tile: u8, ptr: *mut i32) {
     }
 }
 
-/// Expand a Q4_K tensor into AMX-ready tiles. Requires `nrows` multiple of 32.
+/// Expand one 32-column Q4_K super-group into a 512-byte VNNI B tile.
+#[target_feature(enable = "avx2,avx512f,avx512bw")]
+#[inline]
+unsafe fn unpack_q4_b(tile: &Q4AmxBlock, g: usize, dst: &mut BTile) {
+    let src = tile.qs.as_ptr().add(g * 256);
+    let mask0f = _mm512_set1_epi8(0x0F);
+    let d = dst.0.as_mut_ptr();
+    for i in 0..4 {
+        let v = _mm512_loadu_si512(src.add(i * 64).cast::<__m512i>());
+        let lo = _mm512_and_si512(v, mask0f);
+        let hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), mask0f);
+        _mm512_storeu_si512(d.add((2 * i) * 64).cast::<__m512i>(), lo);
+        _mm512_storeu_si512(d.add((2 * i + 1) * 64).cast::<__m512i>(), hi);
+    }
+}
+
+/// Expand one 16-column Q6_K super-group into a 256-byte VNNI B tile.
+#[target_feature(enable = "avx2,avx512f,avx512bw")]
+#[inline]
+unsafe fn unpack_q6_b(tile: &Q6AmxBlock, g: usize, dst: &mut BTile) {
+    let mask0f = _mm512_set1_epi8(0x0F);
+    let off32 = _mm512_set1_epi8(32);
+    let lo = tile.lo.as_ptr().add(g * 128);
+    let hi = tile.hi.as_ptr().add(g * 64);
+    for chunk in 0..2 {
+        let v = _mm512_loadu_si512(lo.add(chunk * 64).cast::<__m512i>());
+        let low = _mm512_and_si512(v, mask0f);
+        let high = _mm512_and_si512(_mm512_srli_epi16(v, 4), mask0f);
+        for part in 0..2 {
+            let row = chunk * 2 + part;
+            let nib = if part == 0 { low } else { high };
+            let h = hi.add(row * 16);
+            let m0 = core::ptr::read_unaligned(h.cast::<u64>());
+            let m1 = core::ptr::read_unaligned(h.add(8).cast::<u64>());
+            let bits = _mm512_or_si512(nib, _mm512_maskz_set1_epi8(m0 as __mmask64, 0x10));
+            let bits = _mm512_or_si512(bits, _mm512_maskz_set1_epi8(m1 as __mmask64, 0x20));
+            let val = _mm512_sub_epi8(bits, off32);
+            _mm512_storeu_si512(dst.0.as_mut_ptr().add(row * 64).cast::<__m512i>(), val);
+        }
+    }
+}
+
+#[inline]
+fn q4_nibble(raw: &[u8], col: usize) -> u8 {
+    let c = col / 64;
+    let rem = col % 64;
+    if rem < 32 {
+        raw[16 + c * 32 + rem] & 0x0f
+    } else {
+        raw[16 + c * 32 + rem - 32] >> 4
+    }
+}
+
+/// Expand a Q4_K tensor into compact AMX-ready tiles. Requires `nrows` multiple of 32.
 pub fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, String> {
     if nrows == 0 || !nrows.is_multiple_of(32) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err("AMX Q4_K needs rows multiple of 32 and cols multiple of 256".into());
@@ -255,8 +324,9 @@ pub fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, Str
     if data.len() != need {
         return Err(format!("Q4_K raw length {} != {need}", data.len()));
     }
-    let tiles = nrows / 16;
-    let blocks = tiles * nb;
+    // Layout: [32-row group][K block][16-row half], so each gemm task reads a
+    // contiguous stream of tile pairs.
+    let blocks = (nrows / 32) * nb * 2;
     let chunks = blocks * (core::mem::size_of::<Q4AmxBlock>() / 64);
     let mut storage: Vec<AmxBytes> = Vec::new();
     storage.try_reserve_exact(chunks).map_err(|_| "AMX Q4_K allocation failed".to_string())?;
@@ -264,31 +334,31 @@ pub fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, Str
     let out: &mut [Q4AmxBlock] = unsafe {
         core::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<Q4AmxBlock>(), blocks)
     };
-    for g in 0..tiles {
+    for rg in 0..nrows / 32 {
         for b in 0..nb {
-            let dst = &mut out[g * nb + b];
-            for n in 0..16 {
-                let row = g * 16 + n;
-                let raw = &data[(row * nb + b) * 144..][..144];
-                dst.d[n] = f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
-                dst.dmin[n] = f16_to_f32(u16::from_le_bytes([raw[2], raw[3]]));
-                let sc: [u8; K_SCALE_SIZE] = raw[4..16].try_into().unwrap();
-                for s in 0..8 {
-                    let (scale, min) = get_scale_min_k4(s, &sc);
-                    dst.scales[s * 16 + n] = scale as i32;
-                    dst.mins[s * 16 + n] = min as i32;
-                    for kk in 0..32 {
-                        let col = s * 32 + kk;
-                        let c = col / 64;
-                        let rem = col % 64;
-                        let v = if rem < 32 {
-                            raw[16 + c * 32 + rem] & 0x0f
-                        } else {
-                            raw[16 + c * 32 + rem - 32] >> 4
-                        };
-                        let k4 = kk / 4;
-                        let j = kk % 4;
-                        dst.qs[s * 512 + (k4 * 16 + n) * 4 + j] = v;
+            for half in 0..2 {
+                let dst = &mut out[(rg * nb + b) * 2 + half];
+                for n in 0..16 {
+                    let row = rg * 32 + half * 16 + n;
+                    let raw = &data[(row * nb + b) * 144..][..144];
+                    dst.d[n] = u16::from_le_bytes([raw[0], raw[1]]);
+                    dst.dmin[n] = u16::from_le_bytes([raw[2], raw[3]]);
+                    let sc: [u8; K_SCALE_SIZE] = raw[4..16].try_into().unwrap();
+                    for s in 0..8 {
+                        let (scale, min) = get_scale_min_k4(s, &sc);
+                        dst.scales[s * 16 + n] = scale;
+                        dst.mins[s * 16 + n] = min;
+                    }
+                    for s in 0..8 {
+                        let base = s * 32;
+                        for i in 0..4 {
+                            for j in 0..4 {
+                                let klo = base + i * 8 + j;
+                                let khi = klo + 4;
+                                let v = q4_nibble(raw, klo) | (q4_nibble(raw, khi) << 4);
+                                dst.qs[s * 256 + i * 64 + n * 4 + j] = v;
+                            }
+                        }
                     }
                 }
             }
@@ -298,12 +368,12 @@ pub fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, Str
 }
 
 #[inline]
-fn q6_value(raw: &[u8], col: usize) -> i8 {
+fn q6_value(raw: &[u8], col: usize) -> u8 {
     let ql = &raw[0..128];
     let qh = &raw[128..192];
     let h = col / 128;
     let l = col % 128;
-    let q = if l < 32 {
+    if l < 32 {
         (ql[h * 64 + l] & 0x0f) | ((qh[h * 32 + l] & 3) << 4)
     } else if l < 64 {
         let idx = l - 32;
@@ -314,11 +384,10 @@ fn q6_value(raw: &[u8], col: usize) -> i8 {
     } else {
         let idx = l - 96;
         (ql[h * 64 + 32 + idx] >> 4) | (((qh[h * 32 + idx] >> 6) & 3) << 4)
-    };
-    (q as i32 - 32) as i8
+    }
 }
 
-/// Expand a Q6_K tensor into AMX-ready signed int8 tiles. Requires rows multiple of 32.
+/// Expand a Q6_K tensor into compact AMX-ready tiles. Requires rows multiple of 32.
 pub fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, String> {
     if nrows == 0 || !nrows.is_multiple_of(32) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err("AMX Q6_K needs rows multiple of 32 and cols multiple of 256".into());
@@ -328,8 +397,7 @@ pub fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, Str
     if data.len() != need {
         return Err(format!("Q6_K raw length {} != {need}", data.len()));
     }
-    let tiles = nrows / 16;
-    let blocks = tiles * nb;
+    let blocks = (nrows / 32) * nb * 2;
     let chunks = blocks * (core::mem::size_of::<Q6AmxBlock>() / 64);
     let mut storage: Vec<AmxBytes> = Vec::new();
     storage.try_reserve_exact(chunks).map_err(|_| "AMX Q6_K allocation failed".to_string())?;
@@ -337,20 +405,42 @@ pub fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, Str
     let out: &mut [Q6AmxBlock] = unsafe {
         core::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<Q6AmxBlock>(), blocks)
     };
-    for g in 0..tiles {
+    for rg in 0..nrows / 32 {
         for b in 0..nb {
-            let dst = &mut out[g * nb + b];
-            for n in 0..16 {
-                let row = g * 16 + n;
-                let raw = &data[(row * nb + b) * 210..][..210];
-                dst.d[n] = f16_to_f32(u16::from_le_bytes([raw[208], raw[209]]));
-                for s in 0..16 {
-                    dst.scales[s * 16 + n] = raw[192 + s] as i8 as i32;
-                    for kk in 0..16 {
-                        let v = q6_value(raw, s * 16 + kk) as u8;
-                        let k4 = kk / 4;
-                        let j = kk % 4;
-                        dst.qs[s * 256 + (k4 * 16 + n) * 4 + j] = v;
+            for half in 0..2 {
+                let dst = &mut out[(rg * nb + b) * 2 + half];
+                for n in 0..16 {
+                    let row = rg * 32 + half * 16 + n;
+                    let raw = &data[(row * nb + b) * 210..][..210];
+                    dst.d[n] = u16::from_le_bytes([raw[208], raw[209]]);
+                    for s in 0..16 {
+                        dst.scales[s * 16 + n] = raw[192 + s];
+                        for r in 0..4 {
+                            let mut m0 = 0u64;
+                            let mut m1 = 0u64;
+                            let chunk = r / 2;
+                            let high = (r % 2) == 1;
+                            let lo_base = s * 128 + chunk * 64 + n * 4;
+                            for j in 0..4 {
+                                let q = q6_value(raw, s * 16 + r * 4 + j);
+                                let b = &mut dst.lo[lo_base + j];
+                                if high {
+                                    *b = (*b & 0x0f) | ((q & 0x0f) << 4);
+                                } else {
+                                    *b = (*b & 0xf0) | (q & 0x0f);
+                                }
+                                let bit = 4 * n + j;
+                                if q & 0x10 != 0 {
+                                    m0 |= 1u64 << bit;
+                                }
+                                if q & 0x20 != 0 {
+                                    m1 |= 1u64 << bit;
+                                }
+                            }
+                            let base = s * 64 + r * 16;
+                            dst.hi[base..base + 8].copy_from_slice(&m0.to_le_bytes());
+                            dst.hi[base + 8..base + 16].copy_from_slice(&m1.to_le_bytes());
+                        }
                     }
                 }
             }
@@ -402,6 +492,10 @@ struct CPlane([i32; 16 * 16]);
 #[repr(C, align(64))]
 struct FPlane([[f32; 32]; 32]);
 
+/// 64-byte-aligned scratch B tile for AVX-512 unpack + `tileloadd`.
+#[repr(C, align(64))]
+struct BTile([i8; 512]);
+
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw")]
 pub unsafe fn gemm_q4(
     packed: &[u8],
@@ -413,6 +507,7 @@ pub unsafe fn gemm_q4(
     out: *mut f32,
     stride: usize,
 ) {
+    debug_assert!(batch <= 32 && rows.is_multiple_of(32));
     ensure_tiles(true);
     let blocks: &[Q4AmxBlock] = core::slice::from_raw_parts(
         packed.as_ptr().cast::<Q4AmxBlock>(),
@@ -421,19 +516,22 @@ pub unsafe fn gemm_q4(
     let ap = a.as_ptr();
     let token_blocks = batch.div_ceil(16);
     let mut cplane = CPlane([0; 256]);
+    let mut btile = BTile([0; 512]);
     let mut ac = FPlane([[0.0; 32]; 32]);
     for rg in 0..rows / 32 {
-        let base_half = (rg * 2) * nb;
+        let pair_base = rg * nb * 2;
         for m in 0..batch {
             ac.0[m] = [0.0f32; 32];
         }
         for b in 0..nb {
-            let b0 = &blocks[base_half + b];
-            let b1 = &blocks[base_half + nb + b];
+            let b0 = &blocks[pair_base + b * 2];
+            let b1 = &blocks[pair_base + b * 2 + 1];
             let mut sumi = [[0i32; 16]; 64];
             for g in 0..8 {
-                load_b(0, b0.qs.as_ptr().add(g * 512));
-                load_b(1, b1.qs.as_ptr().add(g * 512));
+                unpack_q4_b(b0, g, &mut btile);
+                load_b(0, btile.0.as_ptr().cast());
+                unpack_q4_b(b1, g, &mut btile);
+                load_b(1, btile.0.as_ptr().cast());
                 for tb in 0..token_blocks {
                     let aptr = ap.add(((tb * nb + b) * 8 + g) * 512);
                     if tb == 0 {
@@ -442,8 +540,8 @@ pub unsafe fn gemm_q4(
                         load_a(3, aptr, 32);
                     }
                 }
-                let sc0 = _mm512_loadu_si512(b0.scales.as_ptr().add(g * 16) as *const __m512i);
-                let sc1 = _mm512_loadu_si512(b1.scales.as_ptr().add(g * 16) as *const __m512i);
+                let sc0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(b0.scales.as_ptr().add(g * 16).cast()));
+                let sc1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(b1.scales.as_ptr().add(g * 16).cast()));
                 for tb in 0..token_blocks {
                     let (a_tile, c_left, c_right) = if tb == 0 { (2u8, 4u8, 6u8) } else { (3u8, 5u8, 7u8) };
                     let mlim = (batch - tb * 16).min(16);
@@ -455,11 +553,11 @@ pub unsafe fn gemm_q4(
                         store_c(ct, cplane.0.as_mut_ptr());
                         let base_s = (tb * 2 + half) * 16;
                         for m in 0..mlim {
-                            let src = _mm512_loadu_si512(cplane.0.as_ptr().add(m * 16) as *const __m512i);
+                            let src = _mm512_loadu_si512(cplane.0.as_ptr().add(m * 16).cast());
                             let prod = _mm512_mullo_epi32(src, sc);
                             let dst = sumi[base_s + m].as_mut_ptr();
-                            let cur = _mm512_loadu_si512(dst as *const __m512i);
-                            _mm512_storeu_si512(dst as *mut __m512i, _mm512_add_epi32(cur, prod));
+                            let cur = _mm512_loadu_si512(dst.cast());
+                            _mm512_storeu_si512(dst.cast(), _mm512_add_epi32(cur, prod));
                         }
                     }
                 }
@@ -470,7 +568,7 @@ pub unsafe fn gemm_q4(
                 for m in 0..mlim {
                     let row = tb * 16 + m;
                     let yb = &*y.as_ptr().add(row * nb + b);
-                    let dy = yb.d;
+                    let dy = _mm512_set1_ps(yb.d);
                     let pair = [
                         (yb.bsums[0] as i32 + yb.bsums[1] as i32),
                         (yb.bsums[2] as i32 + yb.bsums[3] as i32),
@@ -481,22 +579,22 @@ pub unsafe fn gemm_q4(
                         (yb.bsums[12] as i32 + yb.bsums[13] as i32),
                         (yb.bsums[14] as i32 + yb.bsums[15] as i32),
                     ];
-                    let dvec0 = _mm512_mul_ps(_mm512_loadu_ps(b0.d.as_ptr()), _mm512_set1_ps(dy));
-                    let dmvec0 = _mm512_mul_ps(_mm512_loadu_ps(b0.dmin.as_ptr()), _mm512_set1_ps(dy));
-                    let dvec1 = _mm512_mul_ps(_mm512_loadu_ps(b1.d.as_ptr()), _mm512_set1_ps(dy));
-                    let dmvec1 = _mm512_mul_ps(_mm512_loadu_ps(b1.dmin.as_ptr()), _mm512_set1_ps(dy));
+                    let d0 = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(b0.d.as_ptr().cast())), dy);
+                    let dm0 = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(b0.dmin.as_ptr().cast())), dy);
+                    let d1 = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(b1.d.as_ptr().cast())), dy);
+                    let dm1 = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(b1.dmin.as_ptr().cast())), dy);
                     for half in 0..2 {
                         let blk = if half == 0 { b0 } else { b1 };
                         let mut minv = _mm512_setzero_si512();
                         for g in 0..8 {
-                            let mn = _mm512_loadu_si512(blk.mins.as_ptr().add(g * 16) as *const __m512i);
+                            let mn = _mm512_cvtepu8_epi32(_mm_loadu_si128(blk.mins.as_ptr().add(g * 16).cast()));
                             minv = _mm512_add_epi32(minv, _mm512_mullo_epi32(mn, _mm512_set1_epi32(pair[g])));
                         }
                         let ti = (tb * 2 + half) * 16 + m;
-                        let sv = _mm512_cvtepi32_ps(_mm512_loadu_si512(sumi[ti].as_ptr() as *const __m512i));
+                        let sv = _mm512_cvtepi32_ps(_mm512_loadu_si512(sumi[ti].as_ptr().cast()));
                         let mv = _mm512_cvtepi32_ps(minv);
-                        let dv = if half == 0 { dvec0 } else { dvec1 };
-                        let dm = if half == 0 { dmvec0 } else { dmvec1 };
+                        let dv = if half == 0 { d0 } else { d1 };
+                        let dm = if half == 0 { dm0 } else { dm1 };
                         let ap = ac.0[row].as_mut_ptr().add(half * 16);
                         let mut v = _mm512_loadu_ps(ap);
                         v = _mm512_fmadd_ps(sv, dv, v);
@@ -528,6 +626,7 @@ pub unsafe fn gemm_q6(
     out: *mut f32,
     stride: usize,
 ) {
+    debug_assert!(batch <= 32 && rows.is_multiple_of(32));
     ensure_tiles(false);
     let blocks: &[Q6AmxBlock] = core::slice::from_raw_parts(
         packed.as_ptr().cast::<Q6AmxBlock>(),
@@ -536,19 +635,22 @@ pub unsafe fn gemm_q6(
     let ap = a.as_ptr();
     let token_blocks = batch.div_ceil(16);
     let mut cplane = CPlane([0; 256]);
+    let mut btile = BTile([0; 512]);
     let mut ac = FPlane([[0.0; 32]; 32]);
     for rg in 0..rows / 32 {
-        let base_half = (rg * 2) * nb;
+        let pair_base = rg * nb * 2;
         for m in 0..batch {
             ac.0[m] = [0.0f32; 32];
         }
         for b in 0..nb {
-            let b0 = &blocks[base_half + b];
-            let b1 = &blocks[base_half + nb + b];
+            let b0 = &blocks[pair_base + b * 2];
+            let b1 = &blocks[pair_base + b * 2 + 1];
             let mut sumi = [[0i32; 16]; 64];
             for g in 0..16 {
-                load_b(0, b0.qs.as_ptr().add(g * 256));
-                load_b(1, b1.qs.as_ptr().add(g * 256));
+                unpack_q6_b(b0, g, &mut btile);
+                load_b(0, btile.0.as_ptr().cast());
+                unpack_q6_b(b1, g, &mut btile);
+                load_b(1, btile.0.as_ptr().cast());
                 for tb in 0..token_blocks {
                     let aptr = ap.add(((tb * nb + b) * 16 + g) * 256);
                     if tb == 0 {
@@ -557,8 +659,8 @@ pub unsafe fn gemm_q6(
                         load_a(3, aptr, 16);
                     }
                 }
-                let sc0 = _mm512_loadu_si512(b0.scales.as_ptr().add(g * 16) as *const __m512i);
-                let sc1 = _mm512_loadu_si512(b1.scales.as_ptr().add(g * 16) as *const __m512i);
+                let sc0 = _mm512_cvtepi8_epi32(_mm_loadu_si128(b0.scales.as_ptr().add(g * 16).cast()));
+                let sc1 = _mm512_cvtepi8_epi32(_mm_loadu_si128(b1.scales.as_ptr().add(g * 16).cast()));
                 for tb in 0..token_blocks {
                     let (a_tile, c_left, c_right) = if tb == 0 { (2u8, 4u8, 6u8) } else { (3u8, 5u8, 7u8) };
                     let mlim = (batch - tb * 16).min(16);
@@ -570,11 +672,11 @@ pub unsafe fn gemm_q6(
                         store_c(ct, cplane.0.as_mut_ptr());
                         let base_s = (tb * 2 + half) * 16;
                         for m in 0..mlim {
-                            let src = _mm512_loadu_si512(cplane.0.as_ptr().add(m * 16) as *const __m512i);
+                            let src = _mm512_loadu_si512(cplane.0.as_ptr().add(m * 16).cast());
                             let prod = _mm512_mullo_epi32(src, sc);
                             let dst = sumi[base_s + m].as_mut_ptr();
-                            let cur = _mm512_loadu_si512(dst as *const __m512i);
-                            _mm512_storeu_si512(dst as *mut __m512i, _mm512_add_epi32(cur, prod));
+                            let cur = _mm512_loadu_si512(dst.cast());
+                            _mm512_storeu_si512(dst.cast(), _mm512_add_epi32(cur, prod));
                         }
                     }
                 }
@@ -583,13 +685,13 @@ pub unsafe fn gemm_q6(
                 let mlim = (batch - tb * 16).min(16);
                 for m in 0..mlim {
                     let row = tb * 16 + m;
-                    let dy = y[row * nb + b].d;
-                    let dvec0 = _mm512_mul_ps(_mm512_loadu_ps(b0.d.as_ptr()), _mm512_set1_ps(dy));
-                    let dvec1 = _mm512_mul_ps(_mm512_loadu_ps(b1.d.as_ptr()), _mm512_set1_ps(dy));
+                    let dy = _mm512_set1_ps(y[row * nb + b].d);
+                    let d0 = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(b0.d.as_ptr().cast())), dy);
+                    let d1 = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(b1.d.as_ptr().cast())), dy);
                     for half in 0..2 {
                         let ti = (tb * 2 + half) * 16 + m;
-                        let sv = _mm512_cvtepi32_ps(_mm512_loadu_si512(sumi[ti].as_ptr() as *const __m512i));
-                        let dv = if half == 0 { dvec0 } else { dvec1 };
+                        let sv = _mm512_cvtepi32_ps(_mm512_loadu_si512(sumi[ti].as_ptr().cast()));
+                        let dv = if half == 0 { d0 } else { d1 };
                         let ap = ac.0[row].as_mut_ptr().add(half * 16);
                         let v = _mm512_fmadd_ps(sv, dv, _mm512_loadu_ps(ap));
                         _mm512_storeu_ps(ap, v);
