@@ -720,6 +720,17 @@ pub fn rope(
     cos: &[f32],
     sin: &[f32],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if x86_ops_available(ctx) {
+        unsafe {
+            if x86_ops_avx512() {
+                x86_ops::rope(layout, x, n_heads, head_dim, rope_dim, cos, sin);
+            } else {
+                x86_ops::rope_avx2(layout, x, n_heads, head_dim, rope_dim, cos, sin);
+            }
+        }
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         if ctx.resolved().simd != Simd::Scalar {
@@ -1694,12 +1705,21 @@ unsafe fn x86_raw_gemm(
                         for t in done..batch {
                             let dst =
                                 core::slice::from_raw_parts_mut(out.add(t * out_stride), count);
-                            x86_packed::gemv_q4(
-                                xp,
-                                nbk,
-                                &y[t * nbk..(t + 1) * nbk],
-                                dst,
-                            );
+                            if x86::bmi2_available() {
+                                x86_packed::gemv_q4(
+                                    xp,
+                                    nbk,
+                                    &y[t * nbk..(t + 1) * nbk],
+                                    dst,
+                                );
+                            } else {
+                                x86_packed::gemv_q4_avx2(
+                                    xp,
+                                    nbk,
+                                    &y[t * nbk..(t + 1) * nbk],
+                                    dst,
+                                );
+                            }
                         }
                     } else {
                         let done = x86_tiles::q4(blocks, tiles, nbk, count, out, out_stride, &[]);
@@ -2136,9 +2156,7 @@ fn matmul_multi_impl(
         };
         #[cfg(not(target_arch = "x86_64"))]
         let amx_active = false;
-        let target = if amx_active {
-            threads * 4
-        } else if x86_packed {
+        let target = if amx_active || x86_packed {
             threads * 2
         } else {
             threads * 8
@@ -2348,7 +2366,9 @@ fn matmul_multi_impl(
                             };
                             let handled = unsafe {
                                 match ty {
-                                    TensorType::Q4_K if raw_k_vnni_available() => {
+                                    TensorType::Q4_K
+                                        if raw_k_vnni_available() && x86::bmi2_available() =>
+                                    {
                                         x86_packed::gemv_q4(slice, nbk, y, dst);
                                         true
                                     }
@@ -4385,6 +4405,7 @@ mod tests {
             let tp = run_decode(true, &mut out_packed);
             let diff = out_raw.iter().zip(&out_packed).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             eprintln!("{ty:?} GEMV {rows}x{cols}: raw {:.3} ms ({:.1} GB/s), packed8 {:.3} ms ({:.1} GB/s), maxdiff {diff:e}", tr * 1e3, bytes as f64 / tr / 1e9, tp * 1e3, bytes as f64 / tp / 1e9);
+            assert!(diff < 1e-3);
             for batch in [4usize, 5, 8, 16, 21] {
                 let mut out_b = vec![0.0f32; rows * batch];
                 let t = Instant::now();

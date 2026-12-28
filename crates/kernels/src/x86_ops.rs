@@ -561,3 +561,95 @@ pub unsafe fn attention_head_avx2(q: &[f32], k: &[f32], v: &[f32], len: usize, s
     softmax_avx2(scores);
     weighted_sum_avx2(scores, &v[..len * hd], out, len, hd);
 }
+
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw")]
+pub unsafe fn rope(layout: crate::RopeLayout, x: &mut [f32], n_heads: usize, head_dim: usize, rope_dim: usize, cos: &[f32], sin: &[f32]) {
+    let half = rope_dim / 2;
+    match layout {
+        crate::RopeLayout::NeoX => {
+            for h in 0..n_heads {
+                let base = h * head_dim;
+                let xp = x.as_mut_ptr().add(base);
+                let mut j = 0usize;
+                while j + 16 <= half {
+                    let a = _mm512_loadu_ps(xp.add(j));
+                    let b = _mm512_loadu_ps(xp.add(half + j));
+                    let c = _mm512_loadu_ps(cos.as_ptr().add(j));
+                    let s = _mm512_loadu_ps(sin.as_ptr().add(j));
+                    let o1 = _mm512_sub_ps(_mm512_mul_ps(a, c), _mm512_mul_ps(b, s));
+                    let o2 = _mm512_add_ps(_mm512_mul_ps(a, s), _mm512_mul_ps(b, c));
+                    _mm512_storeu_ps(xp.add(j), o1);
+                    _mm512_storeu_ps(xp.add(half + j), o2);
+                    j += 16;
+                }
+                while j < half {
+                    let a = *xp.add(j);
+                    let b = *xp.add(half + j);
+                    let (c, s) = (*cos.get_unchecked(j), *sin.get_unchecked(j));
+                    *xp.add(j) = a * c - b * s;
+                    *xp.add(half + j) = a * s + b * c;
+                    j += 1;
+                }
+            }
+        }
+        crate::RopeLayout::Adjacent => {
+            for h in 0..n_heads {
+                let base = h * head_dim;
+                let xp = x.as_mut_ptr().add(base);
+                for j in 0..half {
+                    let a = *xp.add(2 * j);
+                    let b = *xp.add(2 * j + 1);
+                    let (c, s) = (*cos.get_unchecked(j), *sin.get_unchecked(j));
+                    *xp.add(2 * j) = a * c - b * s;
+                    *xp.add(2 * j + 1) = a * s + b * c;
+                }
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn rope_avx2(layout: crate::RopeLayout, x: &mut [f32], n_heads: usize, head_dim: usize, rope_dim: usize, cos: &[f32], sin: &[f32]) {
+    let half = rope_dim / 2;
+    match layout {
+        crate::RopeLayout::NeoX => {
+            for h in 0..n_heads {
+                let base = h * head_dim;
+                let xp = x.as_mut_ptr().add(base);
+                let mut j = 0usize;
+                while j + 8 <= half {
+                    let a = _mm256_loadu_ps(xp.add(j));
+                    let b = _mm256_loadu_ps(xp.add(half + j));
+                    let c = _mm256_loadu_ps(cos.as_ptr().add(j));
+                    let s = _mm256_loadu_ps(sin.as_ptr().add(j));
+                    let o1 = _mm256_sub_ps(_mm256_mul_ps(a, c), _mm256_mul_ps(b, s));
+                    let o2 = _mm256_add_ps(_mm256_mul_ps(a, s), _mm256_mul_ps(b, c));
+                    _mm256_storeu_ps(xp.add(j), o1);
+                    _mm256_storeu_ps(xp.add(half + j), o2);
+                    j += 8;
+                }
+                while j < half {
+                    let a = *xp.add(j);
+                    let b = *xp.add(half + j);
+                    let (c, s) = (*cos.get_unchecked(j), *sin.get_unchecked(j));
+                    *xp.add(j) = a * c - b * s;
+                    *xp.add(half + j) = a * s + b * c;
+                    j += 1;
+                }
+            }
+        }
+        crate::RopeLayout::Adjacent => {
+            for h in 0..n_heads {
+                let base = h * head_dim;
+                let xp = x.as_mut_ptr().add(base);
+                for j in 0..half {
+                    let a = *xp.add(2 * j);
+                    let b = *xp.add(2 * j + 1);
+                    let (c, s) = (*cos.get_unchecked(j), *sin.get_unchecked(j));
+                    *xp.add(2 * j) = a * c - b * s;
+                    *xp.add(2 * j + 1) = a * s + b * c;
+                }
+            }
+        }
+    }
+}

@@ -61,30 +61,25 @@ unsafe fn block4_pair(
                 let sa = _mm256_load_si256(y.sums[2 * s].as_ptr().cast());
                 let sb = _mm256_load_si256(y.sums[2 * s + 1].as_ptr().cast());
                 let sum = _mm512_cvtepi16_epi32(_mm256_add_epi16(sa, sb));
-                let off = (s / 2) * 16 + (s % 2) * 8;
-                let (sc0, mn0) = (*m0.add(32 + off + r0) as i32, *m0.add(96 + off + r0) as i32);
-                let (sc1, mn1) = (*m1.add(32 + off + r1) as i32, *m1.add(96 + off + r1) as i32);
-                total0 = _mm512_add_epi32(total0, _mm512_mullo_epi32($d0, _mm512_set1_epi32(sc0)));
-                total1 = _mm512_add_epi32(total1, _mm512_mullo_epi32($d1, _mm512_set1_epi32(sc1)));
-                mins0 = _mm512_add_epi32(mins0, _mm512_mullo_epi32(sum, _mm512_set1_epi32(mn0)));
-                mins1 = _mm512_add_epi32(mins1, _mm512_mullo_epi32(sum, _mm512_set1_epi32(mn1)));
+                let (sc0, mn0) = get_scale_min_k4(s, &x0.scales);
+                let (sc1, mn1) = get_scale_min_k4(s, &x1.scales);
+                total0 = _mm512_add_epi32(total0, _mm512_mullo_epi32($d0, _mm512_set1_epi32(sc0 as i32)));
+                total1 = _mm512_add_epi32(total1, _mm512_mullo_epi32($d1, _mm512_set1_epi32(sc1 as i32)));
+                mins0 = _mm512_add_epi32(mins0, _mm512_mullo_epi32(sum, _mm512_set1_epi32(mn0 as i32)));
+                mins1 = _mm512_add_epi32(mins1, _mm512_mullo_epi32(sum, _mm512_set1_epi32(mn1 as i32)));
             }};
         }
         apply!(lo0, lo1, 2 * c);
         apply!(hi0, hi1, 2 * c + 1);
     }
     let d = _mm512_load_ps(y.d.as_ptr());
-    let d16_0 = u16::from_le_bytes([*m0.add(r0 * 2), *m0.add(r0 * 2 + 1)]);
-    let dm16_0 = u16::from_le_bytes([*m0.add(16 + r0 * 2), *m0.add(16 + r0 * 2 + 1)]);
-    let d16_1 = u16::from_le_bytes([*m1.add(r1 * 2), *m1.add(r1 * 2 + 1)]);
-    let dm16_1 = u16::from_le_bytes([*m1.add(16 + r1 * 2), *m1.add(16 + r1 * 2 + 1)]);
     let out0 = _mm512_sub_ps(
-        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(d16_0))), _mm512_cvtepi32_ps(total0)),
-        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(dm16_0))), _mm512_cvtepi32_ps(mins0)),
+        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x0.d))), _mm512_cvtepi32_ps(total0)),
+        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x0.dmin))), _mm512_cvtepi32_ps(mins0)),
     );
     let out1 = _mm512_sub_ps(
-        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(d16_1))), _mm512_cvtepi32_ps(total1)),
-        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(dm16_1))), _mm512_cvtepi32_ps(mins1)),
+        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x1.d))), _mm512_cvtepi32_ps(total1)),
+        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x1.dmin))), _mm512_cvtepi32_ps(mins1)),
     );
     (out0, out1)
 }
@@ -95,6 +90,7 @@ unsafe fn block4(x: &BlockQ4_K, y: &Tile, meta: *const u8, row: usize) -> __m512
     let zero = _mm512_setzero_si512();
     let mut total = zero;
     let mut mins = zero;
+    let _ = (meta, row);
     for c in 0..4 {
         let mut lo = zero;
         let mut hi = zero;
@@ -111,28 +107,16 @@ unsafe fn block4(x: &BlockQ4_K, y: &Tile, meta: *const u8, row: usize) -> __m512
         }
         for (i, dot) in [lo, hi].into_iter().enumerate() {
             let s = 2 * c + i;
-            let (scale, min) = if meta.is_null() {
-                let (sc, mn) = get_scale_min_k4(s, &x.scales);
-                (sc as i32, mn as i32)
-            } else {
-                let off = c * 16 + i * 8 + row;
-                (*meta.add(32 + off) as i32, *meta.add(96 + off) as i32)
-            };
+            let (scale, min) = get_scale_min_k4(s, &x.scales);
             let a = _mm256_load_si256(y.sums[2 * s].as_ptr().cast());
             let b = _mm256_load_si256(y.sums[2 * s + 1].as_ptr().cast());
             let sum = _mm512_cvtepi16_epi32(_mm256_add_epi16(a, b));
-            mins = _mm512_add_epi32(mins, _mm512_mullo_epi32(sum, _mm512_set1_epi32(min)));
-            total = _mm512_add_epi32(total, _mm512_mullo_epi32(dot, _mm512_set1_epi32(scale)));
+            mins = _mm512_add_epi32(mins, _mm512_mullo_epi32(sum, _mm512_set1_epi32(min as i32)));
+            total = _mm512_add_epi32(total, _mm512_mullo_epi32(dot, _mm512_set1_epi32(scale as i32)));
         }
     }
     let d = _mm512_load_ps(y.d.as_ptr());
-    let (dw, dminw) = if meta.is_null() {
-        (f16_to_f32(x.d), f16_to_f32(x.dmin))
-    } else {
-        let d16 = u16::from_le_bytes([*meta.add(row * 2), *meta.add(row * 2 + 1)]);
-        let m16 = u16::from_le_bytes([*meta.add(16 + row * 2), *meta.add(16 + row * 2 + 1)]);
-        (f16_to_f32(d16), f16_to_f32(m16))
-    };
+    let (dw, dminw) = (f16_to_f32(x.d), f16_to_f32(x.dmin));
     let scale = _mm512_mul_ps(d, _mm512_set1_ps(dw));
     let min = _mm512_mul_ps(d, _mm512_set1_ps(dminw));
     _mm512_sub_ps(

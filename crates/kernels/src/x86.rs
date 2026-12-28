@@ -795,6 +795,11 @@ pub fn avx2_fma_available() -> bool {
 }
 
 #[inline]
+pub fn bmi2_available() -> bool {
+    is_x86_feature_detected!("bmi2")
+}
+
+#[inline]
 pub fn avx512f_bw_available() -> bool {
     is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw")
 }

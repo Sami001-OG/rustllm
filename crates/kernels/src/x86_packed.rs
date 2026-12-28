@@ -10,24 +10,24 @@
 use crate::quant::*;
 use bytemuck::{Pod, Zeroable};
 
+use core::arch::asm;
 use core::arch::x86_64::*;
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub(crate) struct Q4Block {
+    pub meta: [u8; 128],
     pub qs: [u8; 1024],
-    pub meta: [u8; 160],
-    pub pad: [u8; 32],
 }
 
-#[repr(C, align(32))]
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub(crate) struct Q6Block {
     pub ql: [u8; 1024],
     pub qh: [u8; 512],
     pub scales: [u8; 128],
     pub d: [u16; 8],
-    pub pad: [u8; 16],
+    pub pad: [u8; 48],
 }
 
 unsafe impl Zeroable for Q4Block { fn zeroed() -> Self { unsafe { core::mem::zeroed() } } }
@@ -36,10 +36,10 @@ unsafe impl Zeroable for Q6Block { fn zeroed() -> Self { unsafe { core::mem::zer
 unsafe impl Pod for Q6Block {}
 
 const _: () = {
-    assert!(core::mem::size_of::<Q4Block>() == 1216);
-    assert!(core::mem::size_of::<Q6Block>() == 1696);
-    assert!(core::mem::size_of::<Q4Block>() == 19 * 64);
-    assert!(core::mem::size_of::<Q6Block>() == 53 * 32);
+    assert!(core::mem::size_of::<Q4Block>() == 1152);
+    assert!(core::mem::size_of::<Q6Block>() == 1728);
+    assert!(core::mem::size_of::<Q4Block>() == 18 * 64);
+    assert!(core::mem::size_of::<Q6Block>() == 27 * 64);
 };
 
 #[repr(C, align(64))]
@@ -165,6 +165,8 @@ pub(crate) fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<X86Pack
     for g in 0..nrows / 8 {
         for b in 0..nb {
             let dst = &mut out[g * nb + b];
+            let mut scv = [[0u8; 8]; 8];
+            let mut mnv = [[0u8; 8]; 8];
             for r in 0..8 {
                 let raw = &data[((g * 8 + r) * nb + b) * 144..][..144];
                 dst.meta[r * 2..r * 2 + 2].copy_from_slice(&raw[0..2]);
@@ -172,9 +174,8 @@ pub(crate) fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<X86Pack
                 let scales: &[u8; K_SCALE_SIZE] = raw[4..16].try_into().unwrap();
                 for s in 0..8 {
                     let (sc, mn) = get_scale_min_k4(s, scales);
-                    let off = (s / 2) * 16 + (s % 2) * 8 + r;
-                    dst.meta[32 + off] = sc;
-                    dst.meta[96 + off] = mn;
+                    scv[s][r] = sc;
+                    mnv[s][r] = mn;
                 }
                 for c in 0..4 {
                     for j in 0..4 {
@@ -182,6 +183,22 @@ pub(crate) fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<X86Pack
                         let off = ((c * 4 + j) * 64) + r * 8;
                         dst.qs[off..off + 8].copy_from_slice(&raw[src..src + 8]);
                     }
+                }
+            }
+            for c in 0..4 {
+                let base = 32 + c * 24;
+                for (f, vals) in [
+                    (0usize, scv[2 * c]),
+                    (1usize, scv[2 * c + 1]),
+                    (2usize, mnv[2 * c]),
+                    (3usize, mnv[2 * c + 1]),
+                ] {
+                    let mut packed = 0u64;
+                    for r in 0..8 {
+                        packed |= ((vals[r] & 0x3f) as u64) << (6 * r);
+                    }
+                    dst.meta[base + f * 6..base + f * 6 + 6]
+                        .copy_from_slice(&packed.to_le_bytes()[..6]);
                 }
             }
         }
@@ -268,6 +285,32 @@ unsafe fn cvt8_half(p: *const u16) -> __m512 {
     dup8(_mm256_cvtph_ps(_mm_loadu_si128(p as *const __m128i)))
 }
 
+#[inline(always)]
+unsafe fn unpack_field6(ptr: *const u8) -> u64 {
+    let raw = (ptr as *const u64).read_unaligned() & 0x0000_FFFF_FFFF_FFFF;
+    let out: u64;
+    asm!(
+        "pdep {mask}, {src}, {out}",
+        mask = in(reg) 0x3F3F_3F3F_3F3F_3F3Fu64,
+        src = in(reg) raw,
+        out = out(reg) out,
+        options(nostack, nomem, pure)
+    );
+    out
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn spread6_scalar(raw: u64) -> u64 {
+    let mut out = 0u64;
+    let mut r = 0usize;
+    while r < 8 {
+        out |= ((raw >> (6 * r)) & 0x3f) << (8 * r);
+        r += 1;
+    }
+    out
+}
+
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
 pub unsafe fn gemv_q4(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
     let groups = out.len().div_ceil(8);
@@ -300,16 +343,21 @@ pub unsafe fn gemv_q4(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) 
                     hi = _mm512_dpbusd_epi32(hi, whi, yhi);
                 }
                 let meta = blk.meta.as_ptr();
-                let sc_lo = dup8_i32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    meta.add(32 + c * 16) as *const __m128i,
+                let fb = meta.add(32 + c * 24);
+                let sc_lo = dup8_i32(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(
+                    unpack_field6(fb) as i64,
                 )));
-                let sc_hi = dup8_i32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    meta.add(40 + c * 16) as *const __m128i,
+                let sc_hi = dup8_i32(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(
+                    unpack_field6(fb.add(6)) as i64,
                 )));
                 total = _mm512_add_epi32(total, _mm512_mullo_epi32(lo, sc_lo));
                 total = _mm512_add_epi32(total, _mm512_mullo_epi32(hi, sc_hi));
-                let mn_lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64(meta.add(96 + c * 16) as *const __m128i));
-                let mn_hi = _mm256_cvtepu8_epi32(_mm_loadl_epi64(meta.add(104 + c * 16) as *const __m128i));
+                let mn_lo = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(
+                    unpack_field6(fb.add(12)) as i64,
+                ));
+                let mn_hi = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(
+                    unpack_field6(fb.add(18)) as i64,
+                ));
                 let p0 = yb.bsums[4 * c] as i32 + yb.bsums[4 * c + 1] as i32;
                 let p1 = yb.bsums[4 * c + 2] as i32 + yb.bsums[4 * c + 3] as i32;
                 minsum = _mm256_add_epi32(minsum, _mm256_mullo_epi32(mn_lo, _mm256_set1_epi32(p0)));
@@ -468,11 +516,14 @@ pub unsafe fn gemv_q4_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f
             // Affine mins for all eight rows.
             let mut mn8 = zero;
             for c in 0..4usize {
-                let mn_lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    meta.add(96 + c * 16) as *const __m128i,
+                let fb = meta.add(32 + c * 24);
+                let mn_lo = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(
+                    spread6_scalar((fb.add(12) as *const u64).read_unaligned() & 0x0000_FFFF_FFFF_FFFF)
+                        as i64,
                 ));
-                let mn_hi = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    meta.add(104 + c * 16) as *const __m128i,
+                let mn_hi = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(
+                    spread6_scalar((fb.add(18) as *const u64).read_unaligned() & 0x0000_FFFF_FFFF_FFFF)
+                        as i64,
                 ));
                 let p0 = yb.bsums[4 * c] as i32 + yb.bsums[4 * c + 1] as i32;
                 let p1 = yb.bsums[4 * c + 2] as i32 + yb.bsums[4 * c + 3] as i32;
@@ -505,12 +556,17 @@ pub unsafe fn gemv_q4_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f
                     let lo = _mm256_madd_epi16(lo16, ones);
                     let hi = _mm256_madd_epi16(hi16, ones);
                     let idx = if half == 0 { idx_lo } else { idx_hi };
+                    let fb = meta.add(32 + c * 24);
                     let sc_lo = _mm256_permutevar8x32_epi32(
-                        _mm256_cvtepu8_epi32(_mm_loadl_epi64(meta.add(32 + c * 16) as *const __m128i)),
+                        _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(
+                            spread6_scalar((fb as *const u64).read_unaligned() & 0x0000_FFFF_FFFF_FFFF) as i64,
+                        )),
                         idx,
                     );
                     let sc_hi = _mm256_permutevar8x32_epi32(
-                        _mm256_cvtepu8_epi32(_mm_loadl_epi64(meta.add(40 + c * 16) as *const __m128i)),
+                        _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(
+                            spread6_scalar((fb.add(6) as *const u64).read_unaligned() & 0x0000_FFFF_FFFF_FFFF) as i64,
+                        )),
                         idx,
                     );
                     total = _mm256_add_epi32(total, _mm256_mullo_epi32(lo, sc_lo));
