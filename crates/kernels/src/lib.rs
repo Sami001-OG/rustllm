@@ -48,9 +48,12 @@ mod x86_tiles;
 
 #[cfg(target_arch = "x86_64")]
 fn x86_ops_available(ctx: &ComputeContext) -> bool {
-    ctx.backend() != KernelBackend::Scalar
-        && x86::avx512f_bw_available()
-        && x86::avx2_fma_available()
+    ctx.backend() != KernelBackend::Scalar && x86::avx2_fma_available()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn x86_ops_avx512() -> bool {
+    x86::avx512f_bw_available() && x86::avx2_fma_available()
 }
 
 /// Pack Q4_K/Q6_K into the in-memory x86 eight-row layout when available.
@@ -443,7 +446,7 @@ pub fn quantize_row_q8_k(_ctx: &ComputeContext, x: &[f32], dst: &mut [BlockQ8_K]
 pub fn dot_f32(ctx: &ComputeContext, a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if x86_ops_available(ctx) {
-        return unsafe { x86_ops::dot_f32(a, b) };
+        return unsafe { if x86_ops_avx512() { x86_ops::dot_f32(a, b) } else { x86_ops::dot_f32_avx2(a, b) } };
     }
     debug_assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "aarch64")]
@@ -497,7 +500,7 @@ pub fn dot_f16_f32(ctx: &ComputeContext, a: &[u16], b: &[f32]) -> f32 {
 pub fn vec_add_inplace(ctx: &ComputeContext, dst: &mut [f32], src: &[f32]) {
     #[cfg(target_arch = "x86_64")]
     if x86_ops_available(ctx) {
-        return unsafe { x86_ops::vec_add_inplace(dst, src) };
+        return unsafe { if x86_ops_avx512() { x86_ops::vec_add_inplace(dst, src) } else { x86_ops::vec_add_inplace_avx2(dst, src) } };
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -512,7 +515,7 @@ pub fn vec_add_inplace(ctx: &ComputeContext, dst: &mut [f32], src: &[f32]) {
 pub fn rmsnorm(ctx: &ComputeContext, x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
     #[cfg(target_arch = "x86_64")]
     if x86_ops_available(ctx) {
-        return unsafe { x86_ops::rmsnorm(x, w, out, eps) };
+        return unsafe { if x86_ops_avx512() { x86_ops::rmsnorm(x, w, out, eps) } else { x86_ops::rmsnorm_avx2(x, w, out, eps) } };
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -527,7 +530,7 @@ pub fn rmsnorm(ctx: &ComputeContext, x: &[f32], w: &[f32], out: &mut [f32], eps:
 pub fn silu(ctx: &ComputeContext, x: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if x86_ops_available(ctx) {
-        return unsafe { x86_ops::silu_mul(x, &[], true) };
+        return unsafe { if x86_ops_avx512() { x86_ops::silu_mul(x, &[], true) } else { x86_ops::silu_mul_avx2(x, &[], true) } };
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -543,7 +546,7 @@ pub fn silu(ctx: &ComputeContext, x: &mut [f32]) {
 pub fn silu_mul(ctx: &ComputeContext, gate: &mut [f32], up: &[f32]) {
     #[cfg(target_arch = "x86_64")]
     if x86_ops_available(ctx) {
-        return unsafe { x86_ops::silu_mul(gate, up, false) };
+        return unsafe { if x86_ops_avx512() { x86_ops::silu_mul(gate, up, false) } else { x86_ops::silu_mul_avx2(gate, up, false) } };
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -559,7 +562,7 @@ pub fn silu_mul(ctx: &ComputeContext, gate: &mut [f32], up: &[f32]) {
 pub fn softmax(ctx: &ComputeContext, x: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if x86_ops_available(ctx) {
-        return unsafe { x86_ops::softmax(x) };
+        return unsafe { if x86_ops_avx512() { x86_ops::softmax(x) } else { x86_ops::softmax_avx2(x) } };
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -636,7 +639,7 @@ pub fn weighted_sum(
 ) {
     #[cfg(target_arch = "x86_64")]
     if x86_ops_available(ctx) {
-        return unsafe { x86_ops::weighted_sum(weights, v, out, n_vec, dim) };
+        return unsafe { if x86_ops_avx512() { x86_ops::weighted_sum(weights, v, out, n_vec, dim) } else { x86_ops::weighted_sum_avx2(weights, v, out, n_vec, dim) } };
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -3836,8 +3839,8 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn x86_ops_accuracy() {
-        if !(x86::avx512f_bw_available() && x86::avx2_fma_available()) {
-            eprintln!("x86 ops: AVX-512 unavailable; skipping accuracy test");
+        if !x86::avx2_fma_available() {
+            eprintln!("x86 ops: AVX2 unavailable; skipping accuracy test");
             return;
         }
         let mut rng = 0x1357_9bdf_2468_ace0u64;
@@ -3847,13 +3850,23 @@ mod tests {
         // exp accuracy over silu/softmax range
         let xs: Vec<f32> = (0..4096).map(|i| -(i as f32) * 0.02).collect();
         let mut max_rel = 0.0f32;
-        for c in xs.chunks_exact(16) {
-            let v = unsafe { x86_ops::exp512(core::arch::x86_64::_mm512_loadu_ps(c.as_ptr())) };
-            let mut got = [0.0f32; 16];
-            unsafe { core::arch::x86_64::_mm512_storeu_ps(got.as_mut_ptr(), v) };
-            for (g, &x) in got.iter().zip(c) {
-                let e = x.exp();
-                if e > 1e-30 { max_rel = max_rel.max(((g - e) / e).abs()); }
+        if x86::avx512f_bw_available() {
+            for c in xs.chunks_exact(16) {
+                let v = unsafe { x86_ops::exp512(core::arch::x86_64::_mm512_loadu_ps(c.as_ptr())) };
+                let mut got = [0.0f32; 16];
+                unsafe { core::arch::x86_64::_mm512_storeu_ps(got.as_mut_ptr(), v) };
+                for (g, &x) in got.iter().zip(c) {
+                    let e = x.exp();
+                    if e > 1e-30 { max_rel = max_rel.max(((g - e) / e).abs()); }
+                }
+            }
+        } else {
+            for c in xs.chunks_exact(8) {
+                let v = unsafe { x86_ops::exp256_bench(c) };
+                for (g, &x) in v.iter().zip(c) {
+                    let e = x.exp();
+                    if e > 1e-30 { max_rel = max_rel.max(((g - e) / e).abs()); }
+                }
             }
         }
         eprintln!("x86_ops exp max_rel={max_rel:e}");
