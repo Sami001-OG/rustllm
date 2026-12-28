@@ -20,14 +20,14 @@ pub(crate) struct Q4Block {
     pub pad: [u8; 32],
 }
 
-#[repr(C, align(64))]
+#[repr(C, align(32))]
 #[derive(Clone, Copy)]
 pub(crate) struct Q6Block {
     pub ql: [u8; 1024],
     pub qh: [u8; 512],
     pub scales: [u8; 128],
     pub d: [u16; 8],
-    pub pad: [u8; 48],
+    pub pad: [u8; 16],
 }
 
 unsafe impl Zeroable for Q4Block { fn zeroed() -> Self { unsafe { core::mem::zeroed() } } }
@@ -37,9 +37,9 @@ unsafe impl Pod for Q6Block {}
 
 const _: () = {
     assert!(core::mem::size_of::<Q4Block>() == 1216);
-    assert!(core::mem::size_of::<Q6Block>() == 1728);
+    assert!(core::mem::size_of::<Q6Block>() == 1696);
     assert!(core::mem::size_of::<Q4Block>() == 19 * 64);
-    assert!(core::mem::size_of::<Q6Block>() == 27 * 64);
+    assert!(core::mem::size_of::<Q6Block>() == 53 * 32);
 };
 
 #[repr(C, align(64))]
