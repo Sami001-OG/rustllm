@@ -65,9 +65,7 @@ pub fn pack_tensor_x86(
     if x86::avx2_fma_available() && nrows.is_multiple_of(8) {
         match ty {
             TensorType::Q4_K => return x86_packed::pack_q4(data, nrows, ncols).map(Some),
-            TensorType::Q6_K if raw_k_vnni_available() => {
-                return x86_packed::pack_q6(data, nrows, ncols).map(Some)
-            }
+            TensorType::Q6_K => return x86_packed::pack_q6(data, nrows, ncols).map(Some),
             _ => {}
         }
     }
@@ -1962,6 +1960,10 @@ fn matmul_multi_impl(
                                         x86_packed::gemv_q6(slice, nbk, y, dst);
                                         true
                                     }
+                                    TensorType::Q6_K if x86::avx2_fma_available() => {
+                                        x86_packed::gemv_q6_avx2(slice, nbk, y, dst);
+                                        true
+                                    }
                                     _ => false,
                                 }
                             };
@@ -3734,6 +3736,28 @@ mod tests {
             }
             eprintln!("Q4_K AVX2 packed8 GEMV {rows}x{cols}: {:.3} ms ({:.1} GB/s), maxdiff={maxdiff:e}", tp * 1e3, bytes as f64 / tp / 1e9);
             assert!(maxdiff < 1e-3);
+            let mut data6 = Vec::new();
+            for _ in 0..rows {
+                data6.extend_from_slice(&build_row(TensorType::Q6_K, cols, &mut rng).0);
+            }
+            let bytes6 = rows * TensorType::Q6_K.row_bytes(cols).unwrap();
+            let packed6 = x86_packed::pack_q6(&data6, rows, cols).unwrap();
+            let mut out6 = vec![0.0f32; rows];
+            let t = Instant::now();
+            for _ in 0..16 {
+                unsafe { x86_packed::gemv_q6_avx2(&packed6, nb, &q8[..nb], &mut out6); }
+                std::hint::black_box(&out6);
+            }
+            let tp = t.elapsed().as_secs_f64() / 16.0;
+            let rb6 = TensorType::Q6_K.row_bytes(cols).unwrap();
+            let mut maxdiff6 = 0.0f32;
+            for r in 0..rows {
+                let row_blocks: &[BlockQ6_K] = bytemuck::cast_slice(&data6[r * rb6..(r + 1) * rb6]);
+                let refv = scalar::dot_q6_k_q8_k(row_blocks, &q8[..nb]);
+                maxdiff6 = maxdiff6.max((out6[r] - refv).abs());
+            }
+            eprintln!("Q6_K AVX2 packed8 GEMV {rows}x{cols}: {:.3} ms ({:.1} GB/s), maxdiff={maxdiff6:e}", tp * 1e3, bytes6 as f64 / tp / 1e9);
+            assert!(maxdiff6 < 1e-3);
             return;
         }
         for ty in [TensorType::Q4_K, TensorType::Q6_K] {

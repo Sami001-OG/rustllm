@@ -418,3 +418,153 @@ pub unsafe fn gemv_q4_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f
         }
     }
 }
+
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn gemv_q6_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
+    let groups = out.len().div_ceil(8);
+    if groups == 0 || nb == 0 {
+        return;
+    }
+    let blocks: &[Q6Block] = bytemuck::cast_slice(data);
+    debug_assert!(blocks.len() >= groups * nb && y.len() >= nb);
+    let m4 = _mm256_set1_epi8(0x0f);
+    let m3 = _mm256_set1_epi8(0x03);
+    let ones = _mm256_set1_epi16(1);
+    let zero = _mm256_setzero_si256();
+    let idx_lo = dup4_idx();
+    let idx_hi = dup4_hi_idx();
+    let fold_idx = fold4_idx();
+    for g in 0..groups {
+        let mut fsum0 = _mm256_setzero_ps();
+        let mut fsum1 = _mm256_setzero_ps();
+        for b in 0..nb {
+            let blk = blocks.get_unchecked(g * nb + b);
+            let yb = y.get_unchecked(b);
+            let dy = _mm256_set1_ps(yb.d);
+            let d8 = _mm256_cvtph_ps(_mm_loadu_si128(blk.d.as_ptr().cast::<__m128i>()));
+            macro_rules! do_half {
+                ($rowoff:expr, $idx:expr, $fsum:ident) => {{
+                    let rowoff: usize = $rowoff;
+                    let idx = $idx;
+                    let mut total = zero;
+                    let mut bias = zero;
+                    for h in 0..2usize {
+                        for jp in 0..2usize {
+                            let mut p0 = zero;
+                            let mut p1 = zero;
+                            let mut p2 = zero;
+                            let mut p3 = zero;
+                            for hh in 0..2usize {
+                                let j = jp * 2 + hh;
+                                let qh = _mm256_loadu_si256(
+                                    blk.qh.as_ptr().add((h * 4 + j) * 64 + rowoff).cast(),
+                                );
+                                let ql0 = _mm256_loadu_si256(
+                                    blk.ql.as_ptr().add((h * 8 + j) * 64 + rowoff).cast(),
+                                );
+                                let ql1 = _mm256_loadu_si256(
+                                    blk.ql.as_ptr().add((h * 8 + 4 + j) * 64 + rowoff).cast(),
+                                );
+                                let b0 = _mm256_slli_epi16(_mm256_and_si256(qh, m3), 4);
+                                let b2 = _mm256_slli_epi16(
+                                    _mm256_and_si256(_mm256_srli_epi16(qh, 2), m3),
+                                    4,
+                                );
+                                let b4 = _mm256_slli_epi16(
+                                    _mm256_and_si256(_mm256_srli_epi16(qh, 4), m3),
+                                    4,
+                                );
+                                let b6 = _mm256_slli_epi16(
+                                    _mm256_and_si256(_mm256_srli_epi16(qh, 6), m3),
+                                    4,
+                                );
+                                let q1 = _mm256_or_si256(_mm256_and_si256(ql0, m4), b0);
+                                let q3 = _mm256_or_si256(
+                                    _mm256_and_si256(_mm256_srli_epi16(ql0, 4), m4),
+                                    b4,
+                                );
+                                let q2 = _mm256_or_si256(_mm256_and_si256(ql1, m4), b2);
+                                let q4 = _mm256_or_si256(
+                                    _mm256_and_si256(_mm256_srli_epi16(ql1, 4), m4),
+                                    b6,
+                                );
+                                let yp = yb.qs.as_ptr().add(h * 128 + j * 8);
+                                p0 = _mm256_add_epi16(
+                                    p0,
+                                    _mm256_maddubs_epi16(
+                                        q1,
+                                        _mm256_set1_epi64x(yp.cast::<i64>().read_unaligned()),
+                                    ),
+                                );
+                                p1 = _mm256_add_epi16(
+                                    p1,
+                                    _mm256_maddubs_epi16(
+                                        q2,
+                                        _mm256_set1_epi64x(yp.add(32).cast::<i64>().read_unaligned()),
+                                    ),
+                                );
+                                p2 = _mm256_add_epi16(
+                                    p2,
+                                    _mm256_maddubs_epi16(
+                                        q3,
+                                        _mm256_set1_epi64x(yp.add(64).cast::<i64>().read_unaligned()),
+                                    ),
+                                );
+                                p3 = _mm256_add_epi16(
+                                    p3,
+                                    _mm256_maddubs_epi16(
+                                        q4,
+                                        _mm256_set1_epi64x(yp.add(96).cast::<i64>().read_unaligned()),
+                                    ),
+                                );
+                            }
+                            macro_rules! apply {
+                                ($p:expr, $s:expr) => {{
+                                    let s: usize = $s;
+                                    let d = _mm256_madd_epi16($p, ones);
+                                    let sc = _mm256_permutevar8x32_epi32(
+                                        _mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                                            blk.scales.as_ptr().add(s * 8).cast(),
+                                        )),
+                                        idx,
+                                    );
+                                    total = _mm256_add_epi32(total, _mm256_mullo_epi32(d, sc));
+                                    bias = _mm256_add_epi32(
+                                        bias,
+                                        _mm256_mullo_epi32(
+                                            sc,
+                                            _mm256_set1_epi32(32 * yb.bsums[s] as i32),
+                                        ),
+                                    );
+                                }};
+                            }
+                            apply!(p0, h * 8 + jp);
+                            apply!(p1, h * 8 + 2 + jp);
+                            apply!(p2, h * 8 + 4 + jp);
+                            apply!(p3, h * 8 + 6 + jp);
+                        }
+                    }
+                    let folded = _mm256_sub_epi32(
+                        _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(total, total), fold_idx),
+                        bias,
+                    );
+                    let d = _mm256_permutevar8x32_ps(d8, idx);
+                    let scale = _mm256_mul_ps(d, dy);
+                    $fsum = _mm256_add_ps(
+                        $fsum,
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(folded), scale),
+                    );
+                }};
+            }
+            do_half!(0, idx_lo, fsum0);
+            do_half!(32, idx_hi, fsum1);
+        }
+        let v0: [f32; 8] = core::mem::transmute(fsum0);
+        let v1: [f32; 8] = core::mem::transmute(fsum1);
+        let base = g * 8;
+        let valid = (out.len() - base).min(8);
+        for r in 0..valid {
+            *out.get_unchecked_mut(base + r) = if r < 4 { v0[2 * r] } else { v1[2 * (r - 4)] };
+        }
+    }
+}
