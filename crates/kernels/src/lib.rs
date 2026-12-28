@@ -3918,6 +3918,14 @@ mod tests {
                     let tt = t.elapsed().as_secs_f64() / 8.0;
                     let diff = out_t.iter().zip(&out_b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                     eprintln!("{ty:?} rowtile B={batch}: {:.3} ms; tile16 {:.3} ms maxdiff={diff:e}", tp * 1e3, tt * 1e3);
+                    let mut tiles8: Vec<x86_tiles::Tile8> = vec![bytemuck::Zeroable::zeroed(); nb * 2];
+                    x86_tiles::pack8(&q8, nb, 16, &mut tiles8);
+                    let mut out8 = vec![0.0f32; rows * 16];
+                    let t = Instant::now();
+                    for _ in 0..8 { unsafe { x86_tiles::q6_avx2(f6, &tiles8, nb, rows, out8.as_mut_ptr(), rows); } std::hint::black_box(&out8); }
+                    let ta = t.elapsed().as_secs_f64() / 8.0;
+                    let diff8 = out8.iter().zip(&out_b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    eprintln!("{ty:?} tile AVX2 B16: {:.3} ms maxdiff={diff8:e}", ta * 1e3);
                 } else {
                     eprintln!("{ty:?} rowtile B={batch}: {:.3} ms", tp * 1e3);
                 }
@@ -3937,6 +3945,13 @@ mod tests {
                     let diff = out[..rows * 16].iter().zip(&out_ref[..rows * 16]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                     eprintln!("Q4_K tile {label}: {:.3} ms maxdiff_ref={diff:e}", tt * 1e3);
                 }
+                let mut tiles8: Vec<x86_tiles::Tile8> = vec![bytemuck::Zeroable::zeroed(); nb * 2];
+                x86_tiles::pack8(&q8, nb, 16, &mut tiles8);
+                let mut out8 = vec![0.0f32; rows * 16];
+                let t = Instant::now();
+                for _ in 0..8 { unsafe { x86_tiles::q4_avx2(f4, &tiles8, nb, rows, out8.as_mut_ptr(), rows); } std::hint::black_box(&out8); }
+                let tp = t.elapsed().as_secs_f64() / 8.0;
+                eprintln!("Q4_K tile AVX2 B16: {:.3} ms", tp * 1e3);
             }
         }
     }
