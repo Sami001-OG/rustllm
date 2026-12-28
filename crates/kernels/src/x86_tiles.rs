@@ -35,21 +35,19 @@ unsafe fn block4(x: &BlockQ4_K, y: &Tile, meta: *const u8, row: usize) -> __m512
     let zero = _mm512_setzero_si512();
     let mut total = zero;
     let mut mins = zero;
-    let m4_256 = _mm256_set1_epi8(0x0f);
     for c in 0..4 {
         let mut lo = zero;
         let mut hi = zero;
-        let raw = _mm256_loadu_si256(x.qs.as_ptr().add(c * 32).cast());
-        let qlo = _mm256_and_si256(raw, m4_256);
-        let qhi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m4_256);
-        let packed = _mm512_inserti64x4(_mm512_castsi256_si512(qlo), qhi, 1);
         for j in 0..8 {
-            let wlo = _mm512_permutexvar_epi32(_mm512_set1_epi32(j as i32), packed);
-            let whi = _mm512_permutexvar_epi32(_mm512_set1_epi32(8 + j as i32), packed);
+            let q =
+                x.qs.as_ptr()
+                    .add(c * 32 + j * 4)
+                    .cast::<i32>()
+                    .read_unaligned();
             let a = _mm512_load_si512(y.qs[c * 16 + j].as_ptr().cast());
             let b = _mm512_load_si512(y.qs[c * 16 + 8 + j].as_ptr().cast());
-            lo = _mm512_dpbusd_epi32(lo, wlo, a);
-            hi = _mm512_dpbusd_epi32(hi, whi, b);
+            lo = _mm512_dpbusd_epi32(lo, _mm512_set1_epi32(q & 0x0f0f0f0f), a);
+            hi = _mm512_dpbusd_epi32(hi, _mm512_set1_epi32((q >> 4) & 0x0f0f0f0f), b);
         }
         for (i, dot) in [lo, hi].into_iter().enumerate() {
             let s = 2 * c + i;
