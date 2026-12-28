@@ -268,6 +268,7 @@ unsafe fn exp256(x: __m256) -> __m256 {
     _mm256_mul_ps(p, pow2)
 }
 
+#[cfg(test)]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn exp256_bench(x: &[f32]) -> [f32; 8] {
     let v = exp256(_mm256_loadu_ps(x.as_ptr()));
