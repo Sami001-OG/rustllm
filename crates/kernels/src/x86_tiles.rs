@@ -401,7 +401,118 @@ pub unsafe fn q6(
     tiles.len() / nb * 16
 }
 
-kernel!(q4, BlockQ4_K, block4);
+
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+pub unsafe fn q4(
+    x: &[BlockQ4_K],
+    tiles: &[Tile],
+    nb: usize,
+    rows: usize,
+    out: *mut f32,
+    stride: usize,
+    x86_rows: &[u8],
+) -> usize {
+    for (g, tile) in tiles.chunks_exact(nb).enumerate() {
+        let mut r = 0usize;
+        if !x86_rows.is_empty() {
+            while r + 8 <= rows {
+                let zero = _mm512_setzero_ps();
+                let (mut a0, mut a1, mut a2, mut a3) = (zero, zero, zero, zero);
+                let (mut a4, mut a5, mut a6, mut a7) = (zero, zero, zero, zero);
+                let base = x86_rows.as_ptr().add((r / 8) * nb * 1184 + 1024);
+                for b in 0..nb {
+                    let tb = tile.get_unchecked(b);
+                    let meta = base.add(b * 1184);
+                    let xb = |i: usize| x.get_unchecked((r + i) * nb + b);
+                    let (p0, p1) = block4_pair(xb(0), xb(1), tb, meta, meta, 0, 1);
+                    let (p2, p3) = block4_pair(xb(2), xb(3), tb, meta, meta, 2, 3);
+                    let (p4, p5) = block4_pair(xb(4), xb(5), tb, meta, meta, 4, 5);
+                    let (p6, p7) = block4_pair(xb(6), xb(7), tb, meta, meta, 6, 7);
+                    a0 = _mm512_add_ps(a0, p0);
+                    a1 = _mm512_add_ps(a1, p1);
+                    a2 = _mm512_add_ps(a2, p2);
+                    a3 = _mm512_add_ps(a3, p3);
+                    a4 = _mm512_add_ps(a4, p4);
+                    a5 = _mm512_add_ps(a5, p5);
+                    a6 = _mm512_add_ps(a6, p6);
+                    a7 = _mm512_add_ps(a7, p7);
+                }
+                let v0: [f32; 16] = core::mem::transmute(a0);
+                let v1: [f32; 16] = core::mem::transmute(a1);
+                let v2: [f32; 16] = core::mem::transmute(a2);
+                let v3: [f32; 16] = core::mem::transmute(a3);
+                let v4: [f32; 16] = core::mem::transmute(a4);
+                let v5: [f32; 16] = core::mem::transmute(a5);
+                let v6: [f32; 16] = core::mem::transmute(a6);
+                let v7: [f32; 16] = core::mem::transmute(a7);
+                for tt in 0..16 {
+                    let o = out.add((g * 16 + tt) * stride + r);
+                    *o = v0[tt];
+                    *o.add(1) = v1[tt];
+                    *o.add(2) = v2[tt];
+                    *o.add(3) = v3[tt];
+                    *o.add(4) = v4[tt];
+                    *o.add(5) = v5[tt];
+                    *o.add(6) = v6[tt];
+                    *o.add(7) = v7[tt];
+                }
+                r += 8;
+            }
+            while r + 2 <= rows {
+                let mut s0 = _mm512_setzero_ps();
+                let mut s1 = _mm512_setzero_ps();
+                let m0base = x86_rows.as_ptr().add((r / 8) * nb * 1184 + 1024);
+                let m1base = x86_rows.as_ptr().add(((r + 1) / 8) * nb * 1184 + 1024);
+                for b in 0..nb {
+                    let (a, c) = block4_pair(
+                        x.get_unchecked(r * nb + b),
+                        x.get_unchecked((r + 1) * nb + b),
+                        tile.get_unchecked(b),
+                        m0base.add(b * 1184),
+                        m1base.add(b * 1184),
+                        r % 8,
+                        (r + 1) % 8,
+                    );
+                    s0 = _mm512_add_ps(s0, a);
+                    s1 = _mm512_add_ps(s1, c);
+                }
+                let v0: [f32; 16] = core::mem::transmute(s0);
+                let v1: [f32; 16] = core::mem::transmute(s1);
+                for t in 0..16 {
+                    let o = out.add((g * 16 + t) * stride + r);
+                    *o = v0[t];
+                    *o.add(1) = v1[t];
+                }
+                r += 2;
+            }
+        }
+        while r < rows {
+            let mut sum = _mm512_setzero_ps();
+            let row_meta = if x86_rows.is_empty() {
+                core::ptr::null()
+            } else {
+                x86_rows.as_ptr().add((r / 8) * nb * 1184 + 1024)
+            };
+            for b in 0..nb {
+                let meta = if row_meta.is_null() {
+                    row_meta
+                } else {
+                    row_meta.add(b * 1184)
+                };
+                sum = _mm512_add_ps(
+                    sum,
+                    block4(x.get_unchecked(r * nb + b), tile.get_unchecked(b), meta, r % 8),
+                );
+            }
+            let values: [f32; 16] = core::mem::transmute(sum);
+            for t in 0..16 {
+                *out.add((g * 16 + t) * stride + r) = values[t];
+            }
+            r += 1;
+        }
+    }
+    tiles.len() / nb * 16
+}
 
 /// AVX2 variant: eight output tokens per 256-bit dword lane.
 #[repr(C, align(32))]
