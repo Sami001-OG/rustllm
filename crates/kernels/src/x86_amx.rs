@@ -124,6 +124,9 @@ fn request_xtiledata() -> bool {
             options(nostack)
         );
     }
+    if std::env::var_os("RUSTLLM_AMX_DEBUG").is_some() {
+        eprintln!("AMX arch_prctl ret={ret}");
+    }
     ret == 0
 }
 
@@ -194,6 +197,9 @@ unsafe fn ensure_tiles(q4: bool) {
         eprintln!("AMX ensure_tiles q4={q4} kb={kb} rows={:?} colsb={:?}", tc.rows, tc.colsb);
     }
     asm!("ldtilecfg ({})", in(reg) p, options(nostack, readonly, att_syntax));
+    if std::env::var_os("RUSTLLM_AMX_DEBUG").is_some() {
+        eprintln!("AMX ldtilecfg done");
+    }
     CFG_STATE.with(|s| s.set(want));
 }
 
@@ -435,8 +441,12 @@ pub unsafe fn gemm_q4(
             let b1 = &blocks[base_half + nb + b];
             let mut sumi = [[0i32; 16]; 64];
             for g in 0..8 {
+                static DBG_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                let dbg = std::env::var_os("RUSTLLM_AMX_DEBUG").is_some()
+                    && !DBG_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed);
                 load_b(0, b0.qs.as_ptr().add(g * 512));
                 load_b(1, b1.qs.as_ptr().add(g * 512));
+                if dbg { eprintln!("AMX load_b ok"); }
                 for tb in 0..token_blocks {
                     let aptr = ap.add(((tb * nb + b) * 8 + g) * 512);
                     if tb == 0 {
@@ -445,6 +455,7 @@ pub unsafe fn gemm_q4(
                         load_a(3, aptr, 32);
                     }
                 }
+                if dbg { eprintln!("AMX load_a ok"); }
                 let sc0 = _mm512_loadu_si512(b0.scales.as_ptr().add(g * 16) as *const __m512i);
                 let sc1 = _mm512_loadu_si512(b1.scales.as_ptr().add(g * 16) as *const __m512i);
                 for tb in 0..token_blocks {
@@ -454,8 +465,11 @@ pub unsafe fn gemm_q4(
                         let ct = if half == 0 { c_left } else { c_right };
                         let sc = if half == 0 { sc0 } else { sc1 };
                         zero_tile(ct);
+                        if dbg { eprintln!("AMX zero_tile ok"); }
                         dpbssd(ct, a_tile, half as u8);
+                        if dbg { eprintln!("AMX dpbssd ok"); }
                         store_c(ct, cplane.0.as_mut_ptr());
+                        if dbg { eprintln!("AMX store_c ok"); }
                         let base_s = (tb * 2 + half) * 16;
                         for m in 0..mlim {
                             let src = _mm512_loadu_si512(cplane.0.as_ptr().add(m * 16) as *const __m512i);
