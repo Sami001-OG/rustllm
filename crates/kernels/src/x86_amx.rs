@@ -238,10 +238,10 @@ unsafe fn zero_tile(tile: u8) {
 #[inline(always)]
 unsafe fn dpbssd(c: u8, a: u8, b: u8) {
     match (c, a, b) {
-        (4, 2, 0) => asm!("tdpbssd %tmm4, %tmm2, %tmm0", options(nostack, att_syntax)),
-        (5, 3, 0) => asm!("tdpbssd %tmm5, %tmm3, %tmm0", options(nostack, att_syntax)),
-        (6, 2, 1) => asm!("tdpbssd %tmm6, %tmm2, %tmm1", options(nostack, att_syntax)),
-        (7, 3, 1) => asm!("tdpbssd %tmm7, %tmm3, %tmm1", options(nostack, att_syntax)),
+        (4, 2, 0) => asm!("tdpbssd %tmm0, %tmm2, %tmm4", options(nostack, att_syntax)),
+        (5, 3, 0) => asm!("tdpbssd %tmm0, %tmm3, %tmm5", options(nostack, att_syntax)),
+        (6, 2, 1) => asm!("tdpbssd %tmm1, %tmm2, %tmm6", options(nostack, att_syntax)),
+        (7, 3, 1) => asm!("tdpbssd %tmm1, %tmm3, %tmm7", options(nostack, att_syntax)),
         _ => unreachable!(),
     }
 }

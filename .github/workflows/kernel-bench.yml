@@ -14,48 +14,6 @@ jobs:
       - name: Isolated VNNI kernel timing
         run: cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_kernels -- --ignored --nocapture
 
-      - name: Dump emitted AMX instructions
-        run: |
-          BIN=$(find target/release/build/rustllm-kernels -type f -executable | head -1)
-          echo "$BIN"
-          objdump -d -M intel "$BIN" | grep -E -B2 -A2 'tdp|tile|ldtile' | head -80 || true
-          objdump -d -M intel "$BIN" | grep -E 'c4 .* (49|4b|5e)' | head -30 || true
-
-      - name: C AMX instruction smoke test
-        run: |
-          cat > /tmp/amx_smoke.c <<'EOF'
-          #include <immintrin.h>
-          #include <sys/syscall.h>
-          #include <unistd.h>
-          #include <stdio.h>
-          #include <stdint.h>
-          int main(void) {
-            long r = syscall(SYS_arch_prctl, 0x1023, 18);
-            printf("prctl=%ld\n", r);
-            if (r) return 77;
-            uint8_t cfg[64] __attribute__((aligned(64))) = {0};
-            cfg[0] = 1;
-            int rows[8] = {8,8,16,16,16,16,16,16};
-            int colsb[8] = {64,64,32,32,64,64,64,64};
-            for (int t = 0; t < 8; ++t) {
-              *(uint16_t *)(cfg + 16 + 2*t) = colsb[t];
-              cfg[48 + t] = rows[t];
-            }
-            int8_t A[1024] __attribute__((aligned(64)));
-            int8_t B[1024] __attribute__((aligned(64)));
-            int32_t C[1024] __attribute__((aligned(64)));
-            for (int i = 0; i < 1024; ++i) { A[i] = 1; B[i] = 1; C[i] = 0; }
-            _tile_loadconfig(cfg);
-            _tile_zero(4);
-            _tile_loadd(2, A, 32);
-            _tile_loadd(0, B, 64);
-            _tile_dpbssd(4, 2, 0);
-            _tile_stored(4, C, 64);
-            printf("C0=%d\n", C[0]);
-            return 0;
-          }
-          EOF
-          gcc -O2 -mamx-tile -mamx-int8 -o /tmp/amx_smoke /tmp/amx_smoke.c && /tmp/amx_smoke
       - name: AMX prefill parity and timing
         env:
           RUSTLLM_AMX_DEBUG: "1"
