@@ -178,7 +178,7 @@ impl Scratch {
             up: alloc_f32(max_batch * n_ffn, "up")?,
             attn_k: alloc_f32(max_seq * hd, "attn_k")?,
             attn_v: alloc_f32(max_seq * hd, "attn_v")?,
-            attn_scores: alloc_f32(max_seq, "attn_scores")?,
+            attn_scores: alloc_f32(max_seq * cfg.n_head.max(1), "attn_scores")?,
             rope_inv_freq,
             rope_cos: alloc_f32(rope_half, "rope_cos")?,
             rope_sin: alloc_f32(rope_half, "rope_sin")?,
@@ -272,7 +272,7 @@ impl Scratch {
             * (2 * n_embd + proj_cols + 2 * q_dim + 2 * kv_dim + 2 * n_ffn)
             + hd.max(q_dim).max(kv_dim)
             + 2 * max_seq * hd
-            + max_seq
+            + max_seq * cfg.n_head.max(1)
             + 3 * rope_half;
         if cfg.n_expert > 0 {
             // logits, selected/weights/unique/status, gather tokens+weights,
