@@ -71,7 +71,14 @@ pub fn pack_tensor_x86(
     if x86::avx2_fma_available() && x86::bmi2_available() && nrows.is_multiple_of(8) {
         match ty {
             TensorType::Q4_K => return x86_packed::pack_q4(data, nrows, ncols).map(Some),
-            TensorType::Q6_K => return x86_packed::pack_q6(data, nrows, ncols).map(Some),
+            TensorType::Q6_K => {
+                let packed = if x86_packed::q6_uses_compact_vnni256(ncols) {
+                    x86_packed::pack_q6_amd(data, nrows, ncols)?
+                } else {
+                    x86_packed::pack_q6(data, nrows, ncols)?
+                };
+                return Ok(Some(packed));
+            }
             _ => {}
         }
     }
@@ -2265,7 +2272,13 @@ fn matmul_multi_impl(
         let x86_rows: Option<&[u8]> = mw.x86_packed.and_then(|xp| {
             let block_size = match ty {
                 TensorType::Q4_K => core::mem::size_of::<x86_packed::Q4Block>(),
-                TensorType::Q6_K => core::mem::size_of::<x86_packed::Q6Block>(),
+                TensorType::Q6_K => {
+                    if x86_packed::q6_uses_compact_vnni256(ncols) {
+                        core::mem::size_of::<x86_packed::Q6BlockAmd>()
+                    } else {
+                        core::mem::size_of::<x86_packed::Q6Block>()
+                    }
+                }
                 _ => return None,
             };
             let count = r1 - r0;
@@ -2348,7 +2361,13 @@ fn matmul_multi_impl(
                 let count = r1 - r0;
                 let block_size = match ty {
                     TensorType::Q4_K => core::mem::size_of::<x86_packed::Q4Block>(),
-                    TensorType::Q6_K => core::mem::size_of::<x86_packed::Q6Block>(),
+                    TensorType::Q6_K => {
+                    if x86_packed::q6_uses_compact_vnni256(ncols) {
+                        core::mem::size_of::<x86_packed::Q6BlockAmd>()
+                    } else {
+                        core::mem::size_of::<x86_packed::Q6Block>()
+                    }
+                }
                     _ => 0,
                 };
                 if block_size > 0 && r0.is_multiple_of(8) && count.is_multiple_of(8) {
@@ -2381,8 +2400,8 @@ fn matmul_multi_impl(
                                         true
                                     }
                                     TensorType::Q6_K if raw_k_vnni_available() => {
-                                        if x86::prefer_vnni256_q6() && nbk <= 128 {
-                                            x86_packed::gemv_q6_vnni256(slice, nbk, y, dst);
+                                        if x86_packed::q6_uses_compact_vnni256(nbk * QK_K) {
+                                            x86_packed::gemv_q6_vnni256_compact(slice, nbk, y, dst);
                                         } else {
                                             x86_packed::gemv_q6(slice, nbk, y, dst);
                                         }
@@ -4675,7 +4694,7 @@ mod tests {
                 let mut outa2 = vec![0.0f32; big_rows];
                 let t = Instant::now();
                 for _ in 0..3 {
-                    unsafe { x86_packed::gemv_q6_vnni256_amd(&packed_amd, nb, &q8[..nb], &mut outa2); }
+                    unsafe { x86_packed::gemv_q6_vnni256_compact(&packed_amd, nb, &q8[..nb], &mut outa2); }
                     std::hint::black_box(&outa2);
                 }
                 let tc1 = t.elapsed().as_secs_f64() / 3.0;
@@ -4688,7 +4707,7 @@ mod tests {
                             let pslice = &packed_amd[start..end];
                             let yref = &q8[..nb];
                             scope.spawn(move || unsafe {
-                                x86_packed::gemv_q6_vnni256_amd(pslice, nb, yref, chunk);
+                                x86_packed::gemv_q6_vnni256_compact(pslice, nb, yref, chunk);
                             });
                         }
                     });

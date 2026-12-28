@@ -91,9 +91,21 @@ pub fn packed_bytes_x86(ty: TensorType, nrows: usize, ncols: usize) -> Option<us
     let blocks = (nrows / 8) * (ncols / QK_K);
     match ty {
         TensorType::Q4_K => blocks.checked_mul(core::mem::size_of::<Q4Block>()),
-        TensorType::Q6_K => blocks.checked_mul(core::mem::size_of::<Q6Block>()),
+        TensorType::Q6_K => {
+            let size = if q6_uses_compact_vnni256(ncols) {
+                core::mem::size_of::<Q6BlockAmd>()
+            } else {
+                core::mem::size_of::<Q6Block>()
+            };
+            blocks.checked_mul(size)
+        }
         _ => None,
     }
+}
+
+/// Whether Q6_K tensors of this width use the compact AMD VNNI-256 layout.
+pub fn q6_uses_compact_vnni256(ncols: usize) -> bool {
+    ncols.is_multiple_of(QK_K) && ncols / QK_K <= 128 && crate::x86::prefer_vnni256_q6()
 }
 /// Ask Linux to back large packed weight buffers with transparent huge pages
 /// to cut TLB pressure during long decode sweeps. Best-effort only. Call this
@@ -128,7 +140,7 @@ fn hugepage_hint_raw(_ptr: *const u8, _len: usize) {}
 
 
 /// Experimental 16-row expanded Q6_K block for 512-bit VNNI decode.
-#[allow(dead_code)]
+#[cfg(test)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Q6Block16 {
@@ -136,12 +148,12 @@ pub(crate) struct Q6Block16 {
     pub scales: [u8; 256],
     pub d: [u16; 16],
 }
-#[allow(dead_code)]
+#[cfg(test)]
 unsafe impl Zeroable for Q6Block16 { fn zeroed() -> Self { unsafe { core::mem::zeroed() } } }
-#[allow(dead_code)]
+#[cfg(test)]
 unsafe impl Pod for Q6Block16 {}
 
-#[allow(dead_code)]
+#[cfg(test)]
 const _: () = {
     assert!(core::mem::size_of::<Q6Block16>() == 4384);
 };
@@ -727,7 +739,7 @@ pub unsafe fn gemv_q6_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f
 }
 
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[inline]
 fn q6u(raw: &[u8], col: usize) -> u8 {
     let ql = &raw[0..128];
@@ -749,7 +761,7 @@ fn q6u(raw: &[u8], col: usize) -> u8 {
 }
 
 /// Pack Q6_K into 16-row expanded-byte blocks (rows must be multiple of 16).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn pack_q6_16(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, String> {
     if nrows == 0 || !nrows.is_multiple_of(16) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err("x86 Q6_K16 packing needs non-zero rows multiple of 16 and cols multiple of 256".into());
@@ -789,8 +801,8 @@ pub(crate) fn pack_q6_16(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<
     Ok(bytemuck::cast_slice(&out).to_vec())
 }
 
+#[cfg(test)]
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
-#[allow(dead_code)]
 pub unsafe fn gemv_q6_16(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
     let groups = out.len() / 16;
     if groups == 0 || nb == 0 {
@@ -828,6 +840,7 @@ pub unsafe fn gemv_q6_16(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32
     }
 }
 
+#[cfg(test)]
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 pub unsafe fn gemv_q6_vnni256(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
     let groups = out.len().div_ceil(8);
@@ -970,7 +983,7 @@ pub unsafe fn gemv_q6_vnni256(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut
 
 
 /// Variant testing shared scale loads across both 4-row halves.
-#[allow(dead_code)]
+#[cfg(test)]
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 pub unsafe fn gemv_q6_vnni256_v2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
     let groups = out.len().div_ceil(8);
@@ -1115,7 +1128,6 @@ pub unsafe fn gemv_q6_vnni256_v2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &
 /// `[r0, r1, r4, r5, r2, r3, r6, r7]`, so a single `vpshufd` turns one
 /// sign-extended metadata vector into either the low or high four-row
 /// scale vector.
-#[allow(dead_code)]
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
 pub(crate) struct Q6BlockAmd {
@@ -1125,14 +1137,10 @@ pub(crate) struct Q6BlockAmd {
     pub d: [u16; 8],
     pub pad: [u8; 16],
 }
-#[allow(dead_code)]
 unsafe impl Zeroable for Q6BlockAmd { fn zeroed() -> Self { unsafe { core::mem::zeroed() } } }
-#[allow(dead_code)]
 unsafe impl Pod for Q6BlockAmd {}
-#[allow(dead_code)]
 const _: () = { assert!(core::mem::size_of::<Q6BlockAmd>() == 1696); };
 
-#[allow(dead_code)]
 pub(crate) fn pack_q6_amd(data: &[u8], nrows: usize, ncols: usize) -> Result<X86Packed, String> {
     if nrows == 0 || !nrows.is_multiple_of(8) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err("x86 Q6_K packing needs non-zero rows multiple of 8 and cols multiple of 256".into());
@@ -1186,15 +1194,14 @@ pub(crate) fn pack_q6_amd(data: &[u8], nrows: usize, ncols: usize) -> Result<X86
 
 /// Compact Q6_K decode kernel for AMD Zen 4/5 256-bit VNNI: 1696-byte
 /// blocks, reordered scale metadata, single-instruction scale shuffles.
-#[allow(dead_code)]
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
-pub unsafe fn gemv_q6_vnni256_amd(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
+pub unsafe fn gemv_q6_vnni256_compact(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
     let groups = out.len().div_ceil(8);
     if groups == 0 || nb == 0 {
         return;
     }
+    debug_assert!(nb <= 128);
     if nb > 128 {
-        gemv_q6(data, nb, y, out);
         return;
     }
     let blocks: &[Q6BlockAmd] = bytemuck::cast_slice(data);
@@ -1320,7 +1327,7 @@ pub unsafe fn gemv_q6_vnni256_amd(data: &[u8], nb: usize, y: &[BlockQ8_K], out: 
 
 /// Optimized 512-bit VNNI Q6 decode kernel using compact 8-row blocks and
 /// packed-byte scale expansion (vmovq + vpunpcklbw + vpmovsxbd).
-#[allow(dead_code)]
+#[cfg(test)]
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
 pub unsafe fn gemv_q6_vnni512_opt(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
     let groups = out.len().div_ceil(8);
@@ -1427,24 +1434,10 @@ pub unsafe fn gemv_q6_vnni512_opt(data: &[u8], nb: usize, y: &[BlockQ8_K], out: 
 }
 
 
-#[allow(dead_code)]
-#[allow(clippy::type_complexity)]
-#[used]
-static DEBUG_KEEP_Q6: [unsafe fn(&[u8], usize, &[BlockQ8_K], &mut [f32]); 9] = [
-    gemv_q6_16,
-    gemv_q6_vnni512_opt,
-    gemv_q6_vnni256_amd,
-    gemv_q6_vnni256_v2,
-    gemv_q6_vnni256_amd2,
-    gemv_q6_vnni256_amd3,
-    gemv_q6_vnni256_amd5,
-    gemv_q6_vnni256_amd4,
-    gemv_q6_vnni256,
-];
 
 
 /// Compact Q6_K decode kernel with precomputed 32-byte correction vectors.
-#[allow(dead_code)]
+#[cfg(test)]
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 pub unsafe fn gemv_q6_vnni256_amd5(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
     let groups = out.len().div_ceil(8);
@@ -1461,6 +1454,7 @@ pub unsafe fn gemv_q6_vnni256_amd5(data: &[u8], nb: usize, y: &[BlockQ8_K], out:
     let m3 = _mm256_set1_epi8(0x03);
     let c30 = _mm256_set1_epi8(0x30);
     let swap_idx = _mm256_set_epi32(6, 7, 4, 5, 2, 3, 0, 1);
+    #[allow(dead_code)]
     #[repr(align(32))]
     struct CorrVec([u32; 8]);
     let mut corr_buf = core::mem::MaybeUninit::<[CorrVec; 128 * 16]>::uninit();
@@ -1581,7 +1575,7 @@ pub unsafe fn gemv_q6_vnni256_amd5(data: &[u8], nb: usize, y: &[BlockQ8_K], out:
 
 /// Split-pass shared-metadata Q6 kernel: two low-register-pressure passes
 /// per 64-column group share scale vectors and activation broadcasts.
-#[allow(dead_code)]
+#[cfg(test)]
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 pub unsafe fn gemv_q6_vnni256_amd4(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
     let groups = out.len().div_ceil(8);
@@ -1756,7 +1750,7 @@ pub unsafe fn gemv_q6_vnni256_amd4(data: &[u8], nb: usize, y: &[BlockQ8_K], out:
 
 /// Shared-metadata compact Q6 decode kernel: processes both four-row halves
 /// together so each scale vector and activation broadcast is loaded once.
-#[allow(dead_code)]
+#[cfg(test)]
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 pub unsafe fn gemv_q6_vnni256_amd2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
     let groups = out.len().div_ceil(8);
@@ -1945,7 +1939,7 @@ pub unsafe fn gemv_q6_vnni256_amd2(data: &[u8], nb: usize, y: &[BlockQ8_K], out:
 
 /// Shared-metadata compact Q6 decode kernel: processes both four-row halves
 /// together so each scale vector and activation broadcast is loaded once.
-#[allow(dead_code)]
+#[cfg(test)]
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 pub unsafe fn gemv_q6_vnni256_amd3(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
     let groups = out.len().div_ceil(8);
