@@ -204,7 +204,7 @@ impl Model {
                     let mut amx_ok = rustllm_kernels::x86_amx_available();
                     for (_, ty, rows, cols) in &jobs {
                         if matches!(ty, TensorType::Q4_K | TensorType::Q6_K) {
-                            let block = if *ty == TensorType::Q4_K { 2368usize } else { 3392usize };
+                            let block = 4416usize;
                             if rows.is_multiple_of(32) && cols.is_multiple_of(256) {
                                 amx_est = amx_est.saturating_add(
                                     (rows / 16) * (cols / 256) * block,

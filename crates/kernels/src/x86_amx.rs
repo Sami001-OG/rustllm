@@ -51,17 +51,17 @@ impl AmxPacked {
     }
 }
 
-/// Compact AMX tile for 16 output rows over one 256-column Q4_K block.
+/// Pre-expanded AMX tile for 16 output rows over one 256-column Q4_K block.
 ///
-/// `qs` holds four 64-byte chunks per 32-column super-group. In chunk `i`,
-/// byte `4*n + j` stores the nibble for output column `n`, column
-/// `32*g + 8*i + j` in its low half and `32*g + 8*i + 4 + j` in its high half.
-/// Expanding a chunk with AVX-512 therefore produces two 64-byte VNNI B rows
-/// (16 output columns x 4 K values) with simple masks and shifts.
+/// `qs` stores eight 512-byte groups in VNNI layout (8 K-rows x 16 outputs x
+/// 4 K values) as unsigned 4-bit weight values, so each K-group loads directly
+/// into a tile register with one `tileloadd`. `scales` is group-major u8,
+/// `mins` pairs adjacent super-groups per output column for signed-16 dot
+/// accumulation, and `d`/`dmin` keep f16 bits.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct Q4AmxBlock {
-    pub qs: [u8; 8 * 256],
+    pub qs: [u8; 8 * 512],
     pub scales: [u8; 128],
     pub mins: [u8; 128],
     pub d: [u16; 16],
@@ -74,17 +74,14 @@ unsafe impl bytemuck::Zeroable for Q4AmxBlock {
 }
 unsafe impl bytemuck::Pod for Q4AmxBlock {}
 
-/// Compact AMX tile for 16 output rows over one 256-column Q6_K block.
+/// Pre-expanded AMX tile for 16 output rows over one 256-column Q6_K block.
 ///
-/// Each 16-column super-group stores 128 bytes of packed 4-bit low parts (`lo`)
-/// plus 64 bytes of 2-bit high parts (`hi`). `hi` is two 64-bit masks per
-/// 4-row VNNI group (bit 4 and bit 5 of each quant), which `vpmovm2b`-style
-/// masked broadcasts expand directly into signed `(q - 32)` bytes.
+/// Each of the 16 K-groups carries 256 signed `(q - 32)` bytes in VNNI layout
+/// (4 K-rows x 16 outputs x 4 K values), ready for a direct `tileloadd`.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct Q6AmxBlock {
-    pub lo: [u8; 16 * 128],
-    pub hi: [u8; 16 * 64],
+    pub qs: [u8; 16 * 256],
     pub scales: [u8; 256],
     pub d: [u16; 16],
     pub pad: [u8; 32],
@@ -98,10 +95,10 @@ unsafe impl bytemuck::Pod for Q6AmxBlock {}
 
 const _: () = {
     assert!(core::mem::size_of::<TileConfig>() == 64);
-    assert!(core::mem::size_of::<Q4AmxBlock>() == 2368);
-    assert!(core::mem::size_of::<Q6AmxBlock>() == 3392);
-    assert!(core::mem::size_of::<Q4AmxBlock>() == 37 * 64);
-    assert!(core::mem::size_of::<Q6AmxBlock>() == 53 * 64);
+    assert!(core::mem::size_of::<Q4AmxBlock>() == 4416);
+    assert!(core::mem::size_of::<Q6AmxBlock>() == 4416);
+    assert!(core::mem::size_of::<Q4AmxBlock>() == 69 * 64);
+    assert!(core::mem::size_of::<Q6AmxBlock>() == 69 * 64);
 };
 
 pub fn requested() -> bool {
@@ -262,48 +259,6 @@ unsafe fn store_c(tile: u8, ptr: *mut i32) {
     }
 }
 
-/// Expand one 32-column Q4_K super-group into a 512-byte VNNI B tile.
-#[target_feature(enable = "avx2,avx512f,avx512bw")]
-#[inline]
-unsafe fn unpack_q4_b(tile: &Q4AmxBlock, g: usize, dst: &mut BTile) {
-    let src = tile.qs.as_ptr().add(g * 256);
-    let mask0f = _mm512_set1_epi8(0x0F);
-    let d = dst.0.as_mut_ptr();
-    for i in 0..4 {
-        let v = _mm512_loadu_si512(src.add(i * 64).cast::<__m512i>());
-        let lo = _mm512_and_si512(v, mask0f);
-        let hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), mask0f);
-        _mm512_storeu_si512(d.add((2 * i) * 64).cast::<__m512i>(), lo);
-        _mm512_storeu_si512(d.add((2 * i + 1) * 64).cast::<__m512i>(), hi);
-    }
-}
-
-/// Expand one 16-column Q6_K super-group into a 256-byte VNNI B tile.
-#[target_feature(enable = "avx2,avx512f,avx512bw")]
-#[inline]
-unsafe fn unpack_q6_b(tile: &Q6AmxBlock, g: usize, dst: &mut BTile) {
-    let mask0f = _mm512_set1_epi8(0x0F);
-    let off32 = _mm512_set1_epi8(32);
-    let lo = tile.lo.as_ptr().add(g * 128);
-    let hi = tile.hi.as_ptr().add(g * 64);
-    for chunk in 0..2 {
-        let v = _mm512_loadu_si512(lo.add(chunk * 64).cast::<__m512i>());
-        let low = _mm512_and_si512(v, mask0f);
-        let high = _mm512_and_si512(_mm512_srli_epi16(v, 4), mask0f);
-        for part in 0..2 {
-            let row = chunk * 2 + part;
-            let nib = if part == 0 { low } else { high };
-            let h = hi.add(row * 16);
-            let m0 = core::ptr::read_unaligned(h.cast::<u64>());
-            let m1 = core::ptr::read_unaligned(h.add(8).cast::<u64>());
-            let bits = _mm512_or_si512(nib, _mm512_maskz_set1_epi8(m0 as __mmask64, 0x10));
-            let bits = _mm512_or_si512(bits, _mm512_maskz_set1_epi8(m1 as __mmask64, 0x20));
-            let val = _mm512_sub_epi8(bits, off32);
-            _mm512_storeu_si512(dst.0.as_mut_ptr().add(row * 64).cast::<__m512i>(), val);
-        }
-    }
-}
-
 #[inline]
 fn q4_nibble(raw: &[u8], col: usize) -> u8 {
     let c = col / 64;
@@ -354,13 +309,11 @@ pub fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, Str
                     }
                     for s in 0..8 {
                         let base = s * 32;
-                        for i in 0..4 {
-                            for j in 0..4 {
-                                let klo = base + i * 8 + j;
-                                let khi = klo + 4;
-                                let v = q4_nibble(raw, klo) | (q4_nibble(raw, khi) << 4);
-                                dst.qs[s * 256 + i * 64 + n * 4 + j] = v;
-                            }
+                        for kk in 0..32 {
+                            let v = q4_nibble(raw, base + kk);
+                            let k4 = kk / 4;
+                            let j = kk % 4;
+                            dst.qs[s * 512 + (k4 * 16 + n) * 4 + j] = v;
                         }
                     }
                 }
@@ -421,35 +374,15 @@ pub fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, Str
                     }
                 }
                 for s in 0..16 {
-                    for r in 0..4 {
-                        let chunk = r / 2;
-                        let high = (r % 2) == 1;
-                        let mut m0 = 0u64;
-                        let mut m1 = 0u64;
-                        for n in 0..16 {
-                            let row = rg * 32 + half * 16 + n;
-                            let raw = &data[(row * nb + b) * 210..][..210];
-                            let lo_base = s * 128 + chunk * 64 + n * 4;
-                            for j in 0..4 {
-                                let q = q6_value(raw, s * 16 + r * 4 + j);
-                                let b = &mut dst.lo[lo_base + j];
-                                if high {
-                                    *b = (*b & 0x0f) | ((q & 0x0f) << 4);
-                                } else {
-                                    *b = (*b & 0xf0) | (q & 0x0f);
-                                }
-                                let bit = 4 * n + j;
-                                if q & 0x10 != 0 {
-                                    m0 |= 1u64 << bit;
-                                }
-                                if q & 0x20 != 0 {
-                                    m1 |= 1u64 << bit;
-                                }
-                            }
+                    for n in 0..16 {
+                        let row = rg * 32 + half * 16 + n;
+                        let raw = &data[(row * nb + b) * 210..][..210];
+                        for kk in 0..16 {
+                            let v = (q6_value(raw, s * 16 + kk) as i32 - 32) as i8;
+                            let k4 = kk / 4;
+                            let j = kk % 4;
+                            dst.qs[s * 256 + (k4 * 16 + n) * 4 + j] = v as u8;
                         }
-                        let base = s * 64 + r * 16;
-                        dst.hi[base..base + 8].copy_from_slice(&m0.to_le_bytes());
-                        dst.hi[base + 8..base + 16].copy_from_slice(&m1.to_le_bytes());
                     }
                 }
             }
@@ -501,10 +434,6 @@ struct CPlane([i32; 16 * 16]);
 #[repr(C, align(64))]
 struct FPlane([[f32; 32]; 32]);
 
-/// 64-byte-aligned scratch B tile for AVX-512 unpack + `tileloadd`.
-#[repr(C, align(64))]
-struct BTile([i8; 512]);
-
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
 pub unsafe fn gemm_q4(
     packed: &[u8],
@@ -525,7 +454,6 @@ pub unsafe fn gemm_q4(
     let ap = a.as_ptr();
     let token_blocks = batch.div_ceil(16);
     let mut cplanes: [CPlane; 4] = core::array::from_fn(|_| CPlane([0; 256]));
-    let mut btile = BTile([0; 512]);
     let mut ac = FPlane([[0.0; 32]; 32]);
     for rg in 0..rows / 32 {
         let pair_base = rg * nb * 2;
@@ -565,10 +493,8 @@ pub unsafe fn gemm_q4(
                 }};
             }
             for g in 0..8 {
-                unpack_q4_b(b0, g, &mut btile);
-                load_b(0, btile.0.as_ptr().cast());
-                unpack_q4_b(b1, g, &mut btile);
-                load_b(1, btile.0.as_ptr().cast());
+                load_b(0, b0.qs.as_ptr().add(g * 512));
+                load_b(1, b1.qs.as_ptr().add(g * 512));
                 for tb in 0..token_blocks {
                     let aptr = ap.add(((tb * nb + b) * 8 + g) * 512);
                     if tb == 0 {
@@ -682,7 +608,6 @@ pub unsafe fn gemm_q6(
     let ap = a.as_ptr();
     let token_blocks = batch.div_ceil(16);
     let mut cplanes: [CPlane; 4] = core::array::from_fn(|_| CPlane([0; 256]));
-    let mut btile = BTile([0; 512]);
     let mut ac = FPlane([[0.0; 32]; 32]);
     for rg in 0..rows / 32 {
         let pair_base = rg * nb * 2;
@@ -722,10 +647,8 @@ pub unsafe fn gemm_q6(
                 }};
             }
             for g in 0..16 {
-                unpack_q6_b(b0, g, &mut btile);
-                load_b(0, btile.0.as_ptr().cast());
-                unpack_q6_b(b1, g, &mut btile);
-                load_b(1, btile.0.as_ptr().cast());
+                load_b(0, b0.qs.as_ptr().add(g * 256));
+                load_b(1, b1.qs.as_ptr().add(g * 256));
                 for tb in 0..token_blocks {
                     let aptr = ap.add(((tb * nb + b) * 16 + g) * 256);
                     if tb == 0 {
