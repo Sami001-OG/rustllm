@@ -3734,7 +3734,10 @@ mod tests {
                     let t = Instant::now();
                     for _ in 0..8 { unsafe { x86_tiles::q4(f4, &tiles, nb, rows, out.as_mut_ptr(), rows, &packed_data); } std::hint::black_box(&out); }
                     let tt = t.elapsed().as_secs_f64() / 8.0;
-                    eprintln!("Q4_K tile {label}: {:.3} ms", tt * 1e3);
+                    let mut out_ref = vec![0.0f32; rows * need];
+                    unsafe { x86_prefill::gemm_q4(f4, &q8[..16 * nb], nb, rows, 16, out_ref.as_mut_ptr(), rows); }
+                    let diff = out[..rows * 16].iter().zip(&out_ref[..rows * 16]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    eprintln!("Q4_K tile {label}: {:.3} ms maxdiff_ref={diff:e}", tt * 1e3);
                 }
             }
         }
