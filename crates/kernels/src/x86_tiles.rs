@@ -556,6 +556,52 @@ unsafe fn block4_avx2(x: &BlockQ4_K, y: &Tile8) -> __m256 {
     )
 }
 
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn block4_pair_avx2(x0: &BlockQ4_K, x1: &BlockQ4_K, y: &Tile8) -> (__m256, __m256) {
+    let zero = _mm256_setzero_si256();
+    let ones = _mm256_set1_epi16(1);
+    let (mut t0, mut t1) = (zero, zero);
+    let (mut n0, mut n1) = (zero, zero);
+    for c in 0..4 {
+        let (mut l0, mut l1, mut h0, mut h1) = (zero, zero, zero, zero);
+        for j in 0..8 {
+            let off = c * 32 + j * 4;
+            let a = _mm256_load_si256(y.qs[c * 16 + j].as_ptr().cast());
+            let b = _mm256_load_si256(y.qs[c * 16 + 8 + j].as_ptr().cast());
+            let q = x0.qs.as_ptr().add(off).cast::<i32>().read_unaligned();
+            l0 = _mm256_add_epi32(l0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi32(q & 0x0f0f0f0f), a), ones));
+            h0 = _mm256_add_epi32(h0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi32((q >> 4) & 0x0f0f0f0f), b), ones));
+            let q = x1.qs.as_ptr().add(off).cast::<i32>().read_unaligned();
+            l1 = _mm256_add_epi32(l1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi32(q & 0x0f0f0f0f), a), ones));
+            h1 = _mm256_add_epi32(h1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi32((q >> 4) & 0x0f0f0f0f), b), ones));
+        }
+        for i in 0..2 {
+            let s = 2 * c + i;
+            let sa = _mm_loadu_si128(y.sums[2 * s].as_ptr().cast());
+            let sb = _mm_loadu_si128(y.sums[2 * s + 1].as_ptr().cast());
+            let sum = _mm256_cvtepi16_epi32(_mm_add_epi16(sa, sb));
+            let (sc0, mn0) = get_scale_min_k4(s, &x0.scales);
+            let (sc1, mn1) = get_scale_min_k4(s, &x1.scales);
+            let (d0, d1) = if i == 0 { (l0, l1) } else { (h0, h1) };
+            t0 = _mm256_add_epi32(t0, _mm256_mullo_epi32(d0, _mm256_set1_epi32(sc0 as i32)));
+            t1 = _mm256_add_epi32(t1, _mm256_mullo_epi32(d1, _mm256_set1_epi32(sc1 as i32)));
+            n0 = _mm256_add_epi32(n0, _mm256_mullo_epi32(sum, _mm256_set1_epi32(mn0 as i32)));
+            n1 = _mm256_add_epi32(n1, _mm256_mullo_epi32(sum, _mm256_set1_epi32(mn1 as i32)));
+        }
+    }
+    let d = _mm256_load_ps(y.d.as_ptr());
+    let out0 = _mm256_sub_ps(
+        _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(f16_to_f32(x0.d))), _mm256_cvtepi32_ps(t0)),
+        _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(f16_to_f32(x0.dmin))), _mm256_cvtepi32_ps(n0)),
+    );
+    let out1 = _mm256_sub_ps(
+        _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(f16_to_f32(x1.d))), _mm256_cvtepi32_ps(t1)),
+        _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(f16_to_f32(x1.dmin))), _mm256_cvtepi32_ps(n1)),
+    );
+    (out0, out1)
+}
+
 #[target_feature(enable = "avx2")]
 pub unsafe fn q4_avx2(
     x: &[BlockQ4_K],
@@ -566,7 +612,29 @@ pub unsafe fn q4_avx2(
     stride: usize,
 ) -> usize {
     for (g, tile) in tiles.chunks_exact(nb).enumerate() {
-        for r in 0..rows {
+        let mut r = 0usize;
+        while r + 2 <= rows {
+            let mut s0 = _mm256_setzero_ps();
+            let mut s1 = _mm256_setzero_ps();
+            for b in 0..nb {
+                let (a, c) = block4_pair_avx2(
+                    x.get_unchecked(r * nb + b),
+                    x.get_unchecked((r + 1) * nb + b),
+                    tile.get_unchecked(b),
+                );
+                s0 = _mm256_add_ps(s0, a);
+                s1 = _mm256_add_ps(s1, c);
+            }
+            let v0: [f32; 8] = core::mem::transmute(s0);
+            let v1: [f32; 8] = core::mem::transmute(s1);
+            for t in 0..8 {
+                let o = out.add((g * 8 + t) * stride + r);
+                *o = v0[t];
+                *o.add(1) = v1[t];
+            }
+            r += 2;
+        }
+        while r < rows {
             let mut sum = _mm256_setzero_ps();
             for b in 0..nb {
                 sum = _mm256_add_ps(sum, block4_avx2(x.get_unchecked(r * nb + b), tile.get_unchecked(b)));
@@ -575,6 +643,7 @@ pub unsafe fn q4_avx2(
             for t in 0..8 {
                 *out.add((g * 8 + t) * stride + r) = values[t];
             }
+            r += 1;
         }
     }
     tiles.len() / nb * 8
@@ -621,6 +690,54 @@ unsafe fn block6_avx2(x: &BlockQ6_K, y: &Tile8) -> __m256 {
     _mm256_mul_ps(d, _mm256_cvtepi32_ps(total))
 }
 
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn block6_pair_avx2(x0: &BlockQ6_K, x1: &BlockQ6_K, y: &Tile8) -> (__m256, __m256) {
+    let zero = _mm256_setzero_si256();
+    let ones = _mm256_set1_epi16(1);
+    let m4 = _mm_set1_epi8(0x0f);
+    let m3 = _mm_set1_epi8(0x03);
+    let (mut t0, mut t1) = (zero, zero);
+    for s in 0..16usize {
+        let sum = _mm256_cvtepi16_epi32(_mm_loadu_si128(y.sums[s].as_ptr().cast()));
+        let neg = _mm256_sub_epi32(zero, _mm256_slli_epi32(sum, 5));
+        let (mut d0, mut d1) = (neg, neg);
+        macro_rules! decode_row {
+            ($x:expr) => {{
+                let x: &BlockQ6_K = $x;
+                let ql0 = _mm_loadu_si128(x.ql.as_ptr().add(s / 8 * 64 + s % 4 * 16).cast());
+                let qh0 = _mm_loadu_si128(x.qh.as_ptr().add(s / 8 * 32 + s % 2 * 16).cast());
+                let ql = if (s & 4) != 0 {
+                    _mm_and_si128(_mm_srli_epi16(ql0, 4), m4)
+                } else {
+                    _mm_and_si128(ql0, m4)
+                };
+                let shift = (s & 6) as i32;
+                let qh = if shift == 0 { qh0 } else { _mm_srl_epi16(qh0, _mm_cvtsi32_si128(shift)) };
+                let qbytes = _mm_or_si128(ql, _mm_slli_epi16(_mm_and_si128(qh, m3), 4));
+                let mut qarr = [0u8; 16];
+                _mm_storeu_si128(qarr.as_mut_ptr().cast(), qbytes);
+                qarr
+            }};
+        }
+        let qarr0 = decode_row!(x0);
+        let qarr1 = decode_row!(x1);
+        for j in 0..4usize {
+            let q0 = u32::from_ne_bytes(qarr0[j * 4..j * 4 + 4].try_into().unwrap());
+            let q1 = u32::from_ne_bytes(qarr1[j * 4..j * 4 + 4].try_into().unwrap());
+            let a = _mm256_load_si256(y.qs[s * 4 + j].as_ptr().cast());
+            d0 = _mm256_add_epi32(d0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi32(q0 as i32), a), ones));
+            d1 = _mm256_add_epi32(d1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi32(q1 as i32), a), ones));
+        }
+        t0 = _mm256_add_epi32(t0, _mm256_mullo_epi32(d0, _mm256_set1_epi32(x0.scales[s] as i32)));
+        t1 = _mm256_add_epi32(t1, _mm256_mullo_epi32(d1, _mm256_set1_epi32(x1.scales[s] as i32)));
+    }
+    let d = _mm256_load_ps(y.d.as_ptr());
+    let out0 = _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(f16_to_f32(x0.d))), _mm256_cvtepi32_ps(t0));
+    let out1 = _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(f16_to_f32(x1.d))), _mm256_cvtepi32_ps(t1));
+    (out0, out1)
+}
+
 #[target_feature(enable = "avx2")]
 pub unsafe fn q6_avx2(
     x: &[BlockQ6_K],
@@ -631,7 +748,29 @@ pub unsafe fn q6_avx2(
     stride: usize,
 ) -> usize {
     for (g, tile) in tiles.chunks_exact(nb).enumerate() {
-        for r in 0..rows {
+        let mut r = 0usize;
+        while r + 2 <= rows {
+            let mut s0 = _mm256_setzero_ps();
+            let mut s1 = _mm256_setzero_ps();
+            for b in 0..nb {
+                let (a, c) = block6_pair_avx2(
+                    x.get_unchecked(r * nb + b),
+                    x.get_unchecked((r + 1) * nb + b),
+                    tile.get_unchecked(b),
+                );
+                s0 = _mm256_add_ps(s0, a);
+                s1 = _mm256_add_ps(s1, c);
+            }
+            let v0: [f32; 8] = core::mem::transmute(s0);
+            let v1: [f32; 8] = core::mem::transmute(s1);
+            for t in 0..8 {
+                let o = out.add((g * 8 + t) * stride + r);
+                *o = v0[t];
+                *o.add(1) = v1[t];
+            }
+            r += 2;
+        }
+        while r < rows {
             let mut sum = _mm256_setzero_ps();
             for b in 0..nb {
                 sum = _mm256_add_ps(sum, block6_avx2(x.get_unchecked(r * nb + b), tile.get_unchecked(b)));
@@ -640,6 +779,7 @@ pub unsafe fn q6_avx2(
             for t in 0..8 {
                 *out.add((g * 8 + t) * stride + r) = values[t];
             }
+            r += 1;
         }
     }
     tiles.len() / nb * 8
