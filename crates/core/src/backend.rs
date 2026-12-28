@@ -263,16 +263,18 @@ impl Backend for CpuBackend {
         let attn_scale = 1.0f32 / (hd as f32).sqrt();
         let prefix_q8 = prefix_exact_q8_k && kv.dtype() == KvCacheDtype::Q8_0;
         let active_start = start_pos - (start_pos % crate::kv_cache::KV_K_GROUP);
-        for h in 0..n_kv {
-            kv.dequantize_head(
-                &self.ctx,
-                layer,
-                h,
-                total_len,
-                &mut attn_k[..total_len * hd],
-                &mut attn_v[..total_len * hd],
-            )?;
-            if prefix_q8 {
+        let head_stride = (attn_k.len() / 2).min(attn_v.len() / 2);
+        debug_assert!(head_stride >= total_len * hd);
+        if prefix_q8 {
+            for h in 0..n_kv {
+                kv.dequantize_head(
+                    &self.ctx,
+                    layer,
+                    h,
+                    total_len,
+                    &mut attn_k[..total_len * hd],
+                    &mut attn_v[..total_len * hd],
+                )?;
                 for t in 0..n_tokens {
                     let valid = start_pos + t + 1;
                     let _ = kv.dequantize_k_prefix_q8(
@@ -299,18 +301,48 @@ impl Backend for CpuBackend {
                         );
                     }
                 }
-            } else {
-                let max_tokens = start_pos + n_tokens;
-                let scores_per_head = scores.len() / cfg.n_head.max(1);
-                debug_assert!(scores_per_head >= max_tokens);
-                let k_ref: &[f32] = &attn_k[..total_len * hd];
-                let v_ref: &[f32] = &attn_v[..total_len * hd];
-                let q_ref: &[f32] = q;
-                let out_base = out.as_mut_ptr() as usize;
-                let scores_base = scores.as_mut_ptr() as usize;
-                let threads = self.ctx.threads();
-                self.ctx.parallel_for_limited(group, threads, |_, g| {
-                    let qh = h * group + g;
+            }
+        } else {
+            let max_tokens = start_pos + n_tokens;
+            let scores_per_head = scores.len() / cfg.n_head.max(1);
+            debug_assert!(scores_per_head >= max_tokens);
+            let q_ref: &[f32] = q;
+            let out_base = out.as_mut_ptr() as usize;
+            let scores_base = scores.as_mut_ptr() as usize;
+            let k_base = attn_k.as_ptr() as usize;
+            let v_base = attn_v.as_ptr() as usize;
+            let threads = self.ctx.threads();
+            let mut h0 = 0usize;
+            while h0 < n_kv {
+                let hcnt = (n_kv - h0).min(2);
+                for slot in 0..hcnt {
+                    let base = slot * head_stride;
+                    kv.dequantize_head(
+                        &self.ctx,
+                        layer,
+                        h0 + slot,
+                        total_len,
+                        &mut attn_k[base..base + total_len * hd],
+                        &mut attn_v[base..base + total_len * hd],
+                    )?;
+                }
+                let tasks = hcnt * group;
+                self.ctx.parallel_for_limited(tasks, threads, |_, task| {
+                    let slot = task / group;
+                    let g = task % group;
+                    let qh = (h0 + slot) * group + g;
+                    let k_ref = unsafe {
+                        core::slice::from_raw_parts(
+                            (k_base as *const f32).add(slot * head_stride),
+                            total_len * hd,
+                        )
+                    };
+                    let v_ref = unsafe {
+                        core::slice::from_raw_parts(
+                            (v_base as *const f32).add(slot * head_stride),
+                            total_len * hd,
+                        )
+                    };
                     for t in 0..n_tokens {
                         let valid = start_pos + t + 1;
                         let q_off = t * qd + qh * hd;
@@ -337,6 +369,7 @@ impl Backend for CpuBackend {
                         }
                     }
                 });
+                h0 += hcnt;
             }
         }
         Ok(())
