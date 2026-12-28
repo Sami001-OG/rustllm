@@ -293,6 +293,47 @@ pub unsafe fn q6(
 ) -> usize {
     for (g, tile) in tiles.chunks_exact(nb).enumerate() {
         let mut r = 0usize;
+        while r + 8 <= rows {
+            let zero = _mm512_setzero_ps();
+            let (mut a0, mut a1, mut a2, mut a3) = (zero, zero, zero, zero);
+            let (mut a4, mut a5, mut a6, mut a7) = (zero, zero, zero, zero);
+            for b in 0..nb {
+                let tb = tile.get_unchecked(b);
+                let xb = |i: usize| x.get_unchecked((r + i) * nb + b);
+                let (p0, p1) = block6_pair(xb(0), xb(1), tb);
+                let (p2, p3) = block6_pair(xb(2), xb(3), tb);
+                let (p4, p5) = block6_pair(xb(4), xb(5), tb);
+                let (p6, p7) = block6_pair(xb(6), xb(7), tb);
+                a0 = _mm512_add_ps(a0, p0);
+                a1 = _mm512_add_ps(a1, p1);
+                a2 = _mm512_add_ps(a2, p2);
+                a3 = _mm512_add_ps(a3, p3);
+                a4 = _mm512_add_ps(a4, p4);
+                a5 = _mm512_add_ps(a5, p5);
+                a6 = _mm512_add_ps(a6, p6);
+                a7 = _mm512_add_ps(a7, p7);
+            }
+            let v0: [f32; 16] = core::mem::transmute(a0);
+            let v1: [f32; 16] = core::mem::transmute(a1);
+            let v2: [f32; 16] = core::mem::transmute(a2);
+            let v3: [f32; 16] = core::mem::transmute(a3);
+            let v4: [f32; 16] = core::mem::transmute(a4);
+            let v5: [f32; 16] = core::mem::transmute(a5);
+            let v6: [f32; 16] = core::mem::transmute(a6);
+            let v7: [f32; 16] = core::mem::transmute(a7);
+            for t in 0..16 {
+                let o = out.add((g * 16 + t) * stride + r);
+                *o = v0[t];
+                *o.add(1) = v1[t];
+                *o.add(2) = v2[t];
+                *o.add(3) = v3[t];
+                *o.add(4) = v4[t];
+                *o.add(5) = v5[t];
+                *o.add(6) = v6[t];
+                *o.add(7) = v7[t];
+            }
+            r += 8;
+        }
         while r + 2 <= rows {
             let mut s0 = _mm512_setzero_ps();
             let mut s1 = _mm512_setzero_ps();
