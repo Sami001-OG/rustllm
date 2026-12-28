@@ -1057,7 +1057,6 @@ pub fn plan_model_with(
     sys: SystemMemory,
     gpu: Option<GpuMemoryInfo>,
 ) -> MemoryPlan {
-    let inv = build_inventory(cfg, gguf);
     let (sidecar_valid, sidecar_file_bytes) = {
         let pack_path = default_pack_path(path);
         let valid = try_map_pack_file(&pack_path, path, gguf)
@@ -1071,6 +1070,7 @@ pub fn plan_model_with(
         };
         (valid, bytes)
     };
+    let inv = build_inventory(cfg, gguf);
     plan_inventory(cfg, &inv, budget, sys, gpu, sidecar_valid, sidecar_file_bytes)
 }
 

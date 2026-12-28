@@ -291,6 +291,7 @@ impl Scratch {
         let nb0 = quant_cols.div_ceil(32).max(1);
         let nbk = quant_cols.div_ceil(256).max(1);
         let mut quant_bytes = nb0 * max_batch * core::mem::size_of::<rustllm_kernels::BlockQ8_0>()
+            + QuantScratch::tile_bytes(quant_cols, max_batch)
             + nbk * max_batch * core::mem::size_of::<rustllm_kernels::BlockQ8_K>()
             + quant_cols.max(1) * core::mem::size_of::<f32>();
         if cfg.n_expert > 0 {

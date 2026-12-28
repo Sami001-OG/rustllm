@@ -9,8 +9,11 @@ Silicon), and Android** on ARM64 and x86_64 CPUs — with optional CUDA, Metal,
 and Vulkan GPU backends. It reads GGUF v3 files directly from `memmap2`, runs
 hand-written NEON (`sdot` / `fmla`) and x86_64 AVX2/AVX-512 kernels with
 portable scalar fallbacks, optionally repacks decode weights into cache-optimal
-4-row interleaved blocks at load time (Q4_K/Q6_K/Q5_0 on AArch64; Q4_K with
-AVX2/AVX-512 kernels on x86_64), keeps all decode-time scratch in pre-allocated
+interleaved blocks at load time (4-row NEON blocks for Q4_K/Q6_K/Q5_0 on
+AArch64; 8-row x86 blocks for Q4_K/Q6_K on AVX2/FMA and AVX-512 VNNI hosts).
+x86_64 prefill uses eight-token AVX2 or sixteen-token AVX-512 tiled kernels
+with vectorized elementwise/attention fallbacks; portable offline sidecars
+remain supported. The engine keeps decode scratch in pre-allocated
 buffers, supports Mixture-of-Experts models with a pre-allocated hot-expert
 cache and background mmap expert prefetch, 1.58-bit ternary weights
 (TQ1_0/TQ2_0), lossless speculative decoding (draft-model and zero-RAM n-gram),
@@ -127,8 +130,9 @@ suite on an Apple Paravirtual device).
   Honest caveat: rustllm uses ~2.8× less peak RSS but was ~6–9× slower on
   decode in that pre-Phase-4-kernel benchmark; the newer raw AVX2/AVX-512F+BW
   MoE kernels await a native x86_64 benchmark rerun (`bench/results/olmoe_*`).
-- **Binary sizes (current size-optimized build / `v0.2.0` release):** local
-  AArch64 Android/Termux **743,200 bytes**; CI/release NDK Android arm64
+- **Binary sizes (Phase 11 / `v0.2.0` release):** local AArch64 Android/Termux
+  **754,216 bytes**; hosted Linux x86_64 default stripped CPU **910,848 bytes**
+  (Phase 11 runs, below both 1,000,000 and 960 KB targets); CI/release NDK Android arm64
   **752,184 bytes**; CI native Linux x86_64 glibc **840,440 bytes** (release
   after extra strip **840,432 bytes**); release Linux arm64 glibc **791,384
   bytes**; CI/release native Windows x86_64 **629,248 bytes**; CI/release
@@ -148,9 +152,10 @@ suite on an Apple Paravirtual device).
 
 ```
 crates/
-  kernels/    ARM64 NEON + scalar (+ x86_64 AVX2/AVX-512 Q4_K / TQ2_0) kernels,
-              GGML/TQ1_0/TQ2_0/Q2_K/Q3_K/IQ4_XS block layouts, cache-optimal
-              packed weight layouts, multiplication-free ternary GEMV/GEMM,
+  kernels/    ARM64 NEON + scalar (+ x86_64 AVX2/AVX-512 VNNI packed Q4_K/Q6_K,
+              tiled prefill and elementwise kernels), GGML/TQ1_0/TQ2_0/Q2_K/
+              Q3_K/IQ4_XS block layouts, cache-optimal packed weight layouts,
+              multiplication-free ternary GEMV/GEMM,
               spin-then-park thread pool
   core/       GGUF v3 zero-copy loader, tensor views, model config, load-time
               weight repacking, FP16/outlier-robust Q8_0 KV cache, scratch arena,
@@ -882,9 +887,10 @@ checks the byte count and SHA-256 before use. Start with 1.5B (0.99 GB);
 
 - **CPU:** [Run the GitHub workflow](https://github.com/Sami001-OG/rustllm/actions/workflows/large-model.yml)
   from **Run workflow** on `main`. Download the report artifact from the
-  completed run. See [1.5B, 3B and 7B results](bench/results/hosted_qwen/README.md).
-  The machine is shared, so compare paired samples within a
-  run rather than treating timings from different runners as equivalent.
+  completed run. See [Phase 10 1.5B, 3B and 7B baseline results](bench/results/hosted_qwen/README.md)
+  and [Phase 11 optimized results](bench/results/hosted_qwen_phase11/README.md).
+  The machine is shared and heterogeneous (AMX flags vary even within one CPU
+  model name), so compare paired samples within a run and hardware class.
 - **CUDA:** [Open the notebook in Colab](https://colab.research.google.com/github/Sami001-OG/rustllm/blob/main/bench/colab_cuda.ipynb).
   Select an NVIDIA GPU runtime and **Run all**. Free GPU availability varies.
   The default test pins one layer. The notebook checks synthetic parity,
@@ -905,6 +911,53 @@ python3 scripts/cloud_cuda.py --size 1.5B --layers 1 --repeat 3 --out cuda-repor
 Use a new output directory per run. The CLI comparison includes sampling
 and output, whereas the CPU matrix below times forward passes. CUDA testing
 compares rustllm with itself, not with llama.cpp's GPU backend.
+
+### Phase 11 — x86 packed and tiled kernels
+
+The x86_64 CPU path now includes:
+
+- **8-row packed Q4_K/Q6_K decode** (`kernels::x86_packed`, layout selected
+  automatically at load time on x86_64 AVX2/FMA hosts; AVX-512 VNNI kernels
+  when available and AVX2 fallbacks otherwise). Meta scales/mins are
+  pre-unpacked; batches are accumulated across super-blocks without per-block
+  horizontal reductions. Microbenchmarks in `kernel-bench.log` are bit-exact
+  to the scalar/raw references (`maxdiff=0`) on both EPYC 7763 AVX2-only and
+  VNNI Xeon/EPYC runners.
+- **16-token AVX-512 VNNI prefill tiles** (`x86_tiles`, Metadata-backed two-row
+  shared-tile Q4_K and two-row shared-tile Q6_K kernels) plus **8-token AVX2
+  prefill tiles** with shared activation loads for AVX2-only hosts.
+- **AVX-512/AVX2 elementwise kernels** (`x86_ops`: dot, weighted sum, RMSNorm,
+  SiLU/SwiGLU with accurate vector `exp`, softmax, residual add). Synthetic
+  accuracy test `x86_ops_accuracy` reports max relative exp error `1.7e-7`,
+  silu max abs `1.2e-7`, softmax `9.3e-10`, weighted sum `9.5e-7`, RMSNorm/dot
+  exact against scalar on the VNNI runner. Full-model Auto-vs-scalar logits
+  differ only by floating-point reordering (cosine 0.996–1.0; same top token),
+  while the eight-token greedy text is byte-identical to the scalar backend.
+- **Longer packed decode task chunks** (up to 2048 rows) for sequential
+  streaming, and an AVX2-only fallback for non-VNNI hosts.
+
+Results are preserved in
+[`bench/results/hosted_qwen_phase11/`](bench/results/hosted_qwen_phase11/README.md)
+with raw paired samples, metadata, tokenizer IDs, logits and smoke logs.
+Summary at four threads, six alternating pairs (median tokens/s; Δ is paired
+median rustllm − llama.cpp, 95% distribution-free CI):
+
+| Model / hardware class | Prefill Δ | Decode Δ | Outcome |
+|---|---:|---:|---|
+| Qwen2.5-1.5B, Intel Xeon 8370C (VNNI, no AMX) | 90.23 vs 77.48 (+13.23 [11.51, 14.42]) | 27.87 vs 24.02 (+3.74 [3.02, 3.99]) | **rustllm wins 6/6 both** |
+| Qwen2.5-1.5B, AMD EPYC 9V74 (VNNI) | 96.64 vs 94.74 (+1.66 [1.29, 3.14]) | 30.63 vs 34.72 (−4.08 [−7.31, −3.94]) | prefill wins 6/6; decode behind |
+| Qwen2.5-1.5B, AMD EPYC 9V45 (VNNI) | 151.61 vs 173.51 (−21.07) | 36.38 vs 39.85 (−3.51) | behind both |
+| Qwen2.5-1.5B, Intel Xeon 8573C (AMX) | 104.14 vs 182.48 (−78.38) | 25.55 vs 21.34 (+4.04 [3.81, 4.46]) | decode wins 6/6; AMX prefill ahead |
+| Qwen2.5-3B, Intel Xeon 8370C (VNNI, no AMX) | 44.49 vs 37.67 (+6.59 [6.24, 9.67]) | 14.06 vs 12.61 (+1.42 [1.02, 1.67]) | **rustllm wins 6/6 both** |
+| Qwen2.5-7B, AMD EPYC 7763 (AVX2 only) | 10.35 vs 13.07 (−2.70) | 5.50 vs 6.91 (−1.56) | AVX2 path behind ~20% |
+
+Honest scope: this is a measured hardware-specific win, not universal
+leadership. AMX-enabled Xeons let llama.cpp's `-DGGML_NATIVE=ON` build use AMX
+for prefill; AVX2-only EPYC remains ~20% behind. On non-AMX VNNI Xeon 8370C
+rustllm beats llama.cpp in both phases on 1.5B and 3B with all six pairs
+winning; on EPYC 9V74 prefill also wins. See the results README for full
+methodology, disclosures (rustllm prefill includes the final LM-head logits;
+llama-bench uses separate synthetic workloads) and limitations.
 
 ### Phase 9 — Paired CPU benchmark matrix
 

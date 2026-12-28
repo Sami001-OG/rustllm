@@ -28,7 +28,9 @@ fn planner_inspects_local_model_budgets() {
     assert_eq!(plan.planned_ctx, 512);
     assert_eq!(plan.kv_dtype, KvCacheDtype::F16);
     assert!(plan.model_tensor_bytes > 300 * 1024 * 1024);
-    assert!(plan.packed_tensors > 0);
+    if !rustllm_kernels::raw_k_vnni_available() {
+        assert!(plan.packed_tensors > 0);
+    }
     assert!(plan.kv_cache_bytes > 0);
     assert_eq!(plan.kv_bytes_per_token, plan.kv_cache_bytes / 512);
     // Tight explicit max-ram forces zero-copy or Q8_0 / context reduction.

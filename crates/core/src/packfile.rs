@@ -55,10 +55,7 @@ fn source_fingerprint(model_path: &Path) -> Result<(u64, u64), CoreError> {
     Ok((len, mtime))
 }
 
-/// Tensors eligible for packing: Q4_K, Q6_K, Q5_0, TQ1_0 and TQ2_0 on both
-/// AArch64 and x86_64. (Packed SIMD kernels run on AArch64 NEON and for Q4_K
-/// on x86_64 AVX2/AVX-512; remaining x86_64 types use scalar packed fallbacks
-/// until their AVX packed kernels land, documented in GAPS.md.)
+/// All tensors eligible for the portable offline sidecar.
 pub(crate) fn eligible_jobs(gguf: &GgufFile) -> Vec<(String, TensorType, usize, usize)> {
     let mut jobs = Vec::new();
     for view in gguf.tensors() {

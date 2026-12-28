@@ -126,7 +126,11 @@ fn sidecar_pack_file_maps_and_loads() {
     std::fs::write(&pack, bytes).unwrap();
     let model2 = Model::load_with_repack(&link, AlignmentPolicy::Gguf, RepackMode::Auto).unwrap();
     assert!(!model2.using_pack_sidecar());
-    assert!(model2.repacked_bytes() > 0);
+    if rustllm_kernels::raw_k_vnni_available() {
+        assert!(model2.repacked_bytes() < stats.packed_bytes);
+    } else {
+        assert_eq!(model2.repacked_bytes(), stats.packed_bytes);
+    }
     drop(model2);
     let _ = std::fs::remove_dir_all(&dir);
 }

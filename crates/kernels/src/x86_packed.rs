@@ -1,0 +1,570 @@
+//! Eight-row interleaved Q4_K / Q6_K layouts for AVX-512 VNNI decode.
+//!
+//! The packed byte count equals `packed_bytes_for(Q4_K/Q6_K, rows, cols)`
+//! when `rows` is a multiple of eight. Each output row occupies one of eight
+//! lanes; scale metadata is pre-unpacked and activation vectors are broadcast
+//! once per eight rows, eliminating horizontal reductions per block and row.
+
+#![cfg(target_arch = "x86_64")]
+
+use crate::quant::*;
+use bytemuck::{Pod, Zeroable};
+
+use core::arch::x86_64::*;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Q4Block {
+    pub qs: [u8; 1024],
+    pub meta: [u8; 160],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Q6Block {
+    pub ql: [u8; 1024],
+    pub qh: [u8; 512],
+    pub scales: [u8; 128],
+    pub d: [u16; 8],
+}
+
+unsafe impl Zeroable for Q4Block { fn zeroed() -> Self { unsafe { core::mem::zeroed() } } }
+unsafe impl Pod for Q4Block {}
+unsafe impl Zeroable for Q6Block { fn zeroed() -> Self { unsafe { core::mem::zeroed() } } }
+unsafe impl Pod for Q6Block {}
+
+const _: () = {
+    assert!(core::mem::size_of::<Q4Block>() == 1184);
+    assert!(core::mem::size_of::<Q6Block>() == 1680);
+};
+
+pub(crate) fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, String> {
+    if nrows == 0 || !nrows.is_multiple_of(8) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
+        return Err("x86 Q4_K packing needs non-zero rows multiple of 8 and cols multiple of 256".into());
+    }
+    let nb = ncols / QK_K;
+    let need = nrows.checked_mul(nb).and_then(|v| v.checked_mul(144)).ok_or("Q4_K size overflow")?;
+    if data.len() != need {
+        return Err(format!("Q4_K raw length {} != {need}", data.len()));
+    }
+    let blocks = nrows / 8 * nb;
+    let mut out: Vec<Q4Block> = Vec::new();
+    out.try_reserve_exact(blocks).map_err(|_| "Q4_K packed allocation failed".to_string())?;
+    out.resize(blocks, Q4Block::zeroed());
+    for g in 0..nrows / 8 {
+        for b in 0..nb {
+            let dst = &mut out[g * nb + b];
+            for r in 0..8 {
+                let raw = &data[((g * 8 + r) * nb + b) * 144..][..144];
+                dst.meta[r * 2..r * 2 + 2].copy_from_slice(&raw[0..2]);
+                dst.meta[16 + r * 2..16 + r * 2 + 2].copy_from_slice(&raw[2..4]);
+                let scales: &[u8; K_SCALE_SIZE] = raw[4..16].try_into().unwrap();
+                for s in 0..8 {
+                    let (sc, mn) = get_scale_min_k4(s, scales);
+                    let off = (s / 2) * 16 + (s % 2) * 8 + r;
+                    dst.meta[32 + off] = sc;
+                    dst.meta[96 + off] = mn;
+                }
+                for c in 0..4 {
+                    for j in 0..4 {
+                        let src = 16 + c * 32 + j * 8;
+                        let off = ((c * 4 + j) * 64) + r * 8;
+                        dst.qs[off..off + 8].copy_from_slice(&raw[src..src + 8]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(bytemuck::cast_slice(&out).to_vec())
+}
+
+pub(crate) fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, String> {
+    if nrows == 0 || !nrows.is_multiple_of(8) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
+        return Err("x86 Q6_K packing needs non-zero rows multiple of 8 and cols multiple of 256".into());
+    }
+    let nb = ncols / QK_K;
+    let need = nrows.checked_mul(nb).and_then(|v| v.checked_mul(210)).ok_or("Q6_K size overflow")?;
+    if data.len() != need {
+        return Err(format!("Q6_K raw length {} != {need}", data.len()));
+    }
+    let blocks = nrows / 8 * nb;
+    let mut out: Vec<Q6Block> = Vec::new();
+    out.try_reserve_exact(blocks).map_err(|_| "Q6_K packed allocation failed".to_string())?;
+    out.resize(blocks, Q6Block::zeroed());
+    for g in 0..nrows / 8 {
+        for b in 0..nb {
+            let dst = &mut out[g * nb + b];
+            for r in 0..8 {
+                let raw = &data[((g * 8 + r) * nb + b) * 210..][..210];
+                for chunk in 0..16 {
+                    let off = chunk * 64 + r * 8;
+                    dst.ql[off..off + 8].copy_from_slice(&raw[chunk * 8..chunk * 8 + 8]);
+                }
+                for chunk in 0..8 {
+                    let off = chunk * 64 + r * 8;
+                    dst.qh[off..off + 8].copy_from_slice(&raw[128 + chunk * 8..128 + chunk * 8 + 8]);
+                }
+                for s in 0..16 {
+                    dst.scales[s * 8 + r] = raw[192 + s] as u8;
+                }
+                dst.d[r] = u16::from_le_bytes([raw[208], raw[209]]);
+            }
+        }
+    }
+    Ok(bytemuck::cast_slice(&out).to_vec())
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+unsafe fn dup8(v: __m256) -> __m512 {
+    _mm512_permutexvar_ps(
+        _mm512_set_epi32(7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0),
+        _mm512_castps256_ps512(v),
+    )
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+unsafe fn dup8_i32(v: __m256i) -> __m512i {
+    _mm512_permutexvar_epi32(
+        _mm512_set_epi32(7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0),
+        _mm512_castsi256_si512(v),
+    )
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+unsafe fn swap_pairs(v: __m512i) -> __m512i {
+    _mm512_permutexvar_epi32(
+        _mm512_set_epi32(14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1),
+        v,
+    )
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+unsafe fn cvt8_half(p: *const u16) -> __m512 {
+    dup8(_mm256_cvtph_ps(_mm_loadu_si128(p as *const __m128i)))
+}
+
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+pub unsafe fn gemv_q4(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
+    let groups = out.len().div_ceil(8);
+    if groups == 0 || nb == 0 {
+        return;
+    }
+    let blocks: &[Q4Block] = bytemuck::cast_slice(data);
+    debug_assert!(blocks.len() >= groups * nb && y.len() >= nb);
+    let m4 = _mm512_set1_epi8(0x0f);
+    for g in 0..groups {
+        let mut fsum = _mm512_setzero_ps();
+        for b in 0..nb {
+            let blk = blocks.get_unchecked(g * nb + b);
+            let yb = y.get_unchecked(b);
+            let dy = yb.d;
+            let mut total = _mm512_setzero_si512();
+            let mut minsum = _mm256_setzero_si256();
+            for c in 0..4 {
+                let mut lo = _mm512_setzero_si512();
+                let mut hi = _mm512_setzero_si512();
+                let qbase = blk.qs.as_ptr().add(c * 256);
+                let ybase = yb.qs.as_ptr().add(c * 64);
+                for j in 0..4 {
+                    let q = _mm512_loadu_si512(qbase.add(j * 64) as *const __m512i);
+                    let wlo = _mm512_and_si512(q, m4);
+                    let whi = _mm512_and_si512(_mm512_srli_epi16(q, 4), m4);
+                    let ylo = _mm512_set1_epi64(ybase.add(j * 8).cast::<i64>().read_unaligned());
+                    let yhi = _mm512_set1_epi64(ybase.add(32 + j * 8).cast::<i64>().read_unaligned());
+                    lo = _mm512_dpbusd_epi32(lo, wlo, ylo);
+                    hi = _mm512_dpbusd_epi32(hi, whi, yhi);
+                }
+                let meta = blk.meta.as_ptr();
+                let sc_lo = dup8_i32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    meta.add(32 + c * 16) as *const __m128i,
+                )));
+                let sc_hi = dup8_i32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    meta.add(40 + c * 16) as *const __m128i,
+                )));
+                total = _mm512_add_epi32(total, _mm512_mullo_epi32(lo, sc_lo));
+                total = _mm512_add_epi32(total, _mm512_mullo_epi32(hi, sc_hi));
+                let mn_lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64(meta.add(96 + c * 16) as *const __m128i));
+                let mn_hi = _mm256_cvtepu8_epi32(_mm_loadl_epi64(meta.add(104 + c * 16) as *const __m128i));
+                let p0 = yb.bsums[4 * c] as i32 + yb.bsums[4 * c + 1] as i32;
+                let p1 = yb.bsums[4 * c + 2] as i32 + yb.bsums[4 * c + 3] as i32;
+                minsum = _mm256_add_epi32(minsum, _mm256_mullo_epi32(mn_lo, _mm256_set1_epi32(p0)));
+                minsum = _mm256_add_epi32(minsum, _mm256_mullo_epi32(mn_hi, _mm256_set1_epi32(p1)));
+            }
+            let folded = _mm512_add_epi32(total, swap_pairs(total));
+            let d = cvt8_half(blk.meta.as_ptr().cast::<u16>());
+            let dmin = cvt8_half(blk.meta.as_ptr().add(16).cast::<u16>());
+            let scale = _mm512_mul_ps(d, _mm512_set1_ps(dy));
+            let mscale = _mm512_mul_ps(dmin, _mm512_set1_ps(dy));
+            let sumf = _mm512_mul_ps(_mm512_cvtepi32_ps(folded), scale);
+            let minf = dup8(_mm256_cvtepi32_ps(minsum));
+            fsum = _mm512_add_ps(fsum, _mm512_sub_ps(sumf, _mm512_mul_ps(minf, mscale)));
+        }
+        let values: [f32; 16] = core::mem::transmute(fsum);
+        let base = g * 8;
+        let valid = (out.len() - base).min(8);
+        for r in 0..valid {
+            *out.get_unchecked_mut(base + r) = values[2 * r];
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+pub unsafe fn gemv_q6(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
+    let groups = out.len().div_ceil(8);
+    if groups == 0 || nb == 0 {
+        return;
+    }
+    let blocks: &[Q6Block] = bytemuck::cast_slice(data);
+    debug_assert!(blocks.len() >= groups * nb && y.len() >= nb);
+    let m4 = _mm512_set1_epi8(0x0f);
+    let m3 = _mm512_set1_epi8(0x03);
+    let zero = _mm512_setzero_si512();
+    for g in 0..groups {
+        let mut fsum = _mm512_setzero_ps();
+        for b in 0..nb {
+            let blk = blocks.get_unchecked(g * nb + b);
+            let yb = y.get_unchecked(b);
+            let mut total = zero;
+            macro_rules! chunk {
+                ($d0:ident, $d1:ident, $d2:ident, $d3:ident, $h:expr, $j:expr) => {{
+                    let qh = _mm512_loadu_si512(
+                        blk.qh.as_ptr().add(($h * 4 + $j) * 64) as *const __m512i,
+                    );
+                    let ql0 = _mm512_loadu_si512(
+                        blk.ql.as_ptr().add(($h * 8 + $j) * 64) as *const __m512i,
+                    );
+                    let ql1 = _mm512_loadu_si512(
+                        blk.ql.as_ptr().add(($h * 8 + 4 + $j) * 64) as *const __m512i,
+                    );
+                    let b0 = _mm512_slli_epi16(_mm512_and_si512(qh, m3), 4);
+                    let b2 = _mm512_slli_epi16(_mm512_and_si512(_mm512_srli_epi16(qh, 2), m3), 4);
+                    let b4 = _mm512_slli_epi16(_mm512_and_si512(_mm512_srli_epi16(qh, 4), m3), 4);
+                    let b6 = _mm512_slli_epi16(_mm512_and_si512(_mm512_srli_epi16(qh, 6), m3), 4);
+                    let q1 = _mm512_or_si512(_mm512_and_si512(ql0, m4), b0);
+                    let q3 = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(ql0, 4), m4), b4);
+                    let q2 = _mm512_or_si512(_mm512_and_si512(ql1, m4), b2);
+                    let q4 = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(ql1, 4), m4), b6);
+                    let yp = yb.qs.as_ptr().add($h * 128 + $j * 8);
+                    $d0 = _mm512_dpbusd_epi32($d0, q1, _mm512_set1_epi64(yp.cast::<i64>().read_unaligned()));
+                    $d1 = _mm512_dpbusd_epi32($d1, q2, _mm512_set1_epi64(yp.add(32).cast::<i64>().read_unaligned()));
+                    $d2 = _mm512_dpbusd_epi32($d2, q3, _mm512_set1_epi64(yp.add(64).cast::<i64>().read_unaligned()));
+                    $d3 = _mm512_dpbusd_epi32($d3, q4, _mm512_set1_epi64(yp.add(96).cast::<i64>().read_unaligned()));
+                }};
+            }
+            macro_rules! scale_add {
+                ($dot:expr, $s:expr) => {{
+                    let dot = _mm512_mask_sub_epi32(
+                        $dot,
+                        0x5555,
+                        $dot,
+                        _mm512_set1_epi32(32 * yb.bsums[$s] as i32),
+                    );
+                    let sc = dup8_i32(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                        blk.scales.as_ptr().add($s * 8) as *const __m128i,
+                    )));
+                    total = _mm512_add_epi32(total, _mm512_mullo_epi32(dot, sc));
+                }};
+            }
+            macro_rules! pair {
+                ($h:expr, $jp:expr) => {{
+                    let mut d0 = zero;
+                    let mut d1 = zero;
+                    let mut d2 = zero;
+                    let mut d3 = zero;
+                    chunk!(d0, d1, d2, d3, $h, $jp * 2);
+                    chunk!(d0, d1, d2, d3, $h, $jp * 2 + 1);
+                    scale_add!(d0, $h * 8 + $jp);
+                    scale_add!(d1, $h * 8 + 2 + $jp);
+                    scale_add!(d2, $h * 8 + 4 + $jp);
+                    scale_add!(d3, $h * 8 + 6 + $jp);
+                }};
+            }
+            pair!(0, 0);
+            pair!(0, 1);
+            pair!(1, 0);
+            pair!(1, 1);
+            let folded = _mm512_add_epi32(total, swap_pairs(total));
+            let d = cvt8_half(blk.d.as_ptr());
+            let scale = _mm512_mul_ps(d, _mm512_set1_ps(yb.d));
+            fsum = _mm512_add_ps(fsum, _mm512_mul_ps(_mm512_cvtepi32_ps(folded), scale));
+        }
+        let values: [f32; 16] = core::mem::transmute(fsum);
+        let base = g * 8;
+        let valid = (out.len() - base).min(8);
+        for r in 0..valid {
+            *out.get_unchecked_mut(base + r) = values[2 * r];
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dup4_idx() -> __m256i {
+    _mm256_set_epi32(3, 3, 2, 2, 1, 1, 0, 0)
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dup4_hi_idx() -> __m256i {
+    _mm256_set_epi32(7, 7, 6, 6, 5, 5, 4, 4)
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fold4_idx() -> __m256i {
+    _mm256_set_epi32(5, 5, 4, 4, 1, 1, 0, 0)
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn gemv_q4_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
+    let groups = out.len().div_ceil(8);
+    if groups == 0 || nb == 0 {
+        return;
+    }
+    let blocks: &[Q4Block] = bytemuck::cast_slice(data);
+    debug_assert!(blocks.len() >= groups * nb && y.len() >= nb);
+    let m4 = _mm256_set1_epi8(0x0f);
+    let ones = _mm256_set1_epi16(1);
+    let zero = _mm256_setzero_si256();
+    let idx_lo = dup4_idx();
+    let idx_hi = dup4_hi_idx();
+    let fold_idx = fold4_idx();
+    for g in 0..groups {
+        let mut fsum0 = _mm256_setzero_ps();
+        let mut fsum1 = _mm256_setzero_ps();
+        for b in 0..nb {
+            let blk = blocks.get_unchecked(g * nb + b);
+            let yb = y.get_unchecked(b);
+            let dy = _mm256_set1_ps(yb.d);
+            let meta = blk.meta.as_ptr();
+            // Affine mins for all eight rows.
+            let mut mn8 = zero;
+            for c in 0..4usize {
+                let mn_lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    meta.add(96 + c * 16) as *const __m128i,
+                ));
+                let mn_hi = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    meta.add(104 + c * 16) as *const __m128i,
+                ));
+                let p0 = yb.bsums[4 * c] as i32 + yb.bsums[4 * c + 1] as i32;
+                let p1 = yb.bsums[4 * c + 2] as i32 + yb.bsums[4 * c + 3] as i32;
+                mn8 = _mm256_add_epi32(mn8, _mm256_mullo_epi32(mn_lo, _mm256_set1_epi32(p0)));
+                mn8 = _mm256_add_epi32(mn8, _mm256_mullo_epi32(mn_hi, _mm256_set1_epi32(p1)));
+            }
+            let mnf = _mm256_cvtepi32_ps(mn8);
+            let d8 = _mm256_cvtph_ps(_mm_loadu_si128(meta.cast::<__m128i>()));
+            let dm8 = _mm256_cvtph_ps(_mm_loadu_si128(meta.add(16).cast::<__m128i>()));
+            let out_half = |half: usize, fsum: &mut __m256| {
+                let mut total = zero;
+                let row_off = half * 32;
+                for c in 0..4usize {
+                    let mut lo16 = zero;
+                    let mut hi16 = zero;
+                    for j in 0..4usize {
+                        let off = ((c * 4 + j) * 64) + row_off;
+                        let q = _mm256_loadu_si256(blk.qs.as_ptr().add(off) as *const __m256i);
+                        let wlo = _mm256_and_si256(q, m4);
+                        let whi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
+                        let ylo = _mm256_set1_epi64x(
+                            yb.qs.as_ptr().add(c * 64 + j * 8).cast::<i64>().read_unaligned(),
+                        );
+                        let yhi = _mm256_set1_epi64x(
+                            yb.qs.as_ptr().add(c * 64 + 32 + j * 8).cast::<i64>().read_unaligned(),
+                        );
+                        lo16 = _mm256_add_epi16(lo16, _mm256_maddubs_epi16(wlo, ylo));
+                        hi16 = _mm256_add_epi16(hi16, _mm256_maddubs_epi16(whi, yhi));
+                    }
+                    let lo = _mm256_madd_epi16(lo16, ones);
+                    let hi = _mm256_madd_epi16(hi16, ones);
+                    let idx = if half == 0 { idx_lo } else { idx_hi };
+                    let sc_lo = _mm256_permutevar8x32_epi32(
+                        _mm256_cvtepu8_epi32(_mm_loadl_epi64(meta.add(32 + c * 16) as *const __m128i)),
+                        idx,
+                    );
+                    let sc_hi = _mm256_permutevar8x32_epi32(
+                        _mm256_cvtepu8_epi32(_mm_loadl_epi64(meta.add(40 + c * 16) as *const __m128i)),
+                        idx,
+                    );
+                    total = _mm256_add_epi32(total, _mm256_mullo_epi32(lo, sc_lo));
+                    total = _mm256_add_epi32(total, _mm256_mullo_epi32(hi, sc_hi));
+                }
+                let idx = if half == 0 { idx_lo } else { idx_hi };
+                let folded = _mm256_permutevar8x32_epi32(
+                    _mm256_hadd_epi32(total, total),
+                    fold_idx,
+                );
+                let d = _mm256_permutevar8x32_ps(d8, idx);
+                let dm = _mm256_permutevar8x32_ps(dm8, idx);
+                let mn = _mm256_permutevar8x32_ps(mnf, idx);
+                let scale = _mm256_mul_ps(d, dy);
+                let dmin = _mm256_mul_ps(dm, dy);
+                let sumf = _mm256_mul_ps(_mm256_cvtepi32_ps(folded), scale);
+                let minf = _mm256_mul_ps(mn, dmin);
+                *fsum = _mm256_add_ps(*fsum, _mm256_sub_ps(sumf, minf));
+            };
+            out_half(0, &mut fsum0);
+            out_half(1, &mut fsum1);
+        }
+        let v0: [f32; 8] = core::mem::transmute(fsum0);
+        let v1: [f32; 8] = core::mem::transmute(fsum1);
+        let base = g * 8;
+        let valid = (out.len() - base).min(8);
+        for r in 0..valid {
+            *out.get_unchecked_mut(base + r) = if r < 4 { v0[2 * r] } else { v1[2 * (r - 4)] };
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn gemv_q6_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
+    let groups = out.len().div_ceil(8);
+    if groups == 0 || nb == 0 {
+        return;
+    }
+    let blocks: &[Q6Block] = bytemuck::cast_slice(data);
+    debug_assert!(blocks.len() >= groups * nb && y.len() >= nb);
+    let m4 = _mm256_set1_epi8(0x0f);
+    let m3 = _mm256_set1_epi8(0x03);
+    let ones = _mm256_set1_epi16(1);
+    let zero = _mm256_setzero_si256();
+    let idx_lo = dup4_idx();
+    let idx_hi = dup4_hi_idx();
+    let fold_idx = fold4_idx();
+    for g in 0..groups {
+        let mut fsum0 = _mm256_setzero_ps();
+        let mut fsum1 = _mm256_setzero_ps();
+        for b in 0..nb {
+            let blk = blocks.get_unchecked(g * nb + b);
+            let yb = y.get_unchecked(b);
+            let dy = _mm256_set1_ps(yb.d);
+            let d8 = _mm256_cvtph_ps(_mm_loadu_si128(blk.d.as_ptr().cast::<__m128i>()));
+            macro_rules! do_half {
+                ($rowoff:expr, $idx:expr, $fsum:ident) => {{
+                    let rowoff: usize = $rowoff;
+                    let idx = $idx;
+                    let mut total = zero;
+                    let mut bias = zero;
+                    for h in 0..2usize {
+                        for jp in 0..2usize {
+                            let mut p0 = zero;
+                            let mut p1 = zero;
+                            let mut p2 = zero;
+                            let mut p3 = zero;
+                            for hh in 0..2usize {
+                                let j = jp * 2 + hh;
+                                let qh = _mm256_loadu_si256(
+                                    blk.qh.as_ptr().add((h * 4 + j) * 64 + rowoff).cast(),
+                                );
+                                let ql0 = _mm256_loadu_si256(
+                                    blk.ql.as_ptr().add((h * 8 + j) * 64 + rowoff).cast(),
+                                );
+                                let ql1 = _mm256_loadu_si256(
+                                    blk.ql.as_ptr().add((h * 8 + 4 + j) * 64 + rowoff).cast(),
+                                );
+                                let b0 = _mm256_slli_epi16(_mm256_and_si256(qh, m3), 4);
+                                let b2 = _mm256_slli_epi16(
+                                    _mm256_and_si256(_mm256_srli_epi16(qh, 2), m3),
+                                    4,
+                                );
+                                let b4 = _mm256_slli_epi16(
+                                    _mm256_and_si256(_mm256_srli_epi16(qh, 4), m3),
+                                    4,
+                                );
+                                let b6 = _mm256_slli_epi16(
+                                    _mm256_and_si256(_mm256_srli_epi16(qh, 6), m3),
+                                    4,
+                                );
+                                let q1 = _mm256_or_si256(_mm256_and_si256(ql0, m4), b0);
+                                let q3 = _mm256_or_si256(
+                                    _mm256_and_si256(_mm256_srli_epi16(ql0, 4), m4),
+                                    b4,
+                                );
+                                let q2 = _mm256_or_si256(_mm256_and_si256(ql1, m4), b2);
+                                let q4 = _mm256_or_si256(
+                                    _mm256_and_si256(_mm256_srli_epi16(ql1, 4), m4),
+                                    b6,
+                                );
+                                let yp = yb.qs.as_ptr().add(h * 128 + j * 8);
+                                p0 = _mm256_add_epi16(
+                                    p0,
+                                    _mm256_maddubs_epi16(
+                                        q1,
+                                        _mm256_set1_epi64x(yp.cast::<i64>().read_unaligned()),
+                                    ),
+                                );
+                                p1 = _mm256_add_epi16(
+                                    p1,
+                                    _mm256_maddubs_epi16(
+                                        q2,
+                                        _mm256_set1_epi64x(yp.add(32).cast::<i64>().read_unaligned()),
+                                    ),
+                                );
+                                p2 = _mm256_add_epi16(
+                                    p2,
+                                    _mm256_maddubs_epi16(
+                                        q3,
+                                        _mm256_set1_epi64x(yp.add(64).cast::<i64>().read_unaligned()),
+                                    ),
+                                );
+                                p3 = _mm256_add_epi16(
+                                    p3,
+                                    _mm256_maddubs_epi16(
+                                        q4,
+                                        _mm256_set1_epi64x(yp.add(96).cast::<i64>().read_unaligned()),
+                                    ),
+                                );
+                            }
+                            macro_rules! apply {
+                                ($p:expr, $s:expr) => {{
+                                    let s: usize = $s;
+                                    let d = _mm256_madd_epi16($p, ones);
+                                    let sc = _mm256_permutevar8x32_epi32(
+                                        _mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                                            blk.scales.as_ptr().add(s * 8).cast(),
+                                        )),
+                                        idx,
+                                    );
+                                    total = _mm256_add_epi32(total, _mm256_mullo_epi32(d, sc));
+                                    bias = _mm256_add_epi32(
+                                        bias,
+                                        _mm256_mullo_epi32(
+                                            sc,
+                                            _mm256_set1_epi32(32 * yb.bsums[s] as i32),
+                                        ),
+                                    );
+                                }};
+                            }
+                            apply!(p0, h * 8 + jp);
+                            apply!(p1, h * 8 + 2 + jp);
+                            apply!(p2, h * 8 + 4 + jp);
+                            apply!(p3, h * 8 + 6 + jp);
+                        }
+                    }
+                    let folded = _mm256_sub_epi32(
+                        _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(total, total), fold_idx),
+                        bias,
+                    );
+                    let d = _mm256_permutevar8x32_ps(d8, idx);
+                    let scale = _mm256_mul_ps(d, dy);
+                    $fsum = _mm256_add_ps(
+                        $fsum,
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(folded), scale),
+                    );
+                }};
+            }
+            do_half!(0, idx_lo, fsum0);
+            do_half!(32, idx_hi, fsum1);
+        }
+        let v0: [f32; 8] = core::mem::transmute(fsum0);
+        let v1: [f32; 8] = core::mem::transmute(fsum1);
+        let base = g * 8;
+        let valid = (out.len() - base).min(8);
+        for r in 0..valid {
+            *out.get_unchecked_mut(base + r) = if r < 4 { v0[2 * r] } else { v1[2 * (r - 4)] };
+        }
+    }
+}
