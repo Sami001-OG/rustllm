@@ -313,6 +313,12 @@ unsafe fn dup4_hi_idx() -> __m256i {
     _mm256_set_epi32(7, 7, 6, 6, 5, 5, 4, 4)
 }
 
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fold4_idx() -> __m256i {
+    _mm256_set_epi32(5, 5, 4, 4, 1, 1, 0, 0)
+}
+
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn gemv_q4_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
     let groups = out.len().div_ceil(8);
@@ -326,6 +332,7 @@ pub unsafe fn gemv_q4_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f
     let zero = _mm256_setzero_si256();
     let idx_lo = dup4_idx();
     let idx_hi = dup4_hi_idx();
+    let fold_idx = fold4_idx();
     for g in 0..groups {
         let mut fsum0 = _mm256_setzero_ps();
         let mut fsum1 = _mm256_setzero_ps();
@@ -388,7 +395,7 @@ pub unsafe fn gemv_q4_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f
                 let idx = if half == 0 { idx_lo } else { idx_hi };
                 let folded = _mm256_permutevar8x32_epi32(
                     _mm256_hadd_epi32(total, total),
-                    idx,
+                    fold_idx,
                 );
                 let d = _mm256_permutevar8x32_ps(d8, idx);
                 let dm = _mm256_permutevar8x32_ps(dm8, idx);
