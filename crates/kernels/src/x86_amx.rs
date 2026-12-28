@@ -190,6 +190,9 @@ unsafe fn ensure_tiles(q4: bool) {
         tc.colsb[t] = 64;
     }
     let p = &tc as *const TileConfig;
+    if std::env::var_os("RUSTLLM_AMX_DEBUG").is_some() {
+        eprintln!("AMX ensure_tiles q4={q4} kb={kb} rows={:?} colsb={:?}", tc.rows, tc.colsb);
+    }
     asm!("ldtilecfg ({})", in(reg) p, options(nostack, readonly, att_syntax));
     CFG_STATE.with(|s| s.set(want));
 }

@@ -126,6 +126,7 @@ jobs:
         shell: bash
         env:
           THREADS: ${{ inputs.threads }}
+          RUSTLLM_AMX_DEBUG: "1"
         run: |
           set -euo pipefail
           ./target/release/rustllm inspect -m models/test.gguf > logs/rustllm-inspect.log 2>&1

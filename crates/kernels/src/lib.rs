@@ -4263,6 +4263,9 @@ mod tests {
             eprintln!("AMX unavailable; skipping AMX parity test");
             return;
         }
+        eprintln!("AMX parity test: available");
+        let dbg = std::env::var_os("RUSTLLM_AMX_DEBUG").is_some();
+        if dbg { eprintln!("AMX parity test: cpuid ok"); }
         let cols = 512usize;
         let rows = 64usize;
         let nb = cols / QK_K;
@@ -4287,7 +4290,9 @@ mod tests {
                 x86_amx::pack_q6(&data, rows, cols).unwrap()
             };
             unsafe { x86_amx::stage_a(ty, &q8, nb, batch, &mut abytes[..astage]) };
+            if dbg { eprintln!("AMX parity test: packed+staged {name}"); }
             let mut out = vec![0.0f32; batch * rows];
+            if dbg { eprintln!("AMX parity test: calling gemm {name}"); }
             unsafe {
                 if ty == TensorType::Q4_K {
                     x86_amx::gemm_q4(packed.as_bytes(), &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
@@ -4295,6 +4300,7 @@ mod tests {
                     x86_amx::gemm_q6(packed.as_bytes(), &abytes[..astage], &q8, nb, batch, rows, out.as_mut_ptr(), rows);
                 }
             }
+            if dbg { eprintln!("AMX parity test: gemm done {name}"); }
             let rb = ty.row_bytes(cols).unwrap();
             let mut maxdiff = 0.0f32;
             for t in 0..batch {
