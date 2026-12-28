@@ -4396,6 +4396,60 @@ mod tests {
             }
             let tp = t.elapsed().as_secs_f64() / 3.0;
             eprintln!("{ty:?} STREAM {big_rows}x{cols} ({:.1} MB): 1t {:.1} GB/s, 4t {:.1} GB/s", bytes as f64 / 1e6, bytes as f64 / ts / 1e9, bytes as f64 / tp / 1e9);
+            if !q4 {
+                // 256-bit maddubs path on the same packed layout.
+                let mut outa = vec![0.0f32; big_rows];
+                let t = Instant::now();
+                for _ in 0..3 {
+                    unsafe { x86_packed::gemv_q6_avx2(&packed_data, nb, &q8[..nb], &mut outa); }
+                    std::hint::black_box(&outa);
+                }
+                let ta = t.elapsed().as_secs_f64() / 3.0;
+                let t = Instant::now();
+                for _ in 0..3 {
+                    std::thread::scope(|scope| {
+                        for (i, chunk) in outa.chunks_mut(rp).enumerate() {
+                            let start = i * (rp / 8) * nb * block;
+                            let end = start + (rp / 8) * nb * block;
+                            let pslice = &packed_data[start..end];
+                            let yref = &q8[..nb];
+                            scope.spawn(move || unsafe {
+                                x86_packed::gemv_q6_avx2(pslice, nb, yref, chunk);
+                            });
+                        }
+                    });
+                }
+                let ta4 = t.elapsed().as_secs_f64() / 3.0;
+                let da = out.iter().zip(&outa).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                eprintln!("Q6_K AVX2-256 STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {da:e}", bytes as f64 / ta / 1e9, bytes as f64 / ta4 / 1e9);
+                // 16-row expanded-byte VNNI layout.
+                let packed16 = x86_packed::pack_q6_16(&data, big_rows, cols).unwrap();
+                let block16 = core::mem::size_of::<x86_packed::Q6Block16>();
+                let mut out16 = vec![0.0f32; big_rows];
+                let t = Instant::now();
+                for _ in 0..3 {
+                    unsafe { x86_packed::gemv_q6_16(&packed16, nb, &q8[..nb], &mut out16); }
+                    std::hint::black_box(&out16);
+                }
+                let ta = t.elapsed().as_secs_f64() / 3.0;
+                let t = Instant::now();
+                for _ in 0..3 {
+                    std::thread::scope(|scope| {
+                        for (i, chunk) in out16.chunks_mut(rp).enumerate() {
+                            let start = i * (rp / 16) * nb * block16;
+                            let end = start + (rp / 16) * nb * block16;
+                            let pslice = &packed16[start..end];
+                            let yref = &q8[..nb];
+                            scope.spawn(move || unsafe {
+                                x86_packed::gemv_q6_16(pslice, nb, yref, chunk);
+                            });
+                        }
+                    });
+                }
+                let ta4 = t.elapsed().as_secs_f64() / 3.0;
+                let d16 = out.iter().zip(&out16).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                eprintln!("Q6_K EXPANDED16 STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {d16:e}", bytes as f64 / ta / 1e9, bytes as f64 / ta4 / 1e9);
+            }
         }
     }
 

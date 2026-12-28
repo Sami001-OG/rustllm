@@ -38,6 +38,25 @@ const _: () = {
     assert!(core::mem::size_of::<Q6Block>() == 1680);
 };
 
+/// Experimental 16-row expanded Q6_K block for 512-bit VNNI decode.
+#[cfg(test)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Q6Block16 {
+    pub qs: [u8; 4096],
+    pub scales: [u8; 256],
+    pub d: [u16; 16],
+}
+#[cfg(test)]
+unsafe impl Zeroable for Q6Block16 { fn zeroed() -> Self { unsafe { core::mem::zeroed() } } }
+#[cfg(test)]
+unsafe impl Pod for Q6Block16 {}
+
+#[cfg(test)]
+const _: () = {
+    assert!(core::mem::size_of::<Q6Block16>() == 4384);
+};
+
 pub(crate) fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, String> {
     if nrows == 0 || !nrows.is_multiple_of(8) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err("x86 Q4_K packing needs non-zero rows multiple of 8 and cols multiple of 256".into());
@@ -566,5 +585,107 @@ pub unsafe fn gemv_q6_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f
         for r in 0..valid {
             *out.get_unchecked_mut(base + r) = if r < 4 { v0[2 * r] } else { v1[2 * (r - 4)] };
         }
+    }
+}
+
+
+#[cfg(test)]
+#[inline]
+fn q6u(raw: &[u8], col: usize) -> u8 {
+    let ql = &raw[0..128];
+    let qh = &raw[128..192];
+    let h = col / 128;
+    let l = col % 128;
+    if l < 32 {
+        (ql[h * 64 + l] & 0x0f) | ((qh[h * 32 + l] & 3) << 4)
+    } else if l < 64 {
+        let idx = l - 32;
+        (ql[h * 64 + 32 + idx] & 0x0f) | (((qh[h * 32 + idx] >> 2) & 3) << 4)
+    } else if l < 96 {
+        let idx = l - 64;
+        (ql[h * 64 + idx] >> 4) | (((qh[h * 32 + idx] >> 4) & 3) << 4)
+    } else {
+        let idx = l - 96;
+        (ql[h * 64 + 32 + idx] >> 4) | (((qh[h * 32 + idx] >> 6) & 3) << 4)
+    }
+}
+
+/// Pack Q6_K into 16-row expanded-byte blocks (rows must be multiple of 16).
+#[cfg(test)]
+pub(crate) fn pack_q6_16(data: &[u8], nrows: usize, ncols: usize) -> Result<Vec<u8>, String> {
+    if nrows == 0 || !nrows.is_multiple_of(16) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
+        return Err("x86 Q6_K16 packing needs non-zero rows multiple of 16 and cols multiple of 256".into());
+    }
+    let nb = ncols / QK_K;
+    let need = nrows.checked_mul(nb).and_then(|v| v.checked_mul(210)).ok_or("Q6_K size overflow")?;
+    if data.len() != need {
+        return Err(format!("Q6_K raw length {} != {need}", data.len()));
+    }
+    let blocks = nrows / 16 * nb;
+    let mut out: Vec<Q6Block16> = Vec::new();
+    out.try_reserve_exact(blocks).map_err(|_| "Q6_K packed allocation failed".to_string())?;
+    out.resize(blocks, Q6Block16::zeroed());
+    for g in 0..nrows / 16 {
+        for b in 0..nb {
+            let dst = &mut out[g * nb + b];
+            for r in 0..16 {
+                let raw = &data[((g * 16 + r) * nb + b) * 210..][..210];
+                dst.d[r] = u16::from_le_bytes([raw[208], raw[209]]);
+                for s in 0..16 {
+                    dst.scales[s * 16 + r] = raw[192 + s];
+                }
+            }
+            // Pack 4-K chunks contiguous: qs[g*256 + c*64 + r*4 + j].
+            for s in 0..16 {
+                for c in 0..4 {
+                    for r in 0..16 {
+                        let raw = &data[((g * 16 + r) * nb + b) * 210..][..210];
+                        for j in 0..4 {
+                            dst.qs[s * 256 + c * 64 + r * 4 + j] = q6u(raw, s * 16 + c * 4 + j);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(bytemuck::cast_slice(&out).to_vec())
+}
+
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+#[cfg(test)]
+pub unsafe fn gemv_q6_16(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
+    let groups = out.len() / 16;
+    if groups == 0 || nb == 0 {
+        return;
+    }
+    let blocks: &[Q6Block16] = bytemuck::cast_slice(data);
+    debug_assert!(blocks.len() >= groups * nb && y.len() >= nb);
+    for g in 0..groups {
+        let mut fsum = _mm512_setzero_ps();
+        for b in 0..nb {
+            let blk = blocks.get_unchecked(g * nb + b);
+            let yb = y.get_unchecked(b);
+            let mut total = _mm512_setzero_si512();
+            for s in 0..16 {
+                let qbase = blk.qs.as_ptr().add(s * 256);
+                let ybase = yb.qs.as_ptr().add(s * 16);
+                let mut acc = _mm512_setzero_si512();
+                for c in 0..4 {
+                    let q = _mm512_loadu_si512(qbase.add(c * 64).cast::<__m512i>());
+                    let yv = _mm512_set1_epi32(ybase.add(c * 4).cast::<i32>().read_unaligned());
+                    acc = _mm512_dpbusd_epi32(acc, q, yv);
+                }
+                let bs = 32 * yb.bsums[s] as i32;
+                acc = _mm512_sub_epi32(acc, _mm512_set1_epi32(bs));
+                let sc = _mm512_cvtepi8_epi32(_mm_loadu_si128(blk.scales.as_ptr().add(s * 16).cast()));
+                total = _mm512_add_epi32(total, _mm512_mullo_epi32(acc, sc));
+            }
+            let dv = _mm512_mul_ps(
+                _mm512_cvtph_ps(_mm256_loadu_si256(blk.d.as_ptr().cast())),
+                _mm512_set1_ps(yb.d),
+            );
+            fsum = _mm512_fmadd_ps(_mm512_cvtepi32_ps(total), dv, fsum);
+        }
+        _mm512_storeu_ps(out.as_mut_ptr().add(g * 16), fsum);
     }
 }
