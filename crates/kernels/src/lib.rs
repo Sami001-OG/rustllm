@@ -4670,6 +4670,32 @@ mod tests {
                 let tb4 = t.elapsed().as_secs_f64() / 3.0;
                 let dv2 = out.iter().zip(&outv2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                 eprintln!("Q6_K VNNI256V2 STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {dv2:e}", bytes as f64 / tb1 / 1e9, bytes as f64 / tb4 / 1e9);
+                let packed_amd = x86_packed::pack_q6_amd(&data, big_rows, cols).unwrap();
+                let block_amd = core::mem::size_of::<x86_packed::Q6BlockAmd>();
+                let mut outa2 = vec![0.0f32; big_rows];
+                let t = Instant::now();
+                for _ in 0..3 {
+                    unsafe { x86_packed::gemv_q6_vnni256_amd(&packed_amd, nb, &q8[..nb], &mut outa2); }
+                    std::hint::black_box(&outa2);
+                }
+                let tc1 = t.elapsed().as_secs_f64() / 3.0;
+                let t = Instant::now();
+                for _ in 0..3 {
+                    std::thread::scope(|scope| {
+                        for (i, chunk) in outa2.chunks_mut(rp).enumerate() {
+                            let start = i * (rp / 8) * nb * block_amd;
+                            let end = start + (rp / 8) * nb * block_amd;
+                            let pslice = &packed_amd[start..end];
+                            let yref = &q8[..nb];
+                            scope.spawn(move || unsafe {
+                                x86_packed::gemv_q6_vnni256_amd(pslice, nb, yref, chunk);
+                            });
+                        }
+                    });
+                }
+                let tc4 = t.elapsed().as_secs_f64() / 3.0;
+                let dca = out.iter().zip(&outa2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                eprintln!("Q6_K VNNI256AMD STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {dca:e}", bytes as f64 / tc1 / 1e9, bytes as f64 / tc4 / 1e9);
             }
         }
     }

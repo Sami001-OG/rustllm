@@ -1108,3 +1108,211 @@ pub unsafe fn gemv_q6_vnni256_v2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &
         }
     }
 }
+
+
+/// Compact 32-byte aligned Q6_K block for the AMD 256-bit VNNI decode
+/// kernel: scales and block scales are stored in lane order
+/// `[r0, r1, r4, r5, r2, r3, r6, r7]`, so a single `vpshufd` turns one
+/// sign-extended metadata vector into either the low or high four-row
+/// scale vector.
+#[cfg(test)]
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub(crate) struct Q6BlockAmd {
+    pub ql: [u8; 1024],
+    pub qh: [u8; 512],
+    pub scales: [u8; 128],
+    pub d: [u16; 8],
+    pub pad: [u8; 16],
+}
+#[cfg(test)]
+unsafe impl Zeroable for Q6BlockAmd { fn zeroed() -> Self { unsafe { core::mem::zeroed() } } }
+#[cfg(test)]
+unsafe impl Pod for Q6BlockAmd {}
+#[cfg(test)]
+const _: () = { assert!(core::mem::size_of::<Q6BlockAmd>() == 1696); };
+
+#[cfg(test)]
+pub(crate) fn pack_q6_amd(data: &[u8], nrows: usize, ncols: usize) -> Result<X86Packed, String> {
+    if nrows == 0 || !nrows.is_multiple_of(8) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
+        return Err("x86 Q6_K packing needs non-zero rows multiple of 8 and cols multiple of 256".into());
+    }
+    let nb = ncols / QK_K;
+    let need = nrows.checked_mul(nb).and_then(|v| v.checked_mul(210)).ok_or("Q6_K size overflow")?;
+    if data.len() != need {
+        return Err(format!("Q6_K raw length {} != {need}", data.len()));
+    }
+    let blocks = nrows / 8 * nb;
+    let chunks = (blocks * core::mem::size_of::<Q6BlockAmd>()).div_ceil(64);
+    let mut storage: Vec<AlignedChunk> = Vec::new();
+    storage.try_reserve_exact(chunks).map_err(|_| "Q6_K packed allocation failed".to_string())?;
+    hugepage_hint_raw(storage.as_ptr().cast(), chunks * core::mem::size_of::<AlignedChunk>());
+    storage.resize(chunks, AlignedChunk::zeroed());
+    let out: &mut [Q6BlockAmd] = unsafe {
+        core::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<Q6BlockAmd>(), blocks)
+    };
+    const ORDER: [usize; 8] = [0, 1, 4, 5, 2, 3, 6, 7];
+    for g in 0..nrows / 8 {
+        for b in 0..nb {
+            let dst = &mut out[g * nb + b];
+            let mut scales = [[0u8; 16]; 8];
+            let mut d = [0u16; 8];
+            for r in 0..8 {
+                let raw = &data[((g * 8 + r) * nb + b) * 210..][..210];
+                for chunk in 0..16 {
+                    let off = chunk * 64 + r * 8;
+                    dst.ql[off..off + 8].copy_from_slice(&raw[chunk * 8..chunk * 8 + 8]);
+                }
+                for chunk in 0..8 {
+                    let off = chunk * 64 + r * 8;
+                    dst.qh[off..off + 8].copy_from_slice(&raw[128 + chunk * 8..128 + chunk * 8 + 8]);
+                }
+                for s in 0..16 {
+                    scales[r][s] = raw[192 + s] as u8;
+                }
+                d[r] = u16::from_le_bytes([raw[208], raw[209]]);
+            }
+            for (lane, &r) in ORDER.iter().enumerate() {
+                for s in 0..16 {
+                    dst.scales[s * 8 + lane] = scales[r][s];
+                }
+                dst.d[lane] = d[r];
+            }
+        }
+    }
+    let bytes = blocks * core::mem::size_of::<Q6BlockAmd>();
+    Ok(X86Packed { chunks: storage, bytes })
+}
+
+/// Compact Q6_K decode kernel for AMD Zen 4/5 256-bit VNNI: 1696-byte
+/// blocks, reordered scale metadata, single-instruction scale shuffles.
+#[cfg(test)]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
+pub unsafe fn gemv_q6_vnni256_amd(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
+    let groups = out.len().div_ceil(8);
+    if groups == 0 || nb == 0 {
+        return;
+    }
+    if nb > 128 {
+        gemv_q6(data, nb, y, out);
+        return;
+    }
+    let blocks: &[Q6BlockAmd] = bytemuck::cast_slice(data);
+    debug_assert!(blocks.len() >= groups * nb && y.len() >= nb);
+    let m4 = _mm256_set1_epi8(0x0f);
+    let m3 = _mm256_set1_epi8(0x03);
+    let c30 = _mm256_set1_epi8(0x30);
+    let swap_idx = _mm256_set_epi32(6, 7, 4, 5, 2, 3, 0, 1);
+    let mut corr_buf = core::mem::MaybeUninit::<[u64; 128 * 16]>::uninit();
+    let corr_ptr = corr_buf.as_mut_ptr() as *mut u64;
+    for (b, yb) in y.iter().enumerate().take(nb) {
+        for s in 0..16 {
+            *corr_ptr.add(b * 16 + s) = (32 * yb.bsums[s] as i32 as u32) as u64;
+        }
+    }
+    for g in 0..groups {
+        let mut fsum0 = _mm256_setzero_ps();
+        let mut fsum1 = _mm256_setzero_ps();
+        for b in 0..nb {
+            let blk = blocks.get_unchecked(g * nb + b);
+            let yb = y.get_unchecked(b);
+            macro_rules! do_half {
+                ($rowoff:expr, $imm:expr, $fsum:ident) => {{
+                    let rowoff: usize = $rowoff;
+                    let mut total = _mm256_setzero_si256();
+                    for h in 0..2usize {
+                        for jp in 0..2usize {
+                            let z = _mm256_setzero_si256();
+                            let (mut d0, mut d1, mut d2, mut d3) = (z, z, z, z);
+                            for hh in 0..2usize {
+                                let j = jp * 2 + hh;
+                                let qh = _mm256_loadu_si256(
+                                    blk.qh.as_ptr().add((h * 4 + j) * 64 + rowoff).cast(),
+                                );
+                                let ql0 = _mm256_loadu_si256(
+                                    blk.ql.as_ptr().add((h * 8 + j) * 64 + rowoff).cast(),
+                                );
+                                let ql1 = _mm256_loadu_si256(
+                                    blk.ql.as_ptr().add((h * 8 + 4 + j) * 64 + rowoff).cast(),
+                                );
+                                let b0 = _mm256_slli_epi16(_mm256_and_si256(qh, m3), 4);
+                                let b2 = _mm256_and_si256(_mm256_slli_epi16(qh, 2), c30);
+                                let b4 = _mm256_and_si256(qh, c30);
+                                let b6 = _mm256_and_si256(_mm256_srli_epi16(qh, 2), c30);
+                                let q1 = _mm256_ternarylogic_epi32::<0xEA>(ql0, m4, b0);
+                                let q2 = _mm256_ternarylogic_epi32::<0xEA>(ql1, m4, b2);
+                                let q3 = _mm256_ternarylogic_epi32::<0xEA>(
+                                    _mm256_srli_epi16(ql0, 4),
+                                    m4,
+                                    b4,
+                                );
+                                let q4 = _mm256_ternarylogic_epi32::<0xEA>(
+                                    _mm256_srli_epi16(ql1, 4),
+                                    m4,
+                                    b6,
+                                );
+                                let yp = yb.qs.as_ptr().add(h * 128 + j * 8);
+                                d0 = _mm256_dpbusd_epi32(
+                                    d0,
+                                    q1,
+                                    _mm256_set1_epi64x(yp.cast::<i64>().read_unaligned()),
+                                );
+                                d1 = _mm256_dpbusd_epi32(
+                                    d1,
+                                    q2,
+                                    _mm256_set1_epi64x(yp.add(32).cast::<i64>().read_unaligned()),
+                                );
+                                d2 = _mm256_dpbusd_epi32(
+                                    d2,
+                                    q3,
+                                    _mm256_set1_epi64x(yp.add(64).cast::<i64>().read_unaligned()),
+                                );
+                                d3 = _mm256_dpbusd_epi32(
+                                    d3,
+                                    q4,
+                                    _mm256_set1_epi64x(yp.add(96).cast::<i64>().read_unaligned()),
+                                );
+                            }
+                            macro_rules! apply {
+                                ($d:expr, $s:expr) => {{
+                                    let s: usize = $s;
+                                    let corr = _mm256_set1_epi64x(*corr_ptr.add(b * 16 + s) as i64);
+                                    let dc = _mm256_sub_epi32($d, corr);
+                                    let sc = _mm256_shuffle_epi32::<$imm>(_mm256_cvtepi8_epi32(
+                                        _mm_loadl_epi64(blk.scales.as_ptr().add(s * 8).cast()),
+                                    ));
+                                    total = _mm256_add_epi32(total, _mm256_mullo_epi32(dc, sc));
+                                }};
+                            }
+                            apply!(d0, h * 8 + jp);
+                            apply!(d1, h * 8 + 2 + jp);
+                            apply!(d2, h * 8 + 4 + jp);
+                            apply!(d3, h * 8 + 6 + jp);
+                        }
+                    }
+                    let folded = _mm256_add_epi32(
+                        total,
+                        _mm256_permutevar8x32_epi32(total, swap_idx),
+                    );
+                    let dy = _mm256_set1_ps(yb.d);
+                    let d8 = _mm256_cvtph_ps(_mm_loadu_si128(blk.d.as_ptr().cast::<__m128i>()));
+                    let d = _mm256_shuffle_ps::<$imm>(d8, d8);
+                    let scale = _mm256_mul_ps(d, dy);
+                    $fsum = _mm256_add_ps(
+                        $fsum,
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(folded), scale),
+                    );
+                }};
+            }
+            do_half!(0, 0x50, fsum0);
+            do_half!(32, 0xFA, fsum1);
+        }
+        let v0: [f32; 8] = core::mem::transmute(fsum0);
+        let v1: [f32; 8] = core::mem::transmute(fsum1);
+        let base = g * 8;
+        let valid = (out.len() - base).min(8);
+        for r in 0..valid {
+            *out.get_unchecked_mut(base + r) = if r < 4 { v0[2 * r] } else { v1[2 * (r - 4)] };
+        }
+    }
+}
