@@ -2129,8 +2129,7 @@ fn matmul_multi_impl(
     let threads = choose_threads(work_units, max_threads);
     // Larger chunks amortize per-task dispatch overhead; wide big.LITTLE
     // pools use smaller chunks so slow efficiency cores do not become tail
-    // stragglers. Multi-token prefill uses small row chunks because each row
-    // is reused across the whole batch.
+    // stragglers.
     let max_chunk = if batch > 1 {
         8
     } else if threads <= 2 {
@@ -2138,6 +2137,20 @@ fn matmul_multi_impl(
     } else {
         16
     };
+    #[cfg(target_arch = "x86_64")]
+    let x86_tile_prefill = batch > 1
+        && !packed_per_token_batch
+        && ctx.backend() != KernelBackend::Scalar
+        && nbk > 0
+        && ((batch >= 16
+            && raw_k_vnni_available()
+            && scratch.tiles.len() >= (batch / 16) * nbk)
+            || (batch >= 8
+                && !raw_k_vnni_available()
+                && x86::avx2_fma_available()
+                && scratch.tiles8.len() >= (batch / 8) * nbk));
+    #[cfg(not(target_arch = "x86_64"))]
+    let x86_tile_prefill = false;
 
     // Build the static task -> (weight, row range) map on the stack.
     let mut task_starts = [0usize; MAX_MULTI_WEIGHTS + 1];
@@ -2189,6 +2202,16 @@ fn matmul_multi_impl(
         if amx_active {
             chunk = chunk.max(32);
             chunk = chunk.div_ceil(32) * 32;
+        } else if x86_packed {
+            let max_tasks = rows.div_ceil(limit.max(8)).max(1);
+            let tasks = max_tasks.div_ceil(threads.max(1)).saturating_mul(threads.max(1));
+            chunk = rows.div_ceil(tasks).max(8);
+            chunk = chunk.div_ceil(8) * 8;
+        } else if x86_tile_prefill {
+            let max_tasks = rows.div_ceil(4096).max(1);
+            let tasks = max_tasks.div_ceil(threads.max(1)).saturating_mul(threads.max(1));
+            chunk = rows.div_ceil(tasks).max(8);
+            chunk = chunk.div_ceil(8) * 8;
         } else if weights[w].packed.is_some() || weights[w].x86_packed.is_some() {
             // Packed blocks group rows: keep task starts aligned so each task
             // maps directly to whole packed row groups.
