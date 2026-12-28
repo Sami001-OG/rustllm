@@ -4177,6 +4177,42 @@ mod tests {
                 eprintln!("Q4_K tile AVX2 B16: {:.3} ms", tp * 1e3);
             }
         }
+        let big_rows = 65536usize;
+        for ty in [TensorType::Q4_K, TensorType::Q6_K] {
+            let q4 = ty == TensorType::Q4_K;
+            let mut data = Vec::new();
+            for _ in 0..big_rows {
+                data.extend_from_slice(&build_row(ty, cols, &mut rng).0);
+            }
+            let bytes = big_rows * ty.row_bytes(cols).unwrap();
+            let packed_data = if q4 { x86_packed::pack_q4(&data, big_rows, cols).unwrap() } else { x86_packed::pack_q6(&data, big_rows, cols).unwrap() };
+            let block = if q4 { core::mem::size_of::<x86_packed::Q4Block>() } else { core::mem::size_of::<x86_packed::Q6Block>() };
+            let mut out = vec![0.0f32; big_rows];
+            let t = Instant::now();
+            for _ in 0..3 {
+                unsafe { if q4 { x86_packed::gemv_q4(&packed_data, nb, &q8[..nb], &mut out) } else { x86_packed::gemv_q6(&packed_data, nb, &q8[..nb], &mut out) } }
+                std::hint::black_box(&out);
+            }
+            let ts = t.elapsed().as_secs_f64() / 3.0;
+            let threads = 4usize;
+            let rp = big_rows / threads;
+            let t = Instant::now();
+            for _ in 0..3 {
+                std::thread::scope(|scope| {
+                    for (i, chunk) in out.chunks_mut(rp).enumerate() {
+                        let start = i * (rp / 8) * nb * block;
+                        let end = start + (rp / 8) * nb * block;
+                        let pslice = &packed_data[start..end];
+                        let yref = &q8[..nb];
+                        scope.spawn(move || unsafe {
+                            if q4 { x86_packed::gemv_q4(pslice, nb, yref, chunk) } else { x86_packed::gemv_q6(pslice, nb, yref, chunk) }
+                        });
+                    }
+                });
+            }
+            let tp = t.elapsed().as_secs_f64() / 3.0;
+            eprintln!("{ty:?} STREAM {big_rows}x{cols} ({:.1} MB): 1t {:.1} GB/s, 4t {:.1} GB/s", bytes as f64 / 1e6, bytes as f64 / ts / 1e9, bytes as f64 / tp / 1e9);
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -4266,6 +4302,36 @@ mod tests {
         eprintln!("AMX parity test: available");
         let dbg = std::env::var_os("RUSTLLM_AMX_DEBUG").is_some();
         if dbg { eprintln!("AMX parity test: cpuid ok"); }
+        // Controlled all-ones Q4_K block diagnostic.
+        {
+            let nb = 2usize;
+            let rows = 64usize;
+            let batch = 21usize;
+            let mut data = vec![0u8; rows * nb * 144];
+            for row in 0..rows {
+                for b in 0..nb {
+                    let blk = &mut data[(row * nb + b) * 144..(row * nb + b + 1) * 144];
+                    blk[0] = 0x00; blk[1] = 0x3c;
+                    let scales = [1u8,1,1,1,0,0,0,0,1,1,1,1];
+                    blk[4..16].copy_from_slice(&scales);
+                    blk[16..144].fill(0x11);
+                }
+            }
+            let mut y = vec![BlockQ8_K::default(); batch * nb];
+            for t in 0..batch * nb {
+                y[t].d = 1.0;
+                y[t].qs = [1; QK_K];
+                y[t].bsums = [16; QK_K / 16];
+            }
+            let packed = x86_amx::pack_q4(&data, rows, 512).unwrap();
+            let astage = x86_amx::staged_a_bytes(batch, 512);
+            let mut abuf = zeroed_vec::<x86_amx::AmxBytes>(astage.div_ceil(64), "test A").unwrap();
+            let abytes: &mut [u8] = bytemuck::cast_slice_mut(&mut abuf);
+            unsafe { x86_amx::stage_a(TensorType::Q4_K, &y, nb, batch, &mut abytes[..astage]) };
+            let mut out = vec![0.0f32; batch * rows];
+            unsafe { x86_amx::gemm_q4(packed.as_bytes(), &abytes[..astage], &y, nb, batch, rows, out.as_mut_ptr(), rows) };
+            eprintln!("AMX diag ones t0r0={} t0r1={} t1r0={} t0r16={} (expect 512)", out[0], out[1], out[rows], out[16]);
+        }
         let cols = 512usize;
         let rows = 64usize;
         let nb = cols / QK_K;
