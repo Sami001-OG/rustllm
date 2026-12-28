@@ -62,10 +62,12 @@ pub fn pack_tensor_x86(
     ncols: usize,
 ) -> Result<Option<Vec<u8>>, String> {
     #[cfg(target_arch = "x86_64")]
-    if raw_k_vnni_available() && nrows.is_multiple_of(8) {
+    if x86::avx2_fma_available() && nrows.is_multiple_of(8) {
         match ty {
             TensorType::Q4_K => return x86_packed::pack_q4(data, nrows, ncols).map(Some),
-            TensorType::Q6_K => return x86_packed::pack_q6(data, nrows, ncols).map(Some),
+            TensorType::Q6_K if raw_k_vnni_available() => {
+                return x86_packed::pack_q6(data, nrows, ncols).map(Some)
+            }
             _ => {}
         }
     }
@@ -1946,15 +1948,26 @@ fn matmul_multi_impl(
                             let y = unsafe {
                                 q8_k_all.get_unchecked(t * q8_k_tok..(t + 1) * q8_k_tok)
                             };
-                            unsafe {
+                            let handled = unsafe {
                                 match ty {
-                                    TensorType::Q4_K => {
+                                    TensorType::Q4_K if raw_k_vnni_available() => {
                                         x86_packed::gemv_q4(slice, nbk, y, dst);
+                                        true
                                     }
-                                    TensorType::Q6_K => {
+                                    TensorType::Q4_K if x86::avx2_fma_available() => {
+                                        x86_packed::gemv_q4_avx2(slice, nbk, y, dst);
+                                        true
+                                    }
+                                    TensorType::Q6_K if raw_k_vnni_available() => {
                                         x86_packed::gemv_q6(slice, nbk, y, dst);
+                                        true
                                     }
-                                    _ => {}
+                                    _ => false,
+                                }
+                            };
+                            if !handled {
+                                for v in dst.iter_mut() {
+                                    *v = f32::NAN;
                                 }
                             }
                             if let Some(b) = mw.bias {
@@ -3684,10 +3697,6 @@ mod tests {
     #[ignore]
     fn benchmark_vnni_kernels() {
         use std::time::Instant;
-        if !raw_k_vnni_available() {
-            eprintln!("VNNI unavailable; skipping kernel benchmark");
-            return;
-        }
         let cols = 1536usize;
         let nb = cols / QK_K;
         let rows = 3072usize;
@@ -3697,6 +3706,35 @@ mod tests {
         for t in 0..21 {
             let xt: Vec<f32> = x.iter().map(|v| v * (1.0 + 0.013 * t as f32)).collect();
             scalar::quantize_row_q8_k(&xt, &mut q8[t * nb..(t + 1) * nb]);
+        }
+        if !raw_k_vnni_available() {
+            if !x86::avx2_fma_available() {
+                eprintln!("no AVX-512 VNNI or AVX2; skipping kernel benchmark");
+                return;
+            }
+            let mut data = Vec::new();
+            for _ in 0..rows {
+                data.extend_from_slice(&build_row(TensorType::Q4_K, cols, &mut rng).0);
+            }
+            let bytes = rows * TensorType::Q4_K.row_bytes(cols).unwrap();
+            let packed_data = x86_packed::pack_q4(&data, rows, cols).unwrap();
+            let mut out = vec![0.0f32; rows];
+            let t = Instant::now();
+            for _ in 0..16 {
+                unsafe { x86_packed::gemv_q4_avx2(&packed_data, nb, &q8[..nb], &mut out); }
+                std::hint::black_box(&out);
+            }
+            let tp = t.elapsed().as_secs_f64() / 16.0;
+            let rb = TensorType::Q4_K.row_bytes(cols).unwrap();
+            let mut maxdiff = 0.0f32;
+            for r in 0..rows {
+                let row_blocks: &[BlockQ4_K] = bytemuck::cast_slice(&data[r * rb..(r + 1) * rb]);
+                let refv = scalar::dot_q4_k_q8_k(row_blocks, &q8[..nb]);
+                maxdiff = maxdiff.max((out[r] - refv).abs());
+            }
+            eprintln!("Q4_K AVX2 packed8 GEMV {rows}x{cols}: {:.3} ms ({:.1} GB/s), maxdiff={maxdiff:e}", tp * 1e3, bytes as f64 / tp / 1e9);
+            assert!(maxdiff < 1e-3);
+            return;
         }
         for ty in [TensorType::Q4_K, TensorType::Q6_K] {
             let mut data = Vec::new();

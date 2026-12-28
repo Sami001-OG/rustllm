@@ -300,3 +300,114 @@ pub unsafe fn gemv_q6(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) 
         }
     }
 }
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dup4_idx() -> __m256i {
+    _mm256_set_epi32(3, 3, 2, 2, 1, 1, 0, 0)
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dup4_hi_idx() -> __m256i {
+    _mm256_set_epi32(7, 7, 6, 6, 5, 5, 4, 4)
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn gemv_q4_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
+    let groups = out.len().div_ceil(8);
+    if groups == 0 || nb == 0 {
+        return;
+    }
+    let blocks: &[Q4Block] = bytemuck::cast_slice(data);
+    debug_assert!(blocks.len() >= groups * nb && y.len() >= nb);
+    let m4 = _mm256_set1_epi8(0x0f);
+    let ones = _mm256_set1_epi16(1);
+    let zero = _mm256_setzero_si256();
+    let idx_lo = dup4_idx();
+    let idx_hi = dup4_hi_idx();
+    for g in 0..groups {
+        let mut fsum0 = _mm256_setzero_ps();
+        let mut fsum1 = _mm256_setzero_ps();
+        for b in 0..nb {
+            let blk = blocks.get_unchecked(g * nb + b);
+            let yb = y.get_unchecked(b);
+            let dy = _mm256_set1_ps(yb.d);
+            let meta = blk.meta.as_ptr();
+            // Affine mins for all eight rows.
+            let mut mn8 = zero;
+            for c in 0..4usize {
+                let mn_lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    meta.add(96 + c * 16) as *const __m128i,
+                ));
+                let mn_hi = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    meta.add(104 + c * 16) as *const __m128i,
+                ));
+                let p0 = yb.bsums[4 * c] as i32 + yb.bsums[4 * c + 1] as i32;
+                let p1 = yb.bsums[4 * c + 2] as i32 + yb.bsums[4 * c + 3] as i32;
+                mn8 = _mm256_add_epi32(mn8, _mm256_mullo_epi32(mn_lo, _mm256_set1_epi32(p0)));
+                mn8 = _mm256_add_epi32(mn8, _mm256_mullo_epi32(mn_hi, _mm256_set1_epi32(p1)));
+            }
+            let mnf = _mm256_cvtepi32_ps(mn8);
+            let d8 = _mm256_cvtph_ps(_mm_loadu_si128(meta.cast::<__m128i>()));
+            let dm8 = _mm256_cvtph_ps(_mm_loadu_si128(meta.add(16).cast::<__m128i>()));
+            let out_half = |half: usize, fsum: &mut __m256| {
+                let mut total = zero;
+                let row_off = half * 32;
+                for c in 0..4usize {
+                    let mut lo = zero;
+                    let mut hi = zero;
+                    for j in 0..4usize {
+                        let off = ((c * 4 + j) * 64) + row_off;
+                        let q = _mm256_loadu_si256(blk.qs.as_ptr().add(off) as *const __m256i);
+                        let wlo = _mm256_and_si256(q, m4);
+                        let whi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
+                        let ylo = _mm256_set1_epi64x(
+                            yb.qs.as_ptr().add(c * 64 + j * 8).cast::<i64>().read_unaligned(),
+                        );
+                        let yhi = _mm256_set1_epi64x(
+                            yb.qs.as_ptr().add(c * 64 + 32 + j * 8).cast::<i64>().read_unaligned(),
+                        );
+                        let plo = _mm256_madd_epi16(_mm256_maddubs_epi16(wlo, ylo), ones);
+                        let phi = _mm256_madd_epi16(_mm256_maddubs_epi16(whi, yhi), ones);
+                        lo = _mm256_add_epi32(lo, plo);
+                        hi = _mm256_add_epi32(hi, phi);
+                    }
+                    let idx = if half == 0 { idx_lo } else { idx_hi };
+                    let sc_lo = _mm256_permutevar8x32_epi32(
+                        _mm256_cvtepu8_epi32(_mm_loadl_epi64(meta.add(32 + c * 16) as *const __m128i)),
+                        idx,
+                    );
+                    let sc_hi = _mm256_permutevar8x32_epi32(
+                        _mm256_cvtepu8_epi32(_mm_loadl_epi64(meta.add(40 + c * 16) as *const __m128i)),
+                        idx,
+                    );
+                    total = _mm256_add_epi32(total, _mm256_mullo_epi32(lo, sc_lo));
+                    total = _mm256_add_epi32(total, _mm256_mullo_epi32(hi, sc_hi));
+                }
+                let idx = if half == 0 { idx_lo } else { idx_hi };
+                let folded = _mm256_permutevar8x32_epi32(
+                    _mm256_hadd_epi32(total, total),
+                    idx,
+                );
+                let d = _mm256_permutevar8x32_ps(d8, idx);
+                let dm = _mm256_permutevar8x32_ps(dm8, idx);
+                let mn = _mm256_permutevar8x32_ps(mnf, idx);
+                let scale = _mm256_mul_ps(d, dy);
+                let dmin = _mm256_mul_ps(dm, dy);
+                let sumf = _mm256_mul_ps(_mm256_cvtepi32_ps(folded), scale);
+                let minf = _mm256_mul_ps(mn, dmin);
+                *fsum = _mm256_add_ps(*fsum, _mm256_sub_ps(sumf, minf));
+            };
+            out_half(0, &mut fsum0);
+            out_half(1, &mut fsum1);
+        }
+        let v0: [f32; 8] = core::mem::transmute(fsum0);
+        let v1: [f32; 8] = core::mem::transmute(fsum1);
+        let base = g * 8;
+        let valid = (out.len() - base).min(8);
+        for r in 0..valid {
+            *out.get_unchecked_mut(base + r) = if r < 4 { v0[2 * r] } else { v1[2 * (r - 4)] };
+        }
+    }
+}
