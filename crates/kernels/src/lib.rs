@@ -2279,7 +2279,11 @@ fn matmul_multi_impl(
                                         true
                                     }
                                     TensorType::Q6_K if raw_k_vnni_available() => {
-                                        x86_packed::gemv_q6(slice, nbk, y, dst);
+                                        if x86::prefer_vnni256_q6() {
+                                            x86_packed::gemv_q6_vnni256(slice, nbk, y, dst);
+                                        } else {
+                                            x86_packed::gemv_q6(slice, nbk, y, dst);
+                                        }
                                         true
                                     }
                                     TensorType::Q6_K if x86::avx2_fma_available() => {

@@ -25,6 +25,30 @@ pub fn avx512_vnni_available() -> bool {
         && is_x86_feature_detected!("avx512vnni")
 }
 
+/// AMD Zen 4 / Zen 5 cores execute 512-bit integer VNNI as two 256-bit
+/// halves; the compact Q6_K decode kernel is substantially faster with
+/// native 256-bit `vpdpbusd` on those parts.
+pub fn prefer_vnni256_q6() -> bool {
+    if !(avx512_vnni_available()
+        && is_x86_feature_detected!("avx512vl")
+        && is_x86_feature_detected!("avx2"))
+    {
+        return false;
+    }
+    let leaf0 = unsafe { core::arch::x86_64::__cpuid(0) };
+    let amd = leaf0.ebx == 0x6874_7541
+        && leaf0.edx == 0x6974_6e65
+        && leaf0.ecx == 0x444d_4163;
+    if !amd {
+        return false;
+    }
+    let leaf1 = unsafe { core::arch::x86_64::__cpuid(1) };
+    let base_family = (leaf1.eax >> 8) & 0xf;
+    let ext_family = (leaf1.eax >> 20) & 0xff;
+    let family = if base_family == 0xf { base_family + ext_family } else { base_family };
+    family >= 0x19
+}
+
 /// Quantize the shared activation row before launching parallel matrix tasks.
 /// AVX-512's nearest rounding is ties-to-even, whereas GGML Q8_K needs ties
 /// away from zero. Compare the fractional part instead of adding 0.5 (which

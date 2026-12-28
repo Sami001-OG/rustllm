@@ -690,7 +690,6 @@ pub unsafe fn gemv_q6_16(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32
     }
 }
 
-#[cfg(test)]
 #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
 pub unsafe fn gemv_q6_vnni256(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
     let groups = out.len().div_ceil(8);
