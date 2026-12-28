@@ -15,7 +15,6 @@ jobs:
         run: cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_kernels -- --ignored --nocapture
 
       - name: AMX prefill parity and timing
-        env:
-          RUSTLLM_AMX_DEBUG: "1"
         run: |
           cargo test --release --locked -p rustllm-kernels --lib x86_amx_gemm_matches_scalar -- --nocapture
+          cargo test --release --locked -p rustllm-kernels --lib benchmark_amx_kernels -- --ignored --nocapture
