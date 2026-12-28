@@ -799,17 +799,25 @@ impl<'a> MatWeight<'a> {
     /// Attach AMX int8 prefill tiles for Q4_K/Q6_K.
     pub fn with_amx_packed(mut self, packed: Option<&'a [u8]>) -> Result<Self, String> {
         if let Some(p) = packed {
-            let block = match self.ty {
-                TensorType::Q4_K => core::mem::size_of::<x86_amx::Q4AmxBlock>(),
-                TensorType::Q6_K => core::mem::size_of::<x86_amx::Q6AmxBlock>(),
-                _ => return Err("AMX layout supports only Q4_K/Q6_K".into()),
-            };
-            if !self.nrows.is_multiple_of(32) || !self.ncols.is_multiple_of(QK_K) {
-                return Err("AMX layout requires rows % 32 == 0 and cols % 256 == 0".into());
+            #[cfg(target_arch = "x86_64")]
+            {
+                let block = match self.ty {
+                    TensorType::Q4_K => core::mem::size_of::<x86_amx::Q4AmxBlock>(),
+                    TensorType::Q6_K => core::mem::size_of::<x86_amx::Q6AmxBlock>(),
+                    _ => return Err("AMX layout supports only Q4_K/Q6_K".into()),
+                };
+                if !self.nrows.is_multiple_of(32) || !self.ncols.is_multiple_of(QK_K) {
+                    return Err("AMX layout requires rows % 32 == 0 and cols % 256 == 0".into());
+                }
+                let need = (self.nrows / 16) * (self.ncols / QK_K) * block;
+                if p.len() != need {
+                    return Err(format!("AMX packed data length {} != expected {need}", p.len()));
+                }
             }
-            let need = (self.nrows / 16) * (self.ncols / QK_K) * block;
-            if p.len() != need {
-                return Err(format!("AMX packed data length {} != expected {need}", p.len()));
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = p;
+                return Err("AMX layout is only available on x86_64".into());
             }
         }
         self.amx_packed = packed;

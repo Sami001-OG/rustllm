@@ -119,7 +119,7 @@ thread_local! {
 
 #[cfg(target_os = "linux")]
 fn cpu_has_amx() -> bool {
-    let r = unsafe { __cpuid_count(7, 0) };
+    let r = __cpuid_count(7, 0);
     (r.edx & (1 << 24)) != 0 && (r.edx & (1 << 25)) != 0
 }
 
