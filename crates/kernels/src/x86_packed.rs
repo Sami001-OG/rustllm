@@ -847,6 +847,22 @@ pub unsafe fn gemv_q6_vnni256(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut
     let idx_lo = dup4_idx();
     let idx_hi = dup4_hi_idx();
     let swap_idx = _mm256_set_epi32(6, 7, 4, 5, 2, 3, 0, 1);
+    macro_rules! build_q {
+        ($qh:expr, $ql0:expr, $ql1:expr) => {{
+            let qh = $qh;
+            let ql0 = $ql0;
+            let ql1 = $ql1;
+            let b0 = _mm256_slli_epi16(_mm256_and_si256(qh, m3), 4);
+            let b2 = _mm256_slli_epi16(_mm256_and_si256(qh, c12), 2);
+            let b4 = _mm256_and_si256(qh, c48);
+            let b6 = _mm256_srli_epi16(_mm256_and_si256(qh, cc0), 2);
+            let q1 = _mm256_ternarylogic_epi32::<0xEA>(ql0, m4, b0);
+            let q3 = _mm256_ternarylogic_epi32::<0xEA>(_mm256_srli_epi16(ql0, 4), m4, b4);
+            let q2 = _mm256_ternarylogic_epi32::<0xEA>(ql1, m4, b2);
+            let q4 = _mm256_ternarylogic_epi32::<0xEA>(_mm256_srli_epi16(ql1, 4), m4, b6);
+            (q1, q2, q3, q4)
+        }};
+    }
     for g in 0..groups {
         let mut fsum0 = _mm256_setzero_ps();
         let mut fsum1 = _mm256_setzero_ps();
@@ -855,100 +871,79 @@ pub unsafe fn gemv_q6_vnni256(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut
             let yb = y.get_unchecked(b);
             let dy = _mm256_set1_ps(yb.d);
             let d8 = _mm256_cvtph_ps(_mm_loadu_si128(blk.d.as_ptr().cast::<__m128i>()));
-            macro_rules! do_half {
-                ($rowoff:expr, $idx:expr, $fsum:ident) => {{
-                    let rowoff: usize = $rowoff;
-                    let idx = $idx;
-                    let mut total = _mm256_setzero_si256();
-                    for h in 0..2usize {
-                        for jp in 0..2usize {
-                            let mut d0 = _mm256_setzero_si256();
-                            let mut d1 = _mm256_setzero_si256();
-                            let mut d2 = _mm256_setzero_si256();
-                            let mut d3 = _mm256_setzero_si256();
-                            for hh in 0..2usize {
-                                let j = jp * 2 + hh;
-                                let qh = _mm256_loadu_si256(
-                                    blk.qh.as_ptr().add((h * 4 + j) * 64 + rowoff).cast(),
-                                );
-                                let ql0 = _mm256_loadu_si256(
-                                    blk.ql.as_ptr().add((h * 8 + j) * 64 + rowoff).cast(),
-                                );
-                                let ql1 = _mm256_loadu_si256(
-                                    blk.ql.as_ptr().add((h * 8 + 4 + j) * 64 + rowoff).cast(),
-                                );
-                                let b0 = _mm256_slli_epi16(_mm256_and_si256(qh, m3), 4);
-                                let b2 = _mm256_slli_epi16(_mm256_and_si256(qh, c12), 2);
-                                let b4 = _mm256_and_si256(qh, c48);
-                                let b6 = _mm256_srli_epi16(_mm256_and_si256(qh, cc0), 2);
-                                let q1 = _mm256_ternarylogic_epi32::<0xEA>(ql0, m4, b0);
-                                let q3 = _mm256_ternarylogic_epi32::<0xEA>(
-                                    _mm256_srli_epi16(ql0, 4),
-                                    m4,
-                                    b4,
-                                );
-                                let q2 = _mm256_ternarylogic_epi32::<0xEA>(ql1, m4, b2);
-                                let q4 = _mm256_ternarylogic_epi32::<0xEA>(
-                                    _mm256_srli_epi16(ql1, 4),
-                                    m4,
-                                    b6,
-                                );
-                                let yp = yb.qs.as_ptr().add(h * 128 + j * 8);
-                                d0 = _mm256_dpbusd_epi32(
-                                    d0,
-                                    q1,
-                                    _mm256_set1_epi64x(yp.cast::<i64>().read_unaligned()),
-                                );
-                                d1 = _mm256_dpbusd_epi32(
-                                    d1,
-                                    q2,
-                                    _mm256_set1_epi64x(yp.add(32).cast::<i64>().read_unaligned()),
-                                );
-                                d2 = _mm256_dpbusd_epi32(
-                                    d2,
-                                    q3,
-                                    _mm256_set1_epi64x(yp.add(64).cast::<i64>().read_unaligned()),
-                                );
-                                d3 = _mm256_dpbusd_epi32(
-                                    d3,
-                                    q4,
-                                    _mm256_set1_epi64x(yp.add(96).cast::<i64>().read_unaligned()),
-                                );
-                            }
-                            macro_rules! apply {
-                                ($d:expr, $s:expr) => {{
-                                    let s: usize = $s;
-                                    let corr = _mm256_set1_epi64x((32 * yb.bsums[s] as i32 as u32) as i64);
-                                    let dc = _mm256_sub_epi32($d, corr);
-                                    let sc = _mm256_permutevar8x32_epi32(
-                                        _mm256_cvtepi8_epi32(_mm_loadl_epi64(
-                                            blk.scales.as_ptr().add(s * 8).cast(),
-                                        )),
-                                        idx,
-                                    );
-                                    total = _mm256_add_epi32(total, _mm256_mullo_epi32(dc, sc));
-                                }};
-                            }
-                            apply!(d0, h * 8 + jp);
-                            apply!(d1, h * 8 + 2 + jp);
-                            apply!(d2, h * 8 + 4 + jp);
-                            apply!(d3, h * 8 + 6 + jp);
-                        }
+            let mut total0 = _mm256_setzero_si256();
+            let mut total1 = _mm256_setzero_si256();
+            for h in 0..2usize {
+                for jp in 0..2usize {
+                    let mut a0 = _mm256_setzero_si256();
+                    let mut a1 = _mm256_setzero_si256();
+                    let mut a2 = _mm256_setzero_si256();
+                    let mut a3 = _mm256_setzero_si256();
+                    let mut b0 = _mm256_setzero_si256();
+                    let mut b1 = _mm256_setzero_si256();
+                    let mut b2 = _mm256_setzero_si256();
+                    let mut b3 = _mm256_setzero_si256();
+                    for hh in 0..2usize {
+                        let j = jp * 2 + hh;
+                        let yp = yb.qs.as_ptr().add(h * 128 + j * 8);
+                        let y0 = _mm256_set1_epi64x(yp.cast::<i64>().read_unaligned());
+                        let y1 = _mm256_set1_epi64x(yp.add(32).cast::<i64>().read_unaligned());
+                        let y2 = _mm256_set1_epi64x(yp.add(64).cast::<i64>().read_unaligned());
+                        let y3 = _mm256_set1_epi64x(yp.add(96).cast::<i64>().read_unaligned());
+                        let qbase_q = blk.qh.as_ptr().add((h * 4 + j) * 64);
+                        let qbase_l = blk.ql.as_ptr().add((h * 8 + j) * 64);
+                        let qbase_l2 = blk.ql.as_ptr().add((h * 8 + 4 + j) * 64);
+                        let (q1, q2, q3, q4) = build_q!(
+                            _mm256_loadu_si256(qbase_q.cast()),
+                            _mm256_loadu_si256(qbase_l.cast()),
+                            _mm256_loadu_si256(qbase_l2.cast())
+                        );
+                        a0 = _mm256_dpbusd_epi32(a0, q1, y0);
+                        a1 = _mm256_dpbusd_epi32(a1, q2, y1);
+                        a2 = _mm256_dpbusd_epi32(a2, q3, y2);
+                        a3 = _mm256_dpbusd_epi32(a3, q4, y3);
+                        let (q1, q2, q3, q4) = build_q!(
+                            _mm256_loadu_si256(qbase_q.add(32).cast()),
+                            _mm256_loadu_si256(qbase_l.add(32).cast()),
+                            _mm256_loadu_si256(qbase_l2.add(32).cast())
+                        );
+                        b0 = _mm256_dpbusd_epi32(b0, q1, y0);
+                        b1 = _mm256_dpbusd_epi32(b1, q2, y1);
+                        b2 = _mm256_dpbusd_epi32(b2, q3, y2);
+                        b3 = _mm256_dpbusd_epi32(b3, q4, y3);
                     }
-                    let folded = _mm256_add_epi32(
-                        total,
-                        _mm256_permutevar8x32_epi32(total, swap_idx),
-                    );
-                    let d = _mm256_permutevar8x32_ps(d8, idx);
-                    let scale = _mm256_mul_ps(d, dy);
-                    $fsum = _mm256_add_ps(
-                        $fsum,
-                        _mm256_mul_ps(_mm256_cvtepi32_ps(folded), scale),
-                    );
-                }};
+                    macro_rules! apply {
+                        ($da:expr, $db:expr, $s:expr) => {{
+                            let s: usize = $s;
+                            let corr = _mm256_set1_epi64x((32 * yb.bsums[s] as i32 as u32) as i64);
+                            let dca = _mm256_sub_epi32($da, corr);
+                            let dcb = _mm256_sub_epi32($db, corr);
+                            let raw_sc = _mm_loadl_epi64(blk.scales.as_ptr().add(s * 8).cast());
+                            let sc_i = _mm256_cvtepi8_epi32(raw_sc);
+                            let sca = _mm256_permutevar8x32_epi32(sc_i, idx_lo);
+                            let scb = _mm256_permutevar8x32_epi32(sc_i, idx_hi);
+                            total0 = _mm256_add_epi32(total0, _mm256_mullo_epi32(dca, sca));
+                            total1 = _mm256_add_epi32(total1, _mm256_mullo_epi32(dcb, scb));
+                        }};
+                    }
+                    apply!(a0, b0, h * 8 + jp);
+                    apply!(a1, b1, h * 8 + 2 + jp);
+                    apply!(a2, b2, h * 8 + 4 + jp);
+                    apply!(a3, b3, h * 8 + 6 + jp);
+                }
             }
-            do_half!(0, idx_lo, fsum0);
-            do_half!(32, idx_hi, fsum1);
+            let folded0 = _mm256_add_epi32(total0, _mm256_permutevar8x32_epi32(total0, swap_idx));
+            let folded1 = _mm256_add_epi32(total1, _mm256_permutevar8x32_epi32(total1, swap_idx));
+            let d0 = _mm256_permutevar8x32_ps(d8, idx_lo);
+            let d1 = _mm256_permutevar8x32_ps(d8, idx_hi);
+            fsum0 = _mm256_add_ps(
+                fsum0,
+                _mm256_mul_ps(_mm256_cvtepi32_ps(folded0), _mm256_mul_ps(d0, dy)),
+            );
+            fsum1 = _mm256_add_ps(
+                fsum1,
+                _mm256_mul_ps(_mm256_cvtepi32_ps(folded1), _mm256_mul_ps(d1, dy)),
+            );
         }
         let v0: [f32; 8] = core::mem::transmute(fsum0);
         let v1: [f32; 8] = core::mem::transmute(fsum1);
