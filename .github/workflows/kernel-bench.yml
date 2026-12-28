@@ -23,6 +23,7 @@ jobs:
         run: |
           touch crates/kernels/src/lib.rs
           cargo rustc --release --locked -p rustllm-kernels --lib -- --emit=asm=$PWD/q6.s
+          cp q6.s q6-artifact.s
           python3 - <<'PY2'
           import re, collections
           text = open('q6.s').read()
@@ -38,6 +39,10 @@ jobs:
                   print(f'FUNC {m.group(1)} lines={len(lines)} spills={spills} vspills={vspills} high_zmm={high}')
                   print('MNEMONICS', mn.most_common(20))
           PY2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: q6-asm
+          path: q6-artifact.s
 
       - name: AMX prefill parity and timing
         run: |

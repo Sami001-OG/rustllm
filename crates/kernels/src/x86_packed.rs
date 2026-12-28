@@ -1425,3 +1425,15 @@ pub unsafe fn gemv_q6_vnni512_opt(data: &[u8], nb: usize, y: &[BlockQ8_K], out: 
         }
     }
 }
+
+
+#[allow(dead_code)]
+#[allow(clippy::type_complexity)]
+#[used]
+static DEBUG_KEEP_Q6: [unsafe fn(&[u8], usize, &[BlockQ8_K], &mut [f32]); 5] = [
+    gemv_q6_16,
+    gemv_q6_vnni512_opt,
+    gemv_q6_vnni256_amd,
+    gemv_q6_vnni256_v2,
+    gemv_q6_vnni256,
+];
