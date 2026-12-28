@@ -27,7 +27,7 @@ jobs:
           python3 - <<'PY2'
           import re, collections
           text = open('q6.s').read()
-          for key in ['gemv_q6_16', 'gemv_q6_vnni512_opt', 'gemv_q6_vnni256_amd', 'gemv_q6_vnni25615']:
+          for key in ['gemv_q6_vnni256_compact', 'gemv_q6_vnni256_compact_rolled']:
               for m in re.finditer(r'^([^\s][^:]*' + key + r'[^:]*):\n', text, re.M):
                   start = m.start(); end = text.find('.Lfunc_end', start)
                   fn = text[start:end]
@@ -35,7 +35,7 @@ jobs:
                   mn = collections.Counter(l.split()[0] for l in lines)
                   spills = sum(1 for l in lines if '(%rsp)' in l or '(%rbp)' in l)
                   vspills = sum(1 for l in lines if ('vmov' in l and ('(%rsp)' in l or '(%rbp)' in l)))
-                  high = sum(1 for l in lines if re.search(r'%zmm(?:1[6-9]|2[0-9]|3[01])', l))
+                  high = sum(1 for l in lines if re.search(r'%[yz]mm(?:1[6-9]|2[0-9]|3[01])\b', l))
                   print(f'FUNC {m.group(1)} lines={len(lines)} spills={spills} vspills={vspills} high_zmm={high}')
                   print('MNEMONICS', mn.most_common(20))
           PY2

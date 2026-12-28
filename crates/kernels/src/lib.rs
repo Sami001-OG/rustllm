@@ -4715,6 +4715,30 @@ mod tests {
                 let tc4 = t.elapsed().as_secs_f64() / 3.0;
                 let dca = out.iter().zip(&outa2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                 eprintln!("Q6_K VNNI256AMD STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {dca:e}", bytes as f64 / tc1 / 1e9, bytes as f64 / tc4 / 1e9);
+                let mut outr = vec![0.0f32; big_rows];
+                let t = Instant::now();
+                for _ in 0..3 {
+                    unsafe { x86_packed::gemv_q6_vnni256_compact_rolled(&packed_amd, nb, &q8[..nb], &mut outr); }
+                    std::hint::black_box(&outr);
+                }
+                let tr1 = t.elapsed().as_secs_f64() / 3.0;
+                let t = Instant::now();
+                for _ in 0..3 {
+                    std::thread::scope(|scope| {
+                        for (i, chunk) in outr.chunks_mut(rp).enumerate() {
+                            let start = i * (rp / 8) * nb * block_amd;
+                            let end = start + (rp / 8) * nb * block_amd;
+                            let pslice = &packed_amd[start..end];
+                            let yref = &q8[..nb];
+                            scope.spawn(move || unsafe {
+                                x86_packed::gemv_q6_vnni256_compact_rolled(pslice, nb, yref, chunk);
+                            });
+                        }
+                    });
+                }
+                let tr4 = t.elapsed().as_secs_f64() / 3.0;
+                let dr = out.iter().zip(&outr).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                eprintln!("Q6_K VNNI256ROLL STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {dr:e}", bytes as f64 / tr1 / 1e9, bytes as f64 / tr4 / 1e9);
                 let mut outa3 = vec![0.0f32; big_rows];
                 let t = Instant::now();
                 for _ in 0..3 {
