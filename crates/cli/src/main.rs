@@ -1364,7 +1364,7 @@ fn cmd_run(a: &Args) -> Result<(), String> {
                 );
             } else {
                 eprintln!(
-                    "packed weights: {:.1} MiB in memory (4-row interleaved blocks: Q4_K/Q6_K/Q5_0; run `rustllm pack` for an mmap sidecar)",
+                    "packed weights: {:.1} MiB in memory (packed row blocks: Q4_K/Q6_K/Q5_0; run `rustllm pack` for an mmap sidecar)",
                     model.repacked_bytes() as f64 / (1024.0 * 1024.0)
                 );
             }

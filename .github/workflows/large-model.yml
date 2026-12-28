@@ -126,7 +126,6 @@ jobs:
         shell: bash
         env:
           THREADS: ${{ inputs.threads }}
-          RUSTLLM_PROFILE: "1"
         run: |
           set -euo pipefail
           ./target/release/rustllm inspect -m models/test.gguf > logs/rustllm-inspect.log 2>&1
@@ -137,10 +136,6 @@ jobs:
           tail -20 logs/cli-smoke.log
           test -s logs/cli-text.txt
           grep -q 'generated 8 ' logs/cli-smoke.log
-          for tt in 1 2; do
-            ./target/release/rustllm run -m models/test.gguf -p "$PROMPT" \
-              -n 2 -t "$tt" --temp 0 --stats >/dev/null 2> "logs/cli-t$tt.log"
-          done
 
       - name: Compare real-model logits and greedy text with scalar CPU
         shell: bash

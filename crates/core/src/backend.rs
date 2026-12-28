@@ -15,17 +15,12 @@
 //! * `copy_kv` — token KV vectors into the cache
 
 use crate::config::ModelConfig;
-use std::sync::atomic::{AtomicU64, Ordering};
 use crate::error::CoreError;
 use crate::kv_cache::{KvCache, KvCacheDtype};
 use crate::model::ModelWeights;
 use rustllm_kernels::{
     self as kernels, ComputeContext, KernelBackend, MatWeight, QuantScratch, Resolved, RopeLayout,
 };
-
-pub static MM_NS: AtomicU64 = AtomicU64::new(0);
-pub static MM_CALLS: AtomicU64 = AtomicU64::new(0);
-pub static MM_SERIAL_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Static-dispatch execution backend used by [`crate::Engine`].
 pub trait Backend: Sync {
@@ -191,14 +186,11 @@ impl Backend for CpuBackend {
         quant: &mut QuantScratch,
         exact_batch: bool,
     ) -> Result<(), CoreError> {
-        let start = std::time::Instant::now();
         let r = if exact_batch {
             kernels::matmul_multi_verify(&self.ctx, weights, xs, batch, ys, quant)
         } else {
             kernels::matmul_multi(&self.ctx, weights, xs, batch, ys, quant)
         };
-        MM_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        MM_CALLS.fetch_add(1, Ordering::Relaxed);
         r.map_err(CoreError::Kernel)
     }
 
@@ -210,10 +202,8 @@ impl Backend for CpuBackend {
         ys: &mut [&mut [f32]],
         quant: &mut QuantScratch,
     ) -> Result<(), CoreError> {
-        let start = std::time::Instant::now();
-        let r = kernels::matmul_multi_serial(&self.ctx, weights, xs, batch, ys, quant);
-        MM_SERIAL_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        r.map_err(CoreError::Kernel)
+        kernels::matmul_multi_serial(&self.ctx, weights, xs, batch, ys, quant)
+            .map_err(CoreError::Kernel)
     }
 
     fn parallel_for(

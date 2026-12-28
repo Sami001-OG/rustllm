@@ -362,8 +362,8 @@ pub unsafe fn gemv_q4_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f
                 let mut total = zero;
                 let row_off = half * 32;
                 for c in 0..4usize {
-                    let mut lo = zero;
-                    let mut hi = zero;
+                    let mut lo16 = zero;
+                    let mut hi16 = zero;
                     for j in 0..4usize {
                         let off = ((c * 4 + j) * 64) + row_off;
                         let q = _mm256_loadu_si256(blk.qs.as_ptr().add(off) as *const __m256i);
@@ -375,11 +375,11 @@ pub unsafe fn gemv_q4_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f
                         let yhi = _mm256_set1_epi64x(
                             yb.qs.as_ptr().add(c * 64 + 32 + j * 8).cast::<i64>().read_unaligned(),
                         );
-                        let plo = _mm256_madd_epi16(_mm256_maddubs_epi16(wlo, ylo), ones);
-                        let phi = _mm256_madd_epi16(_mm256_maddubs_epi16(whi, yhi), ones);
-                        lo = _mm256_add_epi32(lo, plo);
-                        hi = _mm256_add_epi32(hi, phi);
+                        lo16 = _mm256_add_epi16(lo16, _mm256_maddubs_epi16(wlo, ylo));
+                        hi16 = _mm256_add_epi16(hi16, _mm256_maddubs_epi16(whi, yhi));
                     }
+                    let lo = _mm256_madd_epi16(lo16, ones);
+                    let hi = _mm256_madd_epi16(hi16, ones);
                     let idx = if half == 0 { idx_lo } else { idx_hi };
                     let sc_lo = _mm256_permutevar8x32_epi32(
                         _mm256_cvtepu8_epi32(_mm_loadl_epi64(meta.add(32 + c * 16) as *const __m128i)),

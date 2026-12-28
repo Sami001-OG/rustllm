@@ -64,6 +64,7 @@ pub fn pack_tensor_x86(
     nrows: usize,
     ncols: usize,
 ) -> Result<Option<Vec<u8>>, String> {
+    let _ = (ty, data, nrows, ncols);
     #[cfg(target_arch = "x86_64")]
     if x86::avx2_fma_available() && nrows.is_multiple_of(8) {
         match ty {
@@ -377,6 +378,7 @@ pub struct QuantScratch {
 
 impl QuantScratch {
     pub fn tile_bytes(cols: usize, batch: usize) -> usize {
+        let _ = (cols, batch);
         #[cfg(target_arch = "x86_64")]
         {
             let nb = cols.div_ceil(256).max(1);
