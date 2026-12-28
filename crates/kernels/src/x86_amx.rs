@@ -415,11 +415,17 @@ pub fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, Str
                     dst.d[n] = u16::from_le_bytes([raw[208], raw[209]]);
                     for s in 0..16 {
                         dst.scales[s * 16 + n] = raw[192 + s];
-                        for r in 0..4 {
-                            let mut m0 = 0u64;
-                            let mut m1 = 0u64;
-                            let chunk = r / 2;
-                            let high = (r % 2) == 1;
+                    }
+                }
+                for s in 0..16 {
+                    for r in 0..4 {
+                        let chunk = r / 2;
+                        let high = (r % 2) == 1;
+                        let mut m0 = 0u64;
+                        let mut m1 = 0u64;
+                        for n in 0..16 {
+                            let row = rg * 32 + half * 16 + n;
+                            let raw = &data[(row * nb + b) * 210..][..210];
                             let lo_base = s * 128 + chunk * 64 + n * 4;
                             for j in 0..4 {
                                 let q = q6_value(raw, s * 16 + r * 4 + j);
@@ -437,10 +443,10 @@ pub fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<AmxPacked, Str
                                     m1 |= 1u64 << bit;
                                 }
                             }
-                            let base = s * 64 + r * 16;
-                            dst.hi[base..base + 8].copy_from_slice(&m0.to_le_bytes());
-                            dst.hi[base + 8..base + 16].copy_from_slice(&m1.to_le_bytes());
                         }
+                        let base = s * 64 + r * 16;
+                        dst.hi[base..base + 8].copy_from_slice(&m0.to_le_bytes());
+                        dst.hi[base + 8..base + 16].copy_from_slice(&m1.to_le_bytes());
                     }
                 }
             }
