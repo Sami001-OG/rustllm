@@ -1316,3 +1316,112 @@ pub unsafe fn gemv_q6_vnni256_amd(data: &[u8], nb: usize, y: &[BlockQ8_K], out: 
         }
     }
 }
+
+
+/// Optimized 512-bit VNNI Q6 decode kernel using compact 8-row blocks and
+/// packed-byte scale expansion (vmovq + vpunpcklbw + vpmovsxbd).
+#[cfg(test)]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+pub unsafe fn gemv_q6_vnni512_opt(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
+    let groups = out.len().div_ceil(8);
+    if groups == 0 || nb == 0 {
+        return;
+    }
+    if nb > 128 {
+        gemv_q6(data, nb, y, out);
+        return;
+    }
+    let blocks: &[Q6Block] = bytemuck::cast_slice(data);
+    debug_assert!(blocks.len() >= groups * nb && y.len() >= nb);
+    let m4 = _mm512_set1_epi8(0x0f);
+    let m3 = _mm512_set1_epi8(0x03);
+    let c30 = _mm512_set1_epi8(0x30);
+    let mut corr_buf = core::mem::MaybeUninit::<[u32; 128 * 16]>::uninit();
+    let corr_ptr = corr_buf.as_mut_ptr() as *mut u32;
+    for (b, yb) in y.iter().enumerate().take(nb) {
+        for s in 0..16 {
+            *corr_ptr.add(b * 16 + s) = 32 * yb.bsums[s] as i32 as u32;
+        }
+    }
+    for g in 0..groups {
+        let mut fsum = _mm512_setzero_ps();
+        for b in 0..nb {
+            let blk = blocks.get_unchecked(g * nb + b);
+            let yb = y.get_unchecked(b);
+            let z = _mm512_setzero_si512();
+            let mut total = z;
+            for h in 0..2usize {
+                for jp in 0..2usize {
+                    let (mut d0, mut d1, mut d2, mut d3) = (z, z, z, z);
+                    for hh in 0..2usize {
+                        let j = jp * 2 + hh;
+                        let qh = _mm512_loadu_si512(blk.qh.as_ptr().add((h * 4 + j) * 64).cast());
+                        let ql0 = _mm512_loadu_si512(blk.ql.as_ptr().add((h * 8 + j) * 64).cast());
+                        let ql1 = _mm512_loadu_si512(blk.ql.as_ptr().add((h * 8 + 4 + j) * 64).cast());
+                        let b0 = _mm512_slli_epi16(_mm512_and_si512(qh, m3), 4);
+                        let b2 = _mm512_and_si512(_mm512_slli_epi16(qh, 2), c30);
+                        let b4 = _mm512_and_si512(qh, c30);
+                        let b6 = _mm512_and_si512(_mm512_srli_epi16(qh, 2), c30);
+                        let q1 = _mm512_ternarylogic_epi32::<0xEA>(ql0, m4, b0);
+                        let q2 = _mm512_ternarylogic_epi32::<0xEA>(ql1, m4, b2);
+                        let q3 = _mm512_ternarylogic_epi32::<0xEA>(
+                            _mm512_srli_epi16(ql0, 4),
+                            m4,
+                            b4,
+                        );
+                        let q4 = _mm512_ternarylogic_epi32::<0xEA>(
+                            _mm512_srli_epi16(ql1, 4),
+                            m4,
+                            b6,
+                        );
+                        let yp = yb.qs.as_ptr().add(h * 128 + j * 8);
+                        d0 = _mm512_dpbusd_epi32(
+                            d0,
+                            q1,
+                            _mm512_set1_epi64(yp.cast::<i64>().read_unaligned()),
+                        );
+                        d1 = _mm512_dpbusd_epi32(
+                            d1,
+                            q2,
+                            _mm512_set1_epi64(yp.add(32).cast::<i64>().read_unaligned()),
+                        );
+                        d2 = _mm512_dpbusd_epi32(
+                            d2,
+                            q3,
+                            _mm512_set1_epi64(yp.add(64).cast::<i64>().read_unaligned()),
+                        );
+                        d3 = _mm512_dpbusd_epi32(
+                            d3,
+                            q4,
+                            _mm512_set1_epi64(yp.add(96).cast::<i64>().read_unaligned()),
+                        );
+                    }
+                    macro_rules! apply {
+                        ($d:expr, $s:expr) => {{
+                            let s: usize = $s;
+                            let corr = _mm512_set1_epi32(*corr_ptr.add(b * 16 + s) as i32);
+                            let dot = _mm512_mask_sub_epi32($d, 0x5555, $d, corr);
+                            let sc8 = _mm_loadl_epi64(blk.scales.as_ptr().add(s * 8).cast::<__m128i>());
+                            let sc = _mm512_cvtepi8_epi32(_mm_unpacklo_epi8(sc8, sc8));
+                            total = _mm512_add_epi32(total, _mm512_mullo_epi32(dot, sc));
+                        }};
+                    }
+                    apply!(d0, h * 8 + jp);
+                    apply!(d1, h * 8 + 2 + jp);
+                    apply!(d2, h * 8 + 4 + jp);
+                    apply!(d3, h * 8 + 6 + jp);
+                }
+            }
+            let folded = _mm512_add_epi32(total, swap_pairs(total));
+            let dvec = dup8(_mm256_cvtph_ps(_mm_loadu_si128(blk.d.as_ptr().cast::<__m128i>())));
+            let scale = _mm512_mul_ps(dvec, _mm512_set1_ps(yb.d));
+            fsum = _mm512_add_ps(fsum, _mm512_mul_ps(_mm512_cvtepi32_ps(folded), scale));
+        }
+        let values: [f32; 16] = core::mem::transmute(fsum);
+        let base = g * 8;
+        let valid = (out.len() - base).min(8);
+        for r in 0..valid {
+            *out.get_unchecked_mut(base + r) = values[2 * r];
+        }
+    }
+}
