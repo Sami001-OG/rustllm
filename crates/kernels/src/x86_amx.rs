@@ -472,7 +472,7 @@ pub unsafe fn gemm_q4(
                         dpbssd(ct, a_tile, half as u8);
                         if dbg { eprintln!("AMX dpbssd ok"); }
                         store_c(ct, cplane.0.as_mut_ptr());
-                        if dbg { eprintln!("AMX store_c ok"); }
+                        if dbg { eprintln!("AMX store_c ok C={:?} sc={:?} mn={:?} d={:?} dm={:?}", &cplane.0[..4], &b0.scales[..4], &b0.mins[..4], &b0.d[..2], &b0.dmin[..2]); }
                         let base_s = (tb * 2 + half) * 16;
                         for m in 0..mlim {
                             let src = _mm512_loadu_si512(cplane.0.as_ptr().add(m * 16) as *const __m512i);
