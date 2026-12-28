@@ -18,8 +18,8 @@ jobs:
         run: |
           BIN=$(find target/release/build/rustllm-kernels -type f -executable | head -1)
           echo "$BIN"
-          objdump -d --x86-asm-syntax=intel "$BIN" | grep -E -B2 -A2 'tdp|tile|l t il e|ldtile' | head -80 || true
-          objdump -d --x86-asm-syntax=intel "$BIN" | grep -E 'c4 .* (49|4b|5e)' | head -30 || true
+          objdump -d -M intel "$BIN" | grep -E -B2 -A2 'tdp|tile|ldtile' | head -80 || true
+          objdump -d -M intel "$BIN" | grep -E 'c4 .* (49|4b|5e)' | head -30 || true
 
       - name: C AMX instruction smoke test
         run: |
