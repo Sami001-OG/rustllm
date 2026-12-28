@@ -1430,12 +1430,13 @@ pub unsafe fn gemv_q6_vnni512_opt(data: &[u8], nb: usize, y: &[BlockQ8_K], out: 
 #[allow(dead_code)]
 #[allow(clippy::type_complexity)]
 #[used]
-static DEBUG_KEEP_Q6: [unsafe fn(&[u8], usize, &[BlockQ8_K], &mut [f32]); 6] = [
+static DEBUG_KEEP_Q6: [unsafe fn(&[u8], usize, &[BlockQ8_K], &mut [f32]); 7] = [
     gemv_q6_16,
     gemv_q6_vnni512_opt,
     gemv_q6_vnni256_amd,
     gemv_q6_vnni256_v2,
     gemv_q6_vnni256_amd2,
+    gemv_q6_vnni256_amd3,
     gemv_q6_vnni256,
 ];
 
@@ -1604,6 +1605,190 @@ pub unsafe fn gemv_q6_vnni256_amd2(data: &[u8], nb: usize, y: &[BlockQ8_K], out:
             pair!(0, 1);
             pair!(1, 0);
             pair!(1, 1);
+            let folded0 = _mm256_add_epi32(total0, _mm256_permutevar8x32_epi32(total0, swap_idx));
+            let folded1 = _mm256_add_epi32(total1, _mm256_permutevar8x32_epi32(total1, swap_idx));
+            let dy = _mm256_set1_ps(yb.d);
+            let d8 = _mm256_cvtph_ps(_mm_loadu_si128(blk.d.as_ptr().cast::<__m128i>()));
+            let d0 = _mm256_shuffle_ps::<0x50>(d8, d8);
+            let d1 = _mm256_shuffle_ps::<0xFA>(d8, d8);
+            fsum0 = _mm256_add_ps(
+                fsum0,
+                _mm256_mul_ps(_mm256_cvtepi32_ps(folded0), _mm256_mul_ps(d0, dy)),
+            );
+            fsum1 = _mm256_add_ps(
+                fsum1,
+                _mm256_mul_ps(_mm256_cvtepi32_ps(folded1), _mm256_mul_ps(d1, dy)),
+            );
+        }
+        let v0: [f32; 8] = core::mem::transmute(fsum0);
+        let v1: [f32; 8] = core::mem::transmute(fsum1);
+        let base = g * 8;
+        let valid = (out.len() - base).min(8);
+        for r in 0..valid {
+            *out.get_unchecked_mut(base + r) = if r < 4 { v0[2 * r] } else { v1[2 * (r - 4)] };
+        }
+    }
+}
+
+/// Shared-metadata compact Q6 decode kernel: processes both four-row halves
+/// together so each scale vector and activation broadcast is loaded once.
+#[allow(dead_code)]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")]
+pub unsafe fn gemv_q6_vnni256_amd3(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
+    let groups = out.len().div_ceil(8);
+    if groups == 0 || nb == 0 {
+        return;
+    }
+    if nb > 128 {
+        gemv_q6(data, nb, y, out);
+        return;
+    }
+    let blocks: &[Q6BlockAmd] = bytemuck::cast_slice(data);
+    debug_assert!(blocks.len() >= groups * nb && y.len() >= nb);
+    let m4 = _mm256_set1_epi8(0x0f);
+    let m3 = _mm256_set1_epi8(0x03);
+    let c30 = _mm256_set1_epi8(0x30);
+    let swap_idx = _mm256_set_epi32(6, 7, 4, 5, 2, 3, 0, 1);
+    let mut corr_buf = core::mem::MaybeUninit::<[u64; 128 * 16]>::uninit();
+    let corr_ptr = corr_buf.as_mut_ptr() as *mut u64;
+    for (b, yb) in y.iter().enumerate().take(nb) {
+        for s in 0..16 {
+            *corr_ptr.add(b * 16 + s) = (32 * yb.bsums[s] as i32 as u32) as u64;
+        }
+    }
+    let pair_count = core::hint::black_box(4usize);
+    for g in 0..groups {
+        let mut fsum0 = _mm256_setzero_ps();
+        let mut fsum1 = _mm256_setzero_ps();
+        for b in 0..nb {
+            let blk = blocks.get_unchecked(g * nb + b);
+            let yb = y.get_unchecked(b);
+            let mut total0 = _mm256_setzero_si256();
+            let mut total1 = _mm256_setzero_si256();
+            for hj in 0..pair_count {
+                    let h = hj >> 1;
+                    let jp = hj & 1;
+                    let z = _mm256_setzero_si256();
+                    let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
+                    let (mut c0, mut c1, mut c2, mut c3) = (z, z, z, z);
+                    for hh in 0..2usize {
+                        let j = jp * 2 + hh;
+                        let yp = yb.qs.as_ptr().add(h * 128 + j * 8);
+                        let y0 = _mm256_set1_epi64x(yp.cast::<i64>().read_unaligned());
+                        let y1 = _mm256_set1_epi64x(yp.add(32).cast::<i64>().read_unaligned());
+                        let y2 = _mm256_set1_epi64x(yp.add(64).cast::<i64>().read_unaligned());
+                        let y3 = _mm256_set1_epi64x(yp.add(96).cast::<i64>().read_unaligned());
+                        {
+                            let qh = _mm256_loadu_si256(
+                                blk.qh.as_ptr().add((h * 4 + j) * 64).cast(),
+                            );
+                            let ql0 = _mm256_loadu_si256(
+                                blk.ql.as_ptr().add((h * 8 + j) * 64).cast(),
+                            );
+                            let ql1 = _mm256_loadu_si256(
+                                blk.ql.as_ptr().add((h * 8 + 4 + j) * 64).cast(),
+                            );
+                            let b0 = _mm256_slli_epi16(_mm256_and_si256(qh, m3), 4);
+                            let b2 = _mm256_and_si256(_mm256_slli_epi16(qh, 2), c30);
+                            let b4 = _mm256_and_si256(qh, c30);
+                            let b6 = _mm256_and_si256(_mm256_srli_epi16(qh, 2), c30);
+                            a0 = _mm256_dpbusd_epi32(
+                                a0,
+                                _mm256_ternarylogic_epi32::<0xEA>(ql0, m4, b0),
+                                y0,
+                            );
+                            a1 = _mm256_dpbusd_epi32(
+                                a1,
+                                _mm256_ternarylogic_epi32::<0xEA>(ql1, m4, b2),
+                                y1,
+                            );
+                            a2 = _mm256_dpbusd_epi32(
+                                a2,
+                                _mm256_ternarylogic_epi32::<0xEA>(
+                                    _mm256_srli_epi16(ql0, 4),
+                                    m4,
+                                    b4,
+                                ),
+                                y2,
+                            );
+                            a3 = _mm256_dpbusd_epi32(
+                                a3,
+                                _mm256_ternarylogic_epi32::<0xEA>(
+                                    _mm256_srli_epi16(ql1, 4),
+                                    m4,
+                                    b6,
+                                ),
+                                y3,
+                            );
+                        }
+                        {
+                            let qh = _mm256_loadu_si256(
+                                blk.qh.as_ptr().add((h * 4 + j) * 64 + 32).cast(),
+                            );
+                            let ql0 = _mm256_loadu_si256(
+                                blk.ql.as_ptr().add((h * 8 + j) * 64 + 32).cast(),
+                            );
+                            let ql1 = _mm256_loadu_si256(
+                                blk.ql.as_ptr().add((h * 8 + 4 + j) * 64 + 32).cast(),
+                            );
+                            let b0 = _mm256_slli_epi16(_mm256_and_si256(qh, m3), 4);
+                            let b2 = _mm256_and_si256(_mm256_slli_epi16(qh, 2), c30);
+                            let b4 = _mm256_and_si256(qh, c30);
+                            let b6 = _mm256_and_si256(_mm256_srli_epi16(qh, 2), c30);
+                            c0 = _mm256_dpbusd_epi32(
+                                c0,
+                                _mm256_ternarylogic_epi32::<0xEA>(ql0, m4, b0),
+                                y0,
+                            );
+                            c1 = _mm256_dpbusd_epi32(
+                                c1,
+                                _mm256_ternarylogic_epi32::<0xEA>(ql1, m4, b2),
+                                y1,
+                            );
+                            c2 = _mm256_dpbusd_epi32(
+                                c2,
+                                _mm256_ternarylogic_epi32::<0xEA>(
+                                    _mm256_srli_epi16(ql0, 4),
+                                    m4,
+                                    b4,
+                                ),
+                                y2,
+                            );
+                            c3 = _mm256_dpbusd_epi32(
+                                c3,
+                                _mm256_ternarylogic_epi32::<0xEA>(
+                                    _mm256_srli_epi16(ql1, 4),
+                                    m4,
+                                    b6,
+                                ),
+                                y3,
+                            );
+                        }
+                    }
+                    macro_rules! apply2 {
+                        ($da:expr, $dc:expr, $s:expr) => {{
+                            let s: usize = $s;
+                            let corr = _mm256_set1_epi64x(*corr_ptr.add(b * 16 + s) as i64);
+                            let sc32 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                                blk.scales.as_ptr().add(s * 8).cast(),
+                            ));
+                            let sc_lo = _mm256_shuffle_epi32::<0x50>(sc32);
+                            let sc_hi = _mm256_shuffle_epi32::<0xFA>(sc32);
+                            total0 = _mm256_add_epi32(
+                                total0,
+                                _mm256_mullo_epi32(_mm256_sub_epi32($da, corr), sc_lo),
+                            );
+                            total1 = _mm256_add_epi32(
+                                total1,
+                                _mm256_mullo_epi32(_mm256_sub_epi32($dc, corr), sc_hi),
+                            );
+                        }};
+                    }
+                    apply2!(a0, c0, h * 8 + jp);
+                    apply2!(a1, c1, h * 8 + 2 + jp);
+                    apply2!(a2, c2, h * 8 + 4 + jp);
+                    apply2!(a3, c3, h * 8 + 6 + jp);
+            }
             let folded0 = _mm256_add_epi32(total0, _mm256_permutevar8x32_epi32(total0, swap_idx));
             let folded1 = _mm256_add_epi32(total1, _mm256_permutevar8x32_epi32(total1, swap_idx));
             let dy = _mm256_set1_ps(yb.d);
