@@ -4124,6 +4124,72 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore]
+    fn benchmark_vnni_shapes() {
+        use std::time::Instant;
+        if !raw_k_vnni_available() {
+            eprintln!("no VNNI; skip shapes");
+            return;
+        }
+        let mut rng = 0x55aa_1234_9876_4321u64;
+        for (ty, rows, cols) in [
+            (TensorType::Q6_K, 1536usize, 8960usize),
+            (TensorType::Q4_K, 1536usize, 8960usize),
+            (TensorType::Q4_K, 8960usize, 1536usize),
+        ] {
+            let nb = cols / 256;
+            let mut data = Vec::new();
+            for _ in 0..rows {
+                data.extend_from_slice(&build_row(ty, cols, &mut rng).0);
+            }
+            let bytes = data.len();
+            let packed = if ty == TensorType::Q4_K {
+                x86_packed::pack_q4(&data, rows, cols).unwrap()
+            } else {
+                x86_packed::pack_q6(&data, rows, cols).unwrap()
+            };
+            let q6 = ty == TensorType::Q6_K;
+            let block = if q6 { core::mem::size_of::<x86_packed::Q6Block>() } else { core::mem::size_of::<x86_packed::Q4Block>() };
+            let mut q8 = vec![BlockQ8_K::default(); nb];
+            let x: Vec<f32> = (0..cols).map(|i| rand_f32(&mut rng, 1.5) + 0.01*(i%7) as f32).collect();
+            let mut q8full = vec![BlockQ8_K::default(); cols.div_ceil(256)];
+            scalar::quantize_row_q8_k(&x, &mut q8full[..cols/256]);
+            q8.copy_from_slice(&q8full[..nb]);
+            let yref = &q8[..nb];
+            for tasks in [4usize, 8, 16, 32] {
+                let rp = rows / tasks;
+                let mut out = vec![0.0f32; rows];
+                let t = Instant::now();
+                for _ in 0..5 {
+                    std::thread::scope(|scope| {
+                        for (i, chunk) in out.chunks_mut(rp).enumerate() {
+                            let start = i * (rp / 8) * nb * block;
+                            let end = start + (rp / 8) * nb * block;
+                            let pslice = &packed[start..end];
+                            scope.spawn(move || unsafe {
+                                if q6 {
+                                    if x86::prefer_vnni256_q6() {
+                                        x86_packed::gemv_q6_vnni256(pslice, nb, yref, chunk);
+                                    } else {
+                                        x86_packed::gemv_q6(pslice, nb, yref, chunk);
+                                    }
+                                } else if raw_k_vnni_available() && x86::bmi2_available() {
+                                    x86_packed::gemv_q4(pslice, nb, yref, chunk);
+                                } else {
+                                    x86_packed::gemv_q4_avx2(pslice, nb, yref, chunk);
+                                }
+                            });
+                        }
+                    });
+                }
+                let secs = t.elapsed().as_secs_f64() / 5.0;
+                eprintln!("SHAPE {ty:?} {rows}x{cols} tasks={tasks}: {:.2} ms, {:.1} GB/s", secs * 1e3, bytes as f64 / secs / 1e9);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
     fn benchmark_decode_profile() {
         use std::time::Instant;
         if !raw_k_vnni_available() {

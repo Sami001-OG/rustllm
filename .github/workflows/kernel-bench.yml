@@ -16,6 +16,7 @@ jobs:
       - name: Isolated VNNI kernel timing
         run: |
           cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_kernels -- --ignored --nocapture
+          cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_shapes -- --ignored --nocapture
           cargo test --release --locked -p rustllm-kernels --lib benchmark_decode_profile -- --ignored --nocapture
 
       - name: AMX prefill parity and timing
