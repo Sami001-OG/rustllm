@@ -294,7 +294,7 @@ unsafe fn unpack_field6(ptr: *const u8) -> u64 {
         mask = in(reg) 0x3F3F_3F3F_3F3F_3F3Fu64,
         src = in(reg) raw,
         out = out(reg) out,
-        options(nostack, nomem, pure)
+        options(nostack, nomem, pure, att_syntax)
     );
     out
 }
