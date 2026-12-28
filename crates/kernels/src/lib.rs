@@ -153,6 +153,31 @@ pub use x86_packed::X86Packed;
 #[cfg(not(target_arch = "x86_64"))]
 pub struct AmxPacked(Vec<u8>);
 
+/// Placeholder on targets without x86 packed kernels.
+#[cfg(not(target_arch = "x86_64"))]
+pub struct X86Packed(Vec<u8>);
+
+#[cfg(not(target_arch = "x86_64"))]
+impl X86Packed {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+impl core::ops::Deref for X86Packed {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 #[cfg(not(target_arch = "x86_64"))]
 impl AmxPacked {
     pub fn as_bytes(&self) -> &[u8] {
@@ -891,14 +916,22 @@ impl<'a> MatWeight<'a> {
             {
                 return Err("x86 packed layout requires Q4_K/Q6_K with rows % 8 == 0".into());
             }
-            let need = x86_packed::packed_bytes_x86(self.ty, self.nrows, self.ncols)
-                .ok_or_else(|| "x86 packed layout requires Q4_K/Q6_K rows % 8 == 0".to_string())?;
-            if p.len() != need {
-                return Err(format!(
-                    "x86 packed {} data length {} != expected {need}",
-                    self.ty.name(),
-                    p.len()
-                ));
+            #[cfg(target_arch = "x86_64")]
+            {
+                let need = x86_packed::packed_bytes_x86(self.ty, self.nrows, self.ncols)
+                    .ok_or_else(|| "x86 packed layout requires Q4_K/Q6_K rows % 8 == 0".to_string())?;
+                if p.len() != need {
+                    return Err(format!(
+                        "x86 packed {} data length {} != expected {need}",
+                        self.ty.name(),
+                        p.len()
+                    ));
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = p;
+                return Err("x86 packed layout is only available on x86_64".into());
             }
         }
         self.x86_packed = packed;

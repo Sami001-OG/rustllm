@@ -744,9 +744,22 @@ fn forward_chunk<B: Backend>(
                     backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
                 }
                 if prof { p_gu += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
-                for t in 0..n {
-                    let (_, gate_after) = sc.gate.split_at_mut(t * ffn);
-                    backend.swiglu(&mut gate_after[..ffn], &sc.up[t * ffn..(t + 1) * ffn]);
+                if n > 1 {
+                    let gate_ptr = sc.gate.as_mut_ptr() as usize;
+                    let up = &sc.up[..n * ffn];
+                    let threads = backend.threads();
+                    backend.parallel_for(n, threads, &|_, t| unsafe {
+                        let gate = core::slice::from_raw_parts_mut(
+                            (gate_ptr as *mut f32).add(t * ffn),
+                            ffn,
+                        );
+                        backend.swiglu(gate, &up[t * ffn..(t + 1) * ffn]);
+                    });
+                } else {
+                    for t in 0..n {
+                        let (_, gate_after) = sc.gate.split_at_mut(t * ffn);
+                        backend.swiglu(&mut gate_after[..ffn], &sc.up[t * ffn..(t + 1) * ffn]);
+                    }
                 }
 
                 if prof { p_norm += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }

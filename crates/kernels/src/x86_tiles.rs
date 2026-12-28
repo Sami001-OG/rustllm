@@ -159,15 +159,15 @@ macro_rules! kernel {
                     while r + 2 <= rows {
                         let mut s0 = _mm512_setzero_ps();
                         let mut s1 = _mm512_setzero_ps();
-                        let m0base = x86_rows.as_ptr().add((r / 8) * nb * 1184 + 1024);
-                        let m1base = x86_rows.as_ptr().add(((r + 1) / 8) * nb * 1184 + 1024);
+                        let m0base = x86_rows.as_ptr().add((r / 8) * nb * 1216 + 1024);
+                        let m1base = x86_rows.as_ptr().add(((r + 1) / 8) * nb * 1216 + 1024);
                         for b in 0..nb {
                             let (a, c) = block4_pair(
                                 x.get_unchecked(r * nb + b),
                                 x.get_unchecked((r + 1) * nb + b),
                                 tile.get_unchecked(b),
-                                m0base.add(b * 1184),
-                                m1base.add(b * 1184),
+                                m0base.add(b * 1216),
+                                m1base.add(b * 1216),
                                 r % 8,
                                 (r + 1) % 8,
                             );
@@ -189,13 +189,13 @@ macro_rules! kernel {
                     let row_meta = if x86_rows.is_empty() {
                         core::ptr::null()
                     } else {
-                        unsafe { x86_rows.as_ptr().add((r / 8) * nb * 1184 + 1024) }
+                        unsafe { x86_rows.as_ptr().add((r / 8) * nb * 1216 + 1024) }
                     };
                     for b in 0..nb {
                         let meta = if row_meta.is_null() {
                             row_meta
                         } else {
-                            unsafe { row_meta.add(b * 1184) }
+                            unsafe { row_meta.add(b * 1216) }
                         };
                         sum = _mm512_add_ps(
                             sum,
