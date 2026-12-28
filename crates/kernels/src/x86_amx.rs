@@ -214,11 +214,14 @@ unsafe fn load_b(tile: u8, ptr: *const u8) {
 
 #[inline(always)]
 unsafe fn load_a(tile: u8, ptr: *const u8, stride: usize) {
+    let dbg = std::env::var_os("RUSTLLM_AMX_DEBUG").is_some();
+    if dbg { eprintln!("AMX load_a enter tile={tile} ptr={:p} align={} stride={stride}", ptr, (ptr as usize) & 63); }
     match tile {
         2 => asm!("tileloadd ({0},{1}), %tmm2", in(reg) ptr, in(reg) stride, options(nostack, readonly, att_syntax)),
         3 => asm!("tileloadd ({0},{1}), %tmm3", in(reg) ptr, in(reg) stride, options(nostack, readonly, att_syntax)),
         _ => unreachable!(),
     }
+    if dbg { eprintln!("AMX load_a exit tile={tile}"); }
 }
 
 #[inline(always)]
