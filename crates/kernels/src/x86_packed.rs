@@ -155,7 +155,7 @@ pub(crate) fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<X86Pack
         return Err(format!("Q4_K raw length {} != {need}", data.len()));
     }
     let blocks = nrows / 8 * nb;
-    let chunks = blocks * (core::mem::size_of::<Q4Block>() / 64);
+    let chunks = (blocks * core::mem::size_of::<Q4Block>()).div_ceil(64);
     let mut storage: Vec<AlignedChunk> = Vec::new();
     storage.try_reserve_exact(chunks).map_err(|_| "Q4_K packed allocation failed".to_string())?;
     storage.resize(chunks, AlignedChunk::zeroed());
@@ -202,7 +202,7 @@ pub(crate) fn pack_q6(data: &[u8], nrows: usize, ncols: usize) -> Result<X86Pack
         return Err(format!("Q6_K raw length {} != {need}", data.len()));
     }
     let blocks = nrows / 8 * nb;
-    let chunks = blocks * (core::mem::size_of::<Q6Block>() / 64);
+    let chunks = (blocks * core::mem::size_of::<Q6Block>()).div_ceil(64);
     let mut storage: Vec<AlignedChunk> = Vec::new();
     storage.try_reserve_exact(chunks).map_err(|_| "Q6_K packed allocation failed".to_string())?;
     storage.resize(chunks, AlignedChunk::zeroed());
