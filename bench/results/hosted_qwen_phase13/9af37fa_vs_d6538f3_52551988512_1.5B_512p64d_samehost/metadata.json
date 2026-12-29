@@ -1,0 +1,376 @@
+{
+  "schema": 1,
+  "generated_utc": "2026-12-29T15:28:34.786225+00:00",
+  "workflow": {
+    "repository": "Sami001-OG/rustllm",
+    "commit": "745b7b84e8db577bd485d71da6294252ca3244d8",
+    "ref": "refs/heads/phase13-kv",
+    "run_id": "52551988512",
+    "run_number": "480",
+    "event": "workflow_dispatch",
+    "runner_name": "GitHub Actions 1000003774",
+    "runner_os": "Linux",
+    "image_os": "ubuntu26",
+    "image_version": "20261214.36.1"
+  },
+  "revisions": {
+    "baseline": "9af37fa",
+    "candidate": "d6538f3",
+    "baseline_commit": "9af37fa4e295808a002f5dacbb32410a73730f03",
+    "candidate_commit": "d6538f3c1a2a31567ecb9dfef5413962648dedc7",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "cargo": "cargo 1.101.0 (6b5fa4792 2026-12-16)"
+  },
+  "workload": {
+    "model": "1.5B",
+    "prompt_tokens": 512,
+    "decode_tokens": 64,
+    "threads": 4,
+    "ctx_size": 2048,
+    "pairs": 6,
+    "prompt_sha256": "7993552f73693d7d789fd68023565e592484ed9d5a78d4089adad523e6ee64ab"
+  },
+  "hardware": {
+    "platform": "Linux-7.0.0-1021-aws-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "logical_cpus": 4,
+    "lscpu": [
+      "Architecture:                            x86_64",
+      "CPU(s):                                  4",
+      "Vendor ID:                               GenuineIntel",
+      "Model name:                              Intel(R) Xeon(R) 6975P-C",
+      "Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc arch_perfmon rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq monitor vmx ssse3 fma cx16 pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves avx_vnni avx512_bf16 wbnoinvd ida arat vnmi avx512vbmi umip pku ospke waitpkg avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg tme avx512_vpopcntdq rdpid bus_lock_detect cldemote movdiri movdir64b md_clear serialize amx_bf16 avx512_fp16 amx_tile amx_int8 flush_l1d arch_capabilities"
+    ],
+    "amx_tile": true,
+    "amx_int8": true,
+    "avx512_vnni": true,
+    "avx2": true
+  },
+  "model": {
+    "path": "models/test.gguf",
+    "exists": true,
+    "bytes": 986048768,
+    "sha256": "1adf0b11065d8ad2e8123ea110d1ec956dab4ab038eab665614adba04b6c3370"
+  },
+  "tokenizer": {
+    "expected_tokens": 512,
+    "rev_a": "9af37fa",
+    "rev_a_tokens": 512,
+    "rev_b": "d6538f3",
+    "rev_b_tokens": 512,
+    "ids_identical": true,
+    "prompt_sha256": "7993552f73693d7d789fd68023565e592484ed9d5a78d4089adad523e6ee64ab"
+  },
+  "logits": {
+    "rev_a": "9af37fa",
+    "rev_b": "d6538f3",
+    "logits": 151936,
+    "byte_identical": true,
+    "rev_a_sha256": "04781b9f484506c3d22bac79cfa1142a07045e3386e37f6fd15b3c7d7ed4ee6a",
+    "rev_b_sha256": "04781b9f484506c3d22bac79cfa1142a07045e3386e37f6fd15b3c7d7ed4ee6a",
+    "max_abs": 0.0,
+    "rev_a_top": 856,
+    "rev_b_top": 856,
+    "all_finite": true
+  },
+  "summary": {
+    "schema": 1,
+    "baseline_rev": "9af37fa",
+    "candidate_rev": "d6538f3",
+    "delta_definition": "d6538f3 - 9af37fa",
+    "pairs": 6,
+    "prompt_tokens": 512,
+    "decode_tokens": 64,
+    "n_predict": 65,
+    "threads": 4,
+    "ctx_size": 2048,
+    "binaries": {
+      "9af37fa": {
+        "rustllm_bench_bytes": 863144,
+        "rustllm_bench_sha256": "dbef51a703b99f3baa963796aff19b1cda083fa384e8cfa514157306418eda56",
+        "rustllm_cli_bytes": 954000,
+        "rustllm_cli_sha256": "50037a7bb6547bfdf30600c47598d79b36d094e1cbb47330b7719b443015211b"
+      },
+      "d6538f3": {
+        "rustllm_bench_bytes": 864976,
+        "rustllm_bench_sha256": "cca8ecfb36effe3a3805926da900199f9011a91925f1eea317148968d099d2e8",
+        "rustllm_cli_bytes": 955928,
+        "rustllm_cli_sha256": "a4f0eee9301166be28edb9e5016153211def70dd5cdc4b270ae7f84a278166d0"
+      }
+    },
+    "paired_stats": {
+      "prefill": {
+        "rustllm_median": 194.7345,
+        "llama_cpp_median": 195.8845,
+        "median_pair_delta": -0.4054999999999893,
+        "wins": 2,
+        "ties": 0,
+        "pairs": 6,
+        "ci95": [
+          -2.984000000000009,
+          1.1059999999999945
+        ]
+      },
+      "decode": {
+        "rustllm_median": 28.073,
+        "llama_cpp_median": 27.197499999999998,
+        "median_pair_delta": 0.9320000000000004,
+        "wins": 6,
+        "ties": 0,
+        "pairs": 6,
+        "ci95": [
+          0.5920000000000023,
+          1.2660000000000018
+        ]
+      }
+    },
+    "peak_rss_mb_median": {
+      "9af37fa": 3265.82,
+      "d6538f3": 3265.82
+    },
+    "raw_samples": {
+      "records": [
+        {
+          "pair": 1,
+          "order": [
+            "9af37fa",
+            "d6538f3"
+          ],
+          "rev": "9af37fa",
+          "prefill_tok_s": 190.929,
+          "decode_tok_s": 27.051,
+          "peak_rss_mb": 3265.81,
+          "prefill_ms": 2681.621,
+          "decode_ms_per_tok": 36.967,
+          "prompt_tokens": 512,
+          "decode_tokens_measured": 64,
+          "file": "results/pair-01-9af37fa.json"
+        },
+        {
+          "pair": 1,
+          "order": [
+            "9af37fa",
+            "d6538f3"
+          ],
+          "rev": "d6538f3",
+          "prefill_tok_s": 191.917,
+          "decode_tok_s": 27.643,
+          "peak_rss_mb": 3265.88,
+          "prefill_ms": 2667.813,
+          "decode_ms_per_tok": 36.175,
+          "prompt_tokens": 512,
+          "decode_tokens_measured": 64,
+          "file": "results/pair-01-d6538f3.json"
+        },
+        {
+          "pair": 2,
+          "order": [
+            "d6538f3",
+            "9af37fa"
+          ],
+          "rev": "d6538f3",
+          "prefill_tok_s": 193.993,
+          "decode_tok_s": 28.018,
+          "peak_rss_mb": 3265.76,
+          "prefill_ms": 2639.266,
+          "decode_ms_per_tok": 35.691,
+          "prompt_tokens": 512,
+          "decode_tokens_measured": 64,
+          "file": "results/pair-02-d6538f3.json"
+        },
+        {
+          "pair": 2,
+          "order": [
+            "d6538f3",
+            "9af37fa"
+          ],
+          "rev": "9af37fa",
+          "prefill_tok_s": 196.977,
+          "decode_tok_s": 26.752,
+          "peak_rss_mb": 3265.82,
+          "prefill_ms": 2599.289,
+          "decode_ms_per_tok": 37.38,
+          "prompt_tokens": 512,
+          "decode_tokens_measured": 64,
+          "file": "results/pair-02-9af37fa.json"
+        },
+        {
+          "pair": 3,
+          "order": [
+            "9af37fa",
+            "d6538f3"
+          ],
+          "rev": "9af37fa",
+          "prefill_tok_s": 198.04,
+          "decode_tok_s": 27.596,
+          "peak_rss_mb": 3265.7,
+          "prefill_ms": 2585.336,
+          "decode_ms_per_tok": 36.237,
+          "prompt_tokens": 512,
+          "decode_tokens_measured": 64,
+          "file": "results/pair-03-9af37fa.json"
+        },
+        {
+          "pair": 3,
+          "order": [
+            "9af37fa",
+            "d6538f3"
+          ],
+          "rev": "d6538f3",
+          "prefill_tok_s": 197.8,
+          "decode_tok_s": 28.571,
+          "peak_rss_mb": 3265.72,
+          "prefill_ms": 2588.478,
+          "decode_ms_per_tok": 35.0,
+          "prompt_tokens": 512,
+          "decode_tokens_measured": 64,
+          "file": "results/pair-03-d6538f3.json"
+        },
+        {
+          "pair": 4,
+          "order": [
+            "d6538f3",
+            "9af37fa"
+          ],
+          "rev": "d6538f3",
+          "prefill_tok_s": 195.898,
+          "decode_tok_s": 28.434,
+          "peak_rss_mb": 3265.82,
+          "prefill_ms": 2613.599,
+          "decode_ms_per_tok": 35.169,
+          "prompt_tokens": 512,
+          "decode_tokens_measured": 64,
+          "file": "results/pair-04-d6538f3.json"
+        },
+        {
+          "pair": 4,
+          "order": [
+            "d6538f3",
+            "9af37fa"
+          ],
+          "rev": "9af37fa",
+          "prefill_tok_s": 194.792,
+          "decode_tok_s": 27.354,
+          "peak_rss_mb": 3265.87,
+          "prefill_ms": 2628.447,
+          "decode_ms_per_tok": 36.558,
+          "prompt_tokens": 512,
+          "decode_tokens_measured": 64,
+          "file": "results/pair-04-9af37fa.json"
+        },
+        {
+          "pair": 5,
+          "order": [
+            "9af37fa",
+            "d6538f3"
+          ],
+          "rev": "9af37fa",
+          "prefill_tok_s": 194.305,
+          "decode_tok_s": 27.119,
+          "peak_rss_mb": 3265.87,
+          "prefill_ms": 2635.029,
+          "decode_ms_per_tok": 36.874,
+          "prompt_tokens": 512,
+          "decode_tokens_measured": 64,
+          "file": "results/pair-05-9af37fa.json"
+        },
+        {
+          "pair": 5,
+          "order": [
+            "9af37fa",
+            "d6538f3"
+          ],
+          "rev": "d6538f3",
+          "prefill_tok_s": 193.734,
+          "decode_tok_s": 28.008,
+          "peak_rss_mb": 3265.82,
+          "prefill_ms": 2642.797,
+          "decode_ms_per_tok": 35.705,
+          "prompt_tokens": 512,
+          "decode_tokens_measured": 64,
+          "file": "results/pair-05-d6538f3.json"
+        },
+        {
+          "pair": 6,
+          "order": [
+            "d6538f3",
+            "9af37fa"
+          ],
+          "rev": "d6538f3",
+          "prefill_tok_s": 195.476,
+          "decode_tok_s": 28.128,
+          "peak_rss_mb": 3265.82,
+          "prefill_ms": 2619.249,
+          "decode_ms_per_tok": 35.552,
+          "prompt_tokens": 512,
+          "decode_tokens_measured": 64,
+          "file": "results/pair-06-d6538f3.json"
+        },
+        {
+          "pair": 6,
+          "order": [
+            "d6538f3",
+            "9af37fa"
+          ],
+          "rev": "9af37fa",
+          "prefill_tok_s": 197.691,
+          "decode_tok_s": 27.276,
+          "peak_rss_mb": 3265.82,
+          "prefill_ms": 2589.894,
+          "decode_ms_per_tok": 36.662,
+          "prompt_tokens": 512,
+          "decode_tokens_measured": 64,
+          "file": "results/pair-06-9af37fa.json"
+        }
+      ],
+      "rev_a_prefill_tok_s": [
+        190.929,
+        196.977,
+        198.04,
+        194.792,
+        194.305,
+        197.691
+      ],
+      "rev_a_decode_tok_s": [
+        27.051,
+        26.752,
+        27.596,
+        27.354,
+        27.119,
+        27.276
+      ],
+      "rev_b_prefill_tok_s": [
+        191.917,
+        193.993,
+        197.8,
+        195.898,
+        193.734,
+        195.476
+      ],
+      "rev_b_decode_tok_s": [
+        27.643,
+        28.018,
+        28.571,
+        28.434,
+        28.008,
+        28.128
+      ],
+      "rev_a_peak_rss_mb": [
+        3265.81,
+        3265.82,
+        3265.7,
+        3265.87,
+        3265.87,
+        3265.82
+      ],
+      "rev_b_peak_rss_mb": [
+        3265.88,
+        3265.76,
+        3265.72,
+        3265.82,
+        3265.82,
+        3265.82
+      ]
+    }
+  }
+}

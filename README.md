@@ -1015,19 +1015,18 @@ AVX2 prefill remains 5–12% behind. These are hosted hardware-specific measurem
 not a universal leadership claim; full methodology, disclosures, byte/RSS data and
 residual gaps are in the results README.
 
-### Phase 13 — Latest hosted CPU results (`9af37fa`)
-`9af37fa` (1.5B Q4_K_M, 4 threads, six alternating pairs, **954,000-byte** x86_64 binary) ran
-21/16, 128/64 and 512/64 prompt/decode scopes. Full-prompt parity passed on all three:
-21/21, 128/128 and 512/512 tokenizer IDs, exact logits (cosine 1.0, max_diff 0.0), and
-byte-identical auto/scalar greedy text; 512-token parity is full-prompt by default (2048 keeps
-an explicit 128-token limit). Method, flags, raw data and earlier revisions:
-[`bench/results/hosted_qwen_phase13/README.md`](bench/results/hosted_qwen_phase13/README.md).
+### Phase 13 — Hosted CPU results (`b65b220`)
 
-On 512p/64d EPYC 9V74 (AVX-512 VNNI, no AMX flags), rustllm won prefill (+18.99 tok/s, 6/6) but
-lost decode (-1.21 tok/s, 0/6). On AVX2-only EPYC 7763 it lost median prefill/decode at 21/16
-(-2.89/-1.49 tok/s; 1/6 wins) and 128/64 (-8.08/-2.32; 0/6). These are hardware- and n=6
-shared-runner measurements with synthetic llama.cpp streams and separate prefill/decode
-processes; do not generalize across CPUs or to earlier revisions (archived separately).
+On EPYC 9V74 with VNNI, rustllm beat llama.cpp in all 18 prefill pairs across three
+four-thread Qwen2.5 Q4_K_M runs. Median paired gains were +19.07 and +19.95 tok/s for
+1.5B (512 prompt / 64 decode tokens) and +18.37 tok/s for 3B (128/64).
+Decode gains were smaller (+0.65, +0.82 and +0.24 tok/s); all three 95% intervals
+included zero. Peak RSS was higher for rustllm. The x86_64 CLI was **955,928 bytes**.
+
+All three runs matched tokenizer IDs and produced exact auto/scalar logits and identical
+eight-token greedy text on the full prompt. Earlier `9af37fa` runs on AVX2-only EPYC
+7763 trailed in both phases. Shared runners and llama-bench's separate synthetic workloads
+limit comparisons. See [raw data, CPU flags and failed checks](bench/results/hosted_qwen_phase13/README.md).
 
 ### Phase 9 — Paired CPU benchmark matrix
 
