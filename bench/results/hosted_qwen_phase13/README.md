@@ -1,10 +1,14 @@
 # Phase 13 hosted CPU results
 
+This directory archives several Phase 13 hosted revisions and workloads; sections below differ in
+commit, model size (1.5B or 7B), prompt/decode scope (21/16, 128/64 or 512/64), and CPU class. They
+are not one uniform same-size or same-scope matrix.
+
 Public `ubuntu-latest` runners, 4 threads, F16 KV, context 2048, 6 paired repetitions.
 Both engines use revision-pinned Qwen2.5 Instruct Q4_K_M GGUF files (model SHA-256 checked by the workflow):
 1.5B = `986,048,768` bytes (`1adf0b...f3370`); 7B = `4,683,074,240` bytes (`65b8fc...21423`).
-All rustllm runs used a **958,360-byte** x86_64 CPU binary (`<960,000`). llama.cpp revision:
-`fd36a77cf9f29abaabf0ab43dbd0667110077e15`.
+All archived rustllm runs in this directory used a **958,360-byte** x86_64 CPU binary (`<960,000`).
+llama.cpp revision: `fd36a77cf9f29abaabf0ab43dbd0667110077e15`.
 
 Rates are tokens/s. Paired deltas are median within-pair differences (rustllm - llama.cpp) with the
 exact 95% sign interval, recomputed from each `case-001.json` `raw_samples` with `bench/paired_stats.py`.
@@ -26,13 +30,13 @@ Workload: short prompt (21 tokens), 16 measured decode tokens. All 7 runs succee
 | [52505532706](ff5083b_52505532706_1.5B_xeon8573c/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52505532706)) | 1.5B | Intel Xeon Platinum 8573C; AVX2 + AVX-512F/BW/VNNI, AMX flags not exposed | 1905.64 | 90.84 / 81.40; **+10.09** [+7.98, +12.89], 6/6 | 25.20 / 23.14; **+2.28** [+1.15, +2.94], 6/6 |
 | [52506934231](ff5083b_52506934231_1.5B_epyc9v74/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52506934231)) | 1.5B | AMD EPYC 9V74; AVX2 + AVX-512F/BW/VNNI, non-AMX | 1899.14 | 119.91 / 92.53; **+28.25** [+23.67, +54.81], 6/6 | 33.56 / 31.98; **+1.53** [+0.85, +2.77], 6/6 |
 
-Logit parity (absolute `logit-parity.json` values match the corresponding Phase 12 artifacts):
+Logit parity for `ff5083b` (absolute `logit-parity.json` values match the corresponding Phase 12 artifacts):
 1.5B non-AMX cosine `0.9968152506421591`, max diff `1.078691005706787`, top token 220 both
 (EPYC 9V45, EPYC 9V74, Xeon Platinum 8573C);
 1.5B AMX cosine `0.9952992748763938`, max diff `1.3047504425048828`, top token 220 both
 (Xeon 6975P-C);
 7B cosine `0.9997826583119075`, max diff `0.7686276435852051`, top token 220 both.
-Tokenizer match true for all seven; auto/scalar greedy text identical for all seven
+Tokenizer match true for all seven `ff5083b` runs; auto/scalar greedy text identical for all seven
 (` 11, 13,\n`). This is an Auto-vs-scalar CPU parity check, not a GPU-vs-scalar parity claim.
 
 ## Kernel-only timing evidence (not model throughput)
@@ -81,18 +85,72 @@ Both runs used the same 1.5B model and 958,360-byte binary as above.
   - scalar: ` The optimized results are the best results for`
 - Parity prompt logits still had matching top token 576 (cosine `0.9977313900710427`, max diff
   `0.9557515382766724`), so token-level logits were close but greedy decoding diverged.
-- No `case-001.json`, throughput table, peak-RSS samples, or tokenizer comparison were produced:
-  the workflow failed before the matrix/tokenizer-report stages. Its `metadata.json` records
-  `"tokenizer": null`; metadata, hardware, logit parity and the mismatched auto/scalar texts are preserved.
+- No `case-001.json`, throughput table, peak-RSS samples, or tokenizer comparison were produced for
+  this `ac34676` run: the workflow failed before the matrix/tokenizer-report stages. Its
+  `metadata.json` records `"tokenizer": null`; metadata, hardware, logit parity and the mismatched
+  auto/scalar texts are preserved.
+
+## Revision `bc7c4a7`
+
+Diagnostic replay revision. Two manual 1.5B runs requested the same **512 prompt tokens / 64 decode
+tokens**, 4 threads, ctx 2048, 6 repeats. One completed the paired matrix; the other stopped at the
+strict greedy parity gate and produced the incremental Engine diagnostic. Both used the same
+958,360-byte binary, matched `512/512` tokenizer IDs on the full selected prompt, and ran the
+scalar/logit/greedy gate on the capped **128-token parity prefix**.
+
+### Successful paired run: 512 prompt tokens / 64 decode tokens
+
+- [52514878999](bc7c4a7_52514878999_1.5B_512p64d/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52514878999)),
+  Intel Xeon 6975P-C. `hardware.txt` flags include `amx_tile`, `amx_int8`, `amx_bf16` and
+  `avx512_vnni`; AMX capability is confirmed from the flags, not inferred from the CPU name.
+- Peak RAM: rustllm VmHWM **3265.82 MiB**; llama.cpp prefill 2016.57 MiB, decode 2037.52 MiB,
+  pair max 2037.52 MiB (rustllm / llama.cpp pair max 1.60x).
+- Prefill: rustllm 217.34, llama.cpp 260.85, paired delta **-43.87** [-46.36, -42.09], 0/6.
+- Decode: rustllm 29.10, llama.cpp 20.40, paired delta **+8.76** [+7.99, +8.81], 6/6.
+- Parity: full 512-token tokenizer match true; 128-token parity-prefix logits cosine
+  `0.9976887165252166`, max diff `0.9663292169570923`, top token 576 both; auto/scalar greedy text
+  both exactly ` The optimized results are the best results for`. CLI smoke used the full 512-token
+  prompt and generated 8 tokens.
+
+### Failed strict gate with reproduced diagnostic: 512 prompt tokens / 64 decode tokens
+
+- [52516486402](bc7c4a7_52516486402_1.5B_512p64d_failed/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52516486402)),
+  AMD EPYC 9V74. `hardware.txt` flags include `avx512_vnni` and no `amx_*` flags (non-AMX confirmed
+  from flags); concluded **failure**.
+- Full selected prompt tokenizer parity passed before the greedy gate: `512/512` IDs, match true.
+- Strict greedy gate failed on the **128-token parity prefix**:
+  - auto: ` The optimized results are 1.5` (IDs `[576, 33340, 3059, 525, 220, 16, 13, 20]`)
+  - scalar: ` The optimized results are the best results for` (IDs `[576, 33340, 3059, 525, 279, 1850, 3059, 369]`)
+  - first differing generated token index **4**: auto `220` vs scalar `279`.
+- Diagnostic (`parity-mismatch.json` / `parity-mismatch.log`) reproduced both actual outputs with
+  incremental Engine replay: `auto_text_matches_actual=true`, `scalar_text_matches_actual=true`,
+  `divergence_reproduced=true`.
+- At divergence: auto top-5 `220:20.357931, 279:20.303278, 2500:20.187044, 3118:20.133108,
+  304:20.008699`, margin `0.054653`; scalar top-5 `279:20.323277, 2500:20.305948, 504:20.172281,
+  220:20.092949, 3118:19.986301`, margin `0.017328`; logits cosine `0.9986158894595023`, max diff
+  `1.1159586906433105`, top-1 mismatch.
+- The earlier 128-token parity-prefix logits gate itself passed: cosine
+  `0.9977313900710427`, max diff `0.9557515382766724`, top token 576 both. No paired throughput,
+  peak-RSS samples, or `case-001.json` were produced for this failed run; exact auto/scalar parity
+  outputs, diagnostic JSON/log, tokenizer parity, metadata, hardware and smoke logs are preserved.
+  Raw diagnostic step logits were temporary and are not archived.
 
 ## Caveats
 
-- Shared, heterogeneous public runners; CPU model/flags vary between runs and AMX exposure can differ
-  even within one CPU name. Compare paired samples within a run; the 7 `ff5083b` short runs include six
-  1.5B runs across non-AMX VNNI and AMX hosts plus one 7B EPYC 9V74 run, while the `ac34676` 128p host
-  is AVX2-only and has a different workload.
+- **512 timing vs 128 parity:** paired timing in the 512p/64d runs measures the full 512-token
+  prompt and 64 decode passes, while the scalar/logit/greedy parity gate uses the capped 128-token
+  prefix (`parity_prompt_tokens: 128`) and 8 greedy decode tokens. The 128p/64d `ac34676` run matches
+  its timing and parity prompt at 128 tokens. CLI smoke runs the full selected prompt with `-n 8`.
+  Do not conflate 512-token timing with the 128-token parity workload.
+- Shared, heterogeneous public runners; CPU model/flags vary between runs and AMX exposure can
+  differ even within one CPU name. This directory is not all the same model size, workload or
+  revision: seven `ff5083b` short runs use 21 prompt / 16 decode tokens (six 1.5B plus one 7B),
+  `ac34676` adds a 1.5B 128p/64d success and a 1.5B 512p/64d failure, and `bc7c4a7` adds a 1.5B
+  512p/64d success plus a 1.5B 512p/64d failed diagnostic replay. Compare paired samples only
+  within a row/run and hardware class.
 - `n=6` sign intervals are very wide (as shown) and are descriptive, not proof of significance.
 - rustllm peak RSS is process VmHWM; llama.cpp RSS is per-invocation `ru_maxrss` (prefill/decode separate
   processes), and warmup/repacking/page-fault scopes differ.
-- The `ac34676` 512p parity check used a 128-token capped parity prompt per workflow metadata; the greedy
-  gate failure is preserved as evidence and was not retried or hidden.
+- The 512p parity gates (`ac34676` and `bc7c4a7`) use a 128-token capped parity prompt per workflow
+  metadata; strict gate failures are preserved as evidence and were not retried or hidden. The
+  `bc7c4a7` failure was reproduced by the diagnostic-only incremental replay, not by weakening gates.
