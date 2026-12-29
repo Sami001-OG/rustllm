@@ -1,19 +1,409 @@
-name: x86 VNNI kernel bench
+name: same-host A/B f125eaf vs 4d93be7
+run-name: samehost-f125eaf-vs-4d93be7
+
 on:
   workflow_dispatch:
+
 permissions:
   contents: read
+
+env:
+  MODEL_SIZE: "1.5B"
+  THREADS: "4"
+  PROMPT_TOKENS: "512"
+  DECODE_TOKENS: "64"
+  CTX_SIZE: "2048"
+  PAIRS: "6"
+  REV_A: "f125eaf"
+  REV_B: "4d93be7"
+
 jobs:
-  bench:
+  ab:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - uses: dtolnay/rust-toolchain@stable
-      - name: CPU
-        run: lscpu | grep -E 'Model name|Flags' | cut -c1-260
-      - name: AVX2 parity and paired tile timing
+
+      - name: Prepare prompt, worktrees and pinned 1.5B model
+        shell: bash
         run: |
-          cargo test --release --locked -p rustllm-kernels --lib
-          cargo test --release --locked -p rustllm-kernels --lib benchmark_avx2_q4_prefill_tiles -- --ignored --nocapture
-      - name: Isolated VNNI kernel timing
-        run: cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_kernels -- --ignored --nocapture
+          set -euo pipefail
+          mkdir -p logs results bin models
+          git cat-file -e f125eaf^{commit}
+          git cat-file -e 4d93be7^{commit}
+          git worktree add --detach "$RUNNER_TEMP/src-$REV_A" "$REV_A"
+          git worktree add --detach "$RUNNER_TEMP/src-$REV_B" "$REV_B"
+          python3 bench/prompts.py --tokens "$PROMPT_TOKENS" --decode-tokens "$DECODE_TOKENS" \
+            --output logs/prompt.txt --env | tee logs/prompt-context.env | tee -a "$GITHUB_ENV"
+          wc -c logs/prompt.txt
+          sha256sum logs/prompt.txt | tee logs/prompt-sha256.txt
+          python3 scripts/cloud_model.py --size "$MODEL_SIZE" --output models/test.gguf 2>&1 | tee logs/cloud-model.log
+          ls -l models/test.gguf | tee logs/model-size.txt
+          sha256sum models/test.gguf | tee logs/model-sha256.txt
+          {
+            echo "== uname =="
+            uname -a
+            echo "== nproc =="
+            nproc
+            echo "== lscpu =="
+            lscpu
+            echo "== memory =="
+            free -h || true
+            echo "== os-release =="
+            cat /etc/os-release || true
+          } > logs/hardware.txt
+
+      - name: Build release rustllm and rustllm-bench for both revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version | tee logs/rustc-version.txt
+          cargo --version | tee logs/cargo-version.txt
+          for rev in "$REV_A" "$REV_B"; do
+            src="$RUNNER_TEMP/src-$rev"
+            target="$RUNNER_TEMP/target-$rev"
+            echo "=== building $rev ($(git -C "$src" rev-parse HEAD)) ==="
+            CARGO_TARGET_DIR="$target" cargo build --release --locked \
+              --manifest-path "$src/Cargo.toml" --bin rustllm --bin rustllm-bench \
+              2>&1 | tee "logs/build-$rev.log"
+            mkdir -p "bin/$rev"
+            cp "$target/release/rustllm" "bin/$rev/rustllm"
+            cp "$target/release/rustllm-bench" "bin/$rev/rustllm-bench"
+            stat -c '%s' "bin/$rev/rustllm" | tee "logs/binary-size-$rev-rustllm.txt"
+            stat -c '%s' "bin/$rev/rustllm-bench" | tee "logs/binary-size-$rev-rustllm-bench.txt"
+            sha256sum "bin/$rev/rustllm" "bin/$rev/rustllm-bench" | tee "logs/binary-sha256-$rev.txt"
+          done
+
+      - name: Validate tokenizer token count and IDs for both revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for rev in "$REV_A" "$REV_B"; do
+            ./bin/$rev/rustllm tokenize -m models/test.gguf --prompt-file logs/prompt.txt --ids-only \
+              > "logs/tokenize-$rev.txt"
+          done
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          def load_ids(path):
+              lines = [l for l in Path(path).read_text(encoding="utf-8").splitlines() if l.strip()]
+              return json.loads(lines[-1])
+
+          a = load_ids(f"logs/tokenize-{os.environ['REV_A']}.txt")
+          b = load_ids(f"logs/tokenize-{os.environ['REV_B']}.txt")
+          expected = int(os.environ["PROMPT_TOKENS"])
+          out = {
+              "expected_tokens": expected,
+              "rev_a": os.environ["REV_A"],
+              "rev_a_tokens": len(a),
+              "rev_b": os.environ["REV_B"],
+              "rev_b_tokens": len(b),
+              "ids_identical": a == b,
+              "prompt_sha256": hashlib.sha256(Path("logs/prompt.txt").read_bytes()).hexdigest(),
+          }
+          Path("logs/tokenizer-match.json").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(out))
+          if len(a) != expected or len(b) != expected or a != b:
+              raise SystemExit("token count/ID validation failed")
+          PY
+
+      - name: Validate exact auto logits match between revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for rev in "$REV_A" "$REV_B"; do
+            ./bin/$rev/rustllm logits -m models/test.gguf --prompt-file logs/prompt.txt \
+              -t "$THREADS" -c "$CTX_SIZE" --kv-cache f16 --backend auto \
+              -o "logs/logits-$rev.bin" > "logs/logits-$rev.txt" 2> "logs/logits-$rev.stderr"
+          done
+          python3 - <<'PY'
+          import hashlib, json, math, os, struct
+          from pathlib import Path
+
+          def load(rev):
+              data = Path(f"logs/logits-{rev}.bin").read_bytes()
+              vals = [v for (v,) in struct.iter_unpack("<f", data)]
+              return data, vals
+
+          a_data, a = load(os.environ["REV_A"])
+          b_data, b = load(os.environ["REV_B"])
+          out = {
+              "rev_a": os.environ["REV_A"],
+              "rev_b": os.environ["REV_B"],
+              "logits": len(a),
+              "byte_identical": a_data == b_data,
+              "rev_a_sha256": hashlib.sha256(a_data).hexdigest(),
+              "rev_b_sha256": hashlib.sha256(b_data).hexdigest(),
+              "max_abs": max((abs(x - y) for x, y in zip(a, b)), default=0.0),
+              "rev_a_top": max(range(len(a)), key=a.__getitem__) if a else -1,
+              "rev_b_top": max(range(len(b)), key=b.__getitem__) if b else -1,
+              "all_finite": all(math.isfinite(v) for v in a + b),
+          }
+          Path("logs/logit-match.json").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(out))
+          if not out["byte_identical"] or not out["all_finite"] or not a:
+              raise SystemExit("exact auto logits mismatch")
+          Path(f"logs/logits-{os.environ['REV_A']}.bin").unlink()
+          Path(f"logs/logits-{os.environ['REV_B']}.bin").unlink()
+          PY
+
+      - name: Alternate-order same-host rustllm-bench A/B (6 pairs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, statistics, subprocess, sys
+          from pathlib import Path
+
+          sys.path.insert(0, "bench")
+          from paired_stats import summarize
+
+          root = Path.cwd()
+          rev_a = os.environ["REV_A"]
+          rev_b = os.environ["REV_B"]
+          prompt = Path("logs/prompt.txt").read_text(encoding="utf-8")
+          pairs = int(os.environ["PAIRS"])
+          expected_prompt = int(os.environ["PROMPT_TOKENS"])
+          expected_decode = int(os.environ["DECODE_TOKENS"])
+          threads = int(os.environ["THREADS"])
+          ctx = int(os.environ["CTX_SIZE"])
+          n_predict = expected_decode + 1
+
+          binaries = {}
+          binary_info = {}
+          for rev in (rev_a, rev_b):
+              path = Path(f"bin/{rev}/rustllm-bench")
+              binaries[rev] = path
+              data = path.read_bytes()
+              binary_info[rev] = {
+                  "rustllm_bench_bytes": len(data),
+                  "rustllm_bench_sha256": hashlib.sha256(data).hexdigest(),
+                  "rustllm_cli_bytes": Path(f"bin/{rev}/rustllm").stat().st_size,
+                  "rustllm_cli_sha256": hashlib.sha256(Path(f"bin/{rev}/rustllm").read_bytes()).hexdigest(),
+              }
+
+          records = []
+          for i in range(pairs):
+              order = [rev_a, rev_b] if i % 2 == 0 else [rev_b, rev_a]
+              for rev in order:
+                  out_path = Path(f"results/pair-{i + 1:02d}-{rev}.json")
+                  cmd = [
+                      str(binaries[rev]), "-m", "models/test.gguf", "-p", prompt,
+                      "-n", str(n_predict), "-t", str(threads), "-c", str(ctx),
+                      "--kv-cache", "f16", "--backend", "auto", "--repeat", "1", "--json",
+                  ]
+                  cp = subprocess.run(cmd, cwd=root, text=True, capture_output=True, timeout=1800)
+                  if cp.returncode != 0:
+                      raise SystemExit(f"pair {i + 1} {rev} failed rc={cp.returncode}: {cp.stderr[-1000:]}")
+                  lines = [l for l in cp.stdout.splitlines() if l.strip().startswith("{")]
+                  if not lines:
+                      raise SystemExit(f"pair {i + 1} {rev}: no JSON on stdout: {cp.stdout[-1000:]}")
+                  obj = json.loads(lines[-1])
+                  if obj.get("prompt_tokens") != expected_prompt:
+                      raise SystemExit(f"pair {i + 1} {rev}: prompt_tokens {obj.get('prompt_tokens')} != {expected_prompt}")
+                  if obj.get("decode_tokens_measured") != expected_decode:
+                      raise SystemExit(f"pair {i + 1} {rev}: decode_tokens_measured {obj.get('decode_tokens_measured')} != {expected_decode}")
+                  if obj.get("decode_tokens_requested") != n_predict:
+                      raise SystemExit(f"pair {i + 1} {rev}: decode_tokens_requested {obj.get('decode_tokens_requested')} != {n_predict}")
+                  if obj.get("threads") != threads or obj.get("ctx_size") != ctx:
+                      raise SystemExit(f"pair {i + 1} {rev}: thread/context mismatch")
+                  if obj.get("binary_size_bytes") != binary_info[rev]["rustllm_bench_bytes"]:
+                      raise SystemExit(f"pair {i + 1} {rev}: binary_size_bytes mismatch")
+                  out_path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+                  records.append({
+                      "pair": i + 1, "order": order, "rev": rev,
+                      "prefill_tok_s": obj["prefill_tok_s"],
+                      "decode_tok_s": obj["decode_tok_s"],
+                      "peak_rss_mb": obj["peak_rss_mb"],
+                      "prefill_ms": obj["prefill_ms"],
+                      "decode_ms_per_tok": obj["decode_ms_per_tok"],
+                      "prompt_tokens": obj["prompt_tokens"],
+                      "decode_tokens_measured": obj["decode_tokens_measured"],
+                      "file": str(out_path),
+                  })
+
+          def vals(rev, key):
+              return [r[key] for r in records if r["rev"] == rev]
+
+          raw = {
+              "rustllm": {
+                  "prefill_tok_s": vals(rev_b, "prefill_tok_s"),
+                  "decode_tok_s": vals(rev_b, "decode_tok_s"),
+              },
+              "llama_cpp": {
+                  "prefill_tok_s": vals(rev_a, "prefill_tok_s"),
+                  "decode_tok_s": vals(rev_a, "decode_tok_s"),
+              },
+          }
+          stats = summarize(raw)
+          summary = {
+              "schema": 1,
+              "baseline_rev": rev_a,
+              "candidate_rev": rev_b,
+              "delta_definition": f"{rev_b} - {rev_a}",
+              "pairs": pairs,
+              "prompt_tokens": expected_prompt,
+              "decode_tokens": expected_decode,
+              "n_predict": n_predict,
+              "threads": threads,
+              "ctx_size": ctx,
+              "binaries": binary_info,
+              "paired_stats": stats,
+              "peak_rss_mb_median": {
+                  rev_a: statistics.median(vals(rev_a, "peak_rss_mb")),
+                  rev_b: statistics.median(vals(rev_b, "peak_rss_mb")),
+              },
+              "raw_samples": {
+                  "records": records,
+                  "rev_a_prefill_tok_s": vals(rev_a, "prefill_tok_s"),
+                  "rev_a_decode_tok_s": vals(rev_a, "decode_tok_s"),
+                  "rev_b_prefill_tok_s": vals(rev_b, "prefill_tok_s"),
+                  "rev_b_decode_tok_s": vals(rev_b, "decode_tok_s"),
+                  "rev_a_peak_rss_mb": vals(rev_a, "peak_rss_mb"),
+                  "rev_b_peak_rss_mb": vals(rev_b, "peak_rss_mb"),
+              },
+          }
+          Path("results/summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+          Path("results/binary-sizes.json").write_text(json.dumps(binary_info, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(summary, indent=2))
+          PY
+
+      - name: Write metadata and summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, platform, subprocess
+          from pathlib import Path
+
+          def read(p):
+              q = Path(p)
+              return q.read_text(encoding="utf-8", errors="replace").strip() if q.is_file() else ""
+
+          def cmd(args):
+              try:
+                  return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT).strip()
+              except Exception as exc:
+                  return str(exc)
+
+          hardware = read("logs/hardware.txt")
+          flags = next((l.split("Flags:", 1)[1].strip() for l in hardware.splitlines() if l.strip().startswith("Flags:")), "")
+          model_path = Path("models/test.gguf")
+          model = {"path": str(model_path), "exists": model_path.is_file()}
+          if model_path.is_file():
+              model["bytes"] = model_path.stat().st_size
+              model["sha256"] = hashlib.sha256(model_path.read_bytes()).hexdigest()
+          summary = {}
+          if Path("results/summary.json").is_file():
+              summary = json.loads(Path("results/summary.json").read_text(encoding="utf-8"))
+          metadata = {
+              "schema": 1,
+              "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "workflow": {
+                  "repository": os.environ.get("GITHUB_REPOSITORY"),
+                  "commit": os.environ.get("GITHUB_SHA"),
+                  "ref": os.environ.get("GITHUB_REF"),
+                  "run_id": os.environ.get("GITHUB_RUN_ID"),
+                  "run_number": os.environ.get("GITHUB_RUN_NUMBER"),
+                  "event": os.environ.get("GITHUB_EVENT_NAME"),
+                  "runner_name": os.environ.get("RUNNER_NAME"),
+                  "runner_os": os.environ.get("RUNNER_OS"),
+                  "image_os": os.environ.get("ImageOS"),
+                  "image_version": os.environ.get("ImageVersion"),
+              },
+              "revisions": {
+                  "baseline": os.environ.get("REV_A"),
+                  "candidate": os.environ.get("REV_B"),
+                  "baseline_commit": cmd(["git", "rev-parse", os.environ.get("REV_A", "")]),
+                  "candidate_commit": cmd(["git", "rev-parse", os.environ.get("REV_B", "")]),
+                  "rustc": read("logs/rustc-version.txt") or cmd(["rustc", "--version"]),
+                  "cargo": read("logs/cargo-version.txt") or cmd(["cargo", "--version"]),
+              },
+              "workload": {
+                  "model": os.environ.get("MODEL_SIZE"),
+                  "prompt_tokens": int(os.environ.get("PROMPT_TOKENS", "0")),
+                  "decode_tokens": int(os.environ.get("DECODE_TOKENS", "0")),
+                  "threads": int(os.environ.get("THREADS", "0")),
+                  "ctx_size": int(os.environ.get("CTX_SIZE", "0")),
+                  "pairs": int(os.environ.get("PAIRS", "0")),
+                  "prompt_sha256": hashlib.sha256(Path("logs/prompt.txt").read_bytes()).hexdigest() if Path("logs/prompt.txt").is_file() else "",
+              },
+              "hardware": {
+                  "platform": platform.platform(),
+                  "machine": platform.machine(),
+                  "logical_cpus": os.cpu_count(),
+                  "lscpu": [l.strip() for l in hardware.splitlines() if l.strip().startswith(("Architecture:", "CPU(s):", "Model name:", "Vendor ID:", "Flags:"))],
+                  "amx_tile": "amx_tile" in flags,
+                  "amx_int8": "amx_int8" in flags,
+                  "avx512_vnni": "avx512_vnni" in flags,
+                  "avx2": "avx2" in flags,
+              },
+              "model": model,
+              "tokenizer": json.loads(Path("logs/tokenizer-match.json").read_text()) if Path("logs/tokenizer-match.json").is_file() else None,
+              "logits": json.loads(Path("logs/logit-match.json").read_text()) if Path("logs/logit-match.json").is_file() else None,
+              "summary": summary,
+          }
+          Path("results/metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+          lines = [
+              "# Same-host A/B f125eaf vs 4d93be7",
+              "",
+              f"- Run: {metadata['workflow']['run_id']}, runner: {metadata['workflow']['runner_name']} ({metadata['workflow']['image_os']} {metadata['workflow']['image_version'] or ''})",
+              f"- CPU: {next((l.split(':', 1)[1].strip() for l in metadata['hardware']['lscpu'] if l.startswith('Model name:')), 'unknown')}; AVX2={metadata['hardware']['avx2']}, VNNI={metadata['hardware']['avx512_vnni']}, AMX tile={metadata['hardware']['amx_tile']}, AMX int8={metadata['hardware']['amx_int8']}",
+              f"- Model: 1.5B, {model.get('bytes', 0)} bytes, SHA-256 `{model.get('sha256', '')}`",
+              f"- Workload: 512 prompt tokens / 64 measured decode tokens, 4 threads, ctx 2048, F16 KV, auto backend, 6 alternating-order rustllm-bench pairs",
+              "",
+          ]
+          if summary:
+              a = summary["baseline_rev"]
+              b = summary["candidate_rev"]
+              pa = summary["paired_stats"]["prefill"]
+              da = summary["paired_stats"]["decode"]
+              bi = summary["binaries"]
+              lines.extend([
+                  "## Binaries",
+                  "",
+                  "| Revision | rustllm bytes | rustllm-bench bytes |",
+                  "|---|---:|---:|",
+                  f"| {a} | {bi[a]['rustllm_cli_bytes']} | {bi[a]['rustllm_bench_bytes']} |",
+                  f"| {b} | {bi[b]['rustllm_cli_bytes']} | {bi[b]['rustllm_bench_bytes']} |",
+                  "",
+                  "## Paired deltas",
+                  "",
+                  f"Delta = {b} - {a} (median within-pair difference; exact 95% sign interval).",
+                  "",
+                  "| Phase | f125eaf median | 4d93be7 median | Median pair delta | 95% CI | Wins (new/6) |",
+                  "|---|---:|---:|---:|---|---:|",
+                  f"| prefill tok/s | {pa['llama_cpp_median']:.3f} | {pa['rustllm_median']:.3f} | {pa['median_pair_delta']:+.3f} | [{pa['ci95'][0]:+.3f}, {pa['ci95'][1]:+.3f}] | {pa['wins']}/{pa['pairs']} |",
+                  f"| decode tok/s | {da['llama_cpp_median']:.3f} | {da['rustllm_median']:.3f} | {da['median_pair_delta']:+.3f} | [{da['ci95'][0]:+.3f}, {da['ci95'][1]:+.3f}] | {da['wins']}/{da['pairs']} |",
+                  "",
+                  f"Peak RSS medians: f125eaf {summary['peak_rss_mb_median'][a]:.2f} MiB; 4d93be7 {summary['peak_rss_mb_median'][b]:.2f} MiB.",
+                  "",
+              ])
+          tok = metadata.get("tokenizer")
+          if tok:
+              lines.append(f"Tokenizer validation: {tok['rev_a']} {tok['rev_a_tokens']} tokens, {tok['rev_b']} {tok['rev_b_tokens']} tokens, IDs identical={tok['ids_identical']}.")
+          logits = metadata.get("logits")
+          if logits:
+              lines.append(f"Auto logits: {logits['logits']} values, byte_identical={logits['byte_identical']}, max_abs={logits['max_abs']}, top={logits['rev_a_top']}/{logits['rev_b_top']}.")
+          lines.append("")
+          Path("results/report.md").write_text("\n".join(lines), encoding="utf-8")
+          print("\n".join(lines))
+          PY
+
+      - name: Upload results and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: samehost-f125eaf-vs-4d93be7-${{ github.run_number }}
+          path: |
+            results/
+            logs/
+          if-no-files-found: warn
+          retention-days: 14
