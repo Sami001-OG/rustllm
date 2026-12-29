@@ -70,7 +70,14 @@ pub fn pack_tensor_x86(
     #[cfg(target_arch = "x86_64")]
     if x86::avx2_fma_available() && x86::bmi2_available() && nrows.is_multiple_of(8) {
         match ty {
-            TensorType::Q4_K => return x86_packed::pack_q4(data, nrows, ncols).map(Some),
+            TensorType::Q4_K => {
+                let packed = if x86_packed::q4_uses_split_avx2() {
+                    x86_packed::pack_q4_avx2(data, nrows, ncols)?
+                } else {
+                    x86_packed::pack_q4(data, nrows, ncols)?
+                };
+                return Ok(Some(packed));
+            }
             TensorType::Q6_K => {
                 let packed = if x86_packed::q6_uses_compact_layout(ncols) {
                     x86_packed::pack_q6_amd(data, nrows, ncols)?
@@ -4195,7 +4202,7 @@ mod tests {
             }
             let bytes = data.len();
             let packed = if ty == TensorType::Q4_K {
-                x86_packed::pack_q4(&data, rows, cols).unwrap()
+                x86_packed::pack_q4_avx2(&data, rows, cols).unwrap()
             } else {
                 x86_packed::pack_q6(&data, rows, cols).unwrap()
             };

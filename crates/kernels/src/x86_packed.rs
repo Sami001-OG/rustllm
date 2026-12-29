@@ -165,7 +165,21 @@ const _: () = {
     assert!(core::mem::size_of::<Q6Block16>() == 4384);
 };
 
+/// Whether Q4_K packed data uses the split-half layout consumed by the AVX2
+/// decode kernel (non-VNNI hosts).
+pub fn q4_uses_split_avx2() -> bool {
+    !crate::raw_k_vnni_available() && crate::x86::avx2_fma_available()
+}
+
 pub(crate) fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<X86Packed, String> {
+    pack_q4_layout(data, nrows, ncols, false)
+}
+
+pub(crate) fn pack_q4_avx2(data: &[u8], nrows: usize, ncols: usize) -> Result<X86Packed, String> {
+    pack_q4_layout(data, nrows, ncols, true)
+}
+
+fn pack_q4_layout(data: &[u8], nrows: usize, ncols: usize, split_half: bool) -> Result<X86Packed, String> {
     if nrows == 0 || !nrows.is_multiple_of(8) || ncols == 0 || !ncols.is_multiple_of(QK_K) {
         return Err("x86 Q4_K packing needs non-zero rows multiple of 8 and cols multiple of 256".into());
     }
@@ -201,7 +215,11 @@ pub(crate) fn pack_q4(data: &[u8], nrows: usize, ncols: usize) -> Result<X86Pack
                 for c in 0..4 {
                     for j in 0..4 {
                         let src = 16 + c * 32 + j * 8;
-                        let off = ((c * 4 + j) * 64) + r * 8;
+                        let off = if split_half {
+                            (r / 4) * 512 + (c * 4 + j) * 32 + (r % 4) * 8
+                        } else {
+                            ((c * 4 + j) * 64) + r * 8
+                        };
                         dst.qs[off..off + 8].copy_from_slice(&raw[src..src + 8]);
                     }
                 }
@@ -539,12 +557,11 @@ pub unsafe fn gemv_q4_avx2(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f
             let dm8 = _mm256_cvtph_ps(_mm_loadu_si128(meta.add(16).cast::<__m128i>()));
             let out_half = |half: usize, fsum: &mut __m256| {
                 let mut total = zero;
-                let row_off = half * 32;
                 for c in 0..4usize {
                     let mut lo16 = zero;
                     let mut hi16 = zero;
                     for j in 0..4usize {
-                        let off = ((c * 4 + j) * 64) + row_off;
+                        let off = half * 512 + (c * 4 + j) * 32;
                         let q = _mm256_loadu_si256(blk.qs.as_ptr().add(off) as *const __m256i);
                         let wlo = _mm256_and_si256(q, m4);
                         let whi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
