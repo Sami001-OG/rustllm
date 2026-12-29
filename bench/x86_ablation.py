@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Temporary hosted x86 auto/scalar ablation on one fixed 128-token prompt."""
+import json, math, os, struct, subprocess
+from pathlib import Path
+
+ROOT = Path.cwd()
+BIN = ROOT / "target/release/rustllm"
+MODEL = ROOT / "models/test.gguf"
+PROMPT = ROOT / "logs/parity-prompt.txt"
+LOGS = ROOT / "logs"
+THREADS = "4"
+CTX = "2048"
+
+VARIANTS = [
+    ("scalar", ["--backend", "scalar"], {}),
+    ("auto_default", [], {}),
+    ("auto_scalar_ops", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1"}),
+    ("auto_scalar_kquant", [], {"RUSTLLM_DIAG_SCALAR_K_QUANT": "1"}),
+    ("auto_scalar_ops_kquant", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_SCALAR_K_QUANT": "1"}),
+    ("auto_scalar_kmath", [], {"RUSTLLM_DIAG_SCALAR_K_MATH": "1"}),
+    ("auto_scalar_ops_kmath", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_SCALAR_K_MATH": "1"}),
+    ("auto_norepack", ["--no-repack"], {}),
+]
+
+def load(path):
+    data = Path(path).read_bytes()
+    return [v for v, in struct.iter_unpack("<f", data)]
+
+def dot(a, b):
+    return math.fsum(u * v for u, v in zip(a, b))
+
+def compare(x, y):
+    assert len(x) == len(y) > 0 and all(map(math.isfinite, x + y))
+    denom = math.sqrt(dot(x, x) * dot(y, y))
+    return {
+        "cosine": dot(x, y) / denom,
+        "max_abs": max(abs(a - b) for a, b in zip(x, y)),
+        "top": x.index(max(x)),
+        "other_top": y.index(max(x)),
+    }
+
+def common_prefix(a, b):
+    n = 0
+    for u, v in zip(a, b):
+        if u != v:
+            break
+        n += 1
+    return n
+
+def run(args, env_extra, stdout_path, stderr_path):
+    env = os.environ.copy()
+    for key in ("RUSTLLM_DIAG_SCALAR_OPS", "RUSTLLM_DIAG_SCALAR_K_QUANT", "RUSTLLM_DIAG_SCALAR_K_MATH"):
+        env.pop(key, None)
+    env.update(env_extra)
+    with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
+        subprocess.run(args, env=env, stdout=out, stderr=err, check=True)
+
+def main():
+    tokens = subprocess.check_output(
+        [str(BIN), "tokenize", "-m", str(MODEL), "--prompt-file", str(PROMPT), "--ids-only"],
+        text=True,
+    ).strip().splitlines()[-1]
+    ids = json.loads(tokens)
+    assert len(ids) == 128, f"expected 128 prompt tokens, got {len(ids)}"
+    base = ["-m", str(MODEL), "--prompt-file", str(PROMPT), "-t", THREADS, "-c", CTX, "--kv-cache", "f16"]
+    results = {}
+    for name, extra, env_extra in VARIANTS:
+        logits_path = LOGS / f"{name}.logits.bin"
+        run([str(BIN), "logits", *base, *extra, "-o", str(logits_path)],
+            env_extra, LOGS / f"{name}.logits.stdout", LOGS / f"{name}.logits.stderr")
+        run([str(BIN), "run", *base, *extra, "-n", "8", "--temp", "0", "--stats"],
+            env_extra, LOGS / f"{name}.text", LOGS / f"{name}.run.stderr")
+        text = (LOGS / f"{name}.text").read_bytes()
+        stderr = (LOGS / f"{name}.run.stderr").read_text(errors="replace")
+        assert "generated 8 " in stderr, f"{name} did not generate 8 tokens"
+        results[name] = {
+            "logits": load(logits_path),
+            "text_bytes_hex": text.hex(),
+            "text": text.decode("utf-8", "replace"),
+            "run_stderr": stderr,
+        }
+    scalar = results["scalar"]["logits"]
+    auto = results["auto_default"]["logits"]
+    summary = {"prompt_tokens": len(ids), "prompt_ids": ids, "variants": {}}
+    for name, item in results.items():
+        summary["variants"][name] = {
+            "vs_scalar": compare(item["logits"], scalar),
+            "vs_auto_default": compare(item["logits"], auto),
+            "greedy_text": item["text"],
+            "greedy_hex": item["text_bytes_hex"],
+            "greedy_matches_scalar": item["text_bytes_hex"] == results["scalar"]["text_bytes_hex"],
+            "greedy_matches_auto_default": item["text_bytes_hex"] == results["auto_default"]["text_bytes_hex"],
+            "common_prefix_vs_scalar": common_prefix(item["text_bytes_hex"], results["scalar"]["text_bytes_hex"]),
+            "stats": [line for line in item["run_stderr"].splitlines() if "loaded in" in line or "generated " in line],
+        }
+    (LOGS / "ablation.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps({k: {kk: vv for kk, vv in v.items() if kk != "stats"}
+                      for k, v in summary["variants"].items()}, indent=2))
+
+if __name__ == "__main__":
+    main()

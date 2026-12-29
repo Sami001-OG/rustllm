@@ -1,4 +1,4 @@
-name: x86 VNNI kernel bench
+name: phase13 x86 auto/scalar ablation
 on:
   workflow_dispatch:
 permissions:
@@ -6,14 +6,46 @@ permissions:
 jobs:
   bench:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: CPU
         run: lscpu | grep -E 'Model name|Flags' | cut -c1-260
-      - name: AVX2 parity and paired tile timing
+      - name: Prepare pinned 128-token parity prompt
+        shell: bash
         run: |
-          cargo test --release --locked -p rustllm-kernels --lib
-          cargo test --release --locked -p rustllm-kernels --lib benchmark_avx2_q4_prefill_tiles -- --ignored --nocapture
-      - name: Isolated VNNI kernel timing
-        run: cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_kernels -- --ignored --nocapture
+          set -euo pipefail
+          mkdir -p logs
+          python3 bench/prompts.py --tokens 512 --decode-tokens 64 \
+            --output logs/prompt.txt --parity-output logs/parity-prompt.txt \
+            --env | tee logs/prompt-context.env | tee -a "$GITHUB_ENV"
+          wc -c logs/prompt.txt logs/parity-prompt.txt
+      - name: Fetch revision-pinned Qwen2.5-1.5B Q4_K_M GGUF
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/cloud_model.py --size 1.5B --output models/test.gguf 2>&1 | tee logs/cloud-model.log
+          ls -l models/test.gguf
+          sha256sum models/test.gguf | tee logs/model-sha256.txt
+      - name: Build diagnostic release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin rustllm 2>&1 | tee logs/build-rustllm.log
+          test -x target/release/rustllm
+      - name: Run auto/scalar ablation matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 bench/x86_ablation.py 2>&1 | tee logs/ablation.stdout
+      - name: Upload diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase13-x86-ablation-${{ github.run_id }}
+          path: logs/
+          if-no-files-found: warn

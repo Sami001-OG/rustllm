@@ -48,9 +48,32 @@ mod x86_packed;
 #[cfg(target_arch = "x86_64")]
 mod x86_tiles;
 
+/// Temporary hosted-ablation toggles. Each is read once per process.
+#[cfg(target_arch = "x86_64")]
+fn diag_env(name: &str) -> bool {
+    use std::sync::OnceLock;
+    match name {
+        "RUSTLLM_DIAG_SCALAR_OPS" => {
+            static F: OnceLock<bool> = OnceLock::new();
+            *F.get_or_init(|| std::env::var_os(name).is_some_and(|v| v != "0"))
+        }
+        "RUSTLLM_DIAG_SCALAR_K_QUANT" => {
+            static F: OnceLock<bool> = OnceLock::new();
+            *F.get_or_init(|| std::env::var_os(name).is_some_and(|v| v != "0"))
+        }
+        "RUSTLLM_DIAG_SCALAR_K_MATH" => {
+            static F: OnceLock<bool> = OnceLock::new();
+            *F.get_or_init(|| std::env::var_os(name).is_some_and(|v| v != "0"))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 fn x86_ops_available(ctx: &ComputeContext) -> bool {
-    ctx.backend() != KernelBackend::Scalar && x86::avx2_fma_available()
+    ctx.backend() != KernelBackend::Scalar
+        && x86::avx2_fma_available()
+        && !diag_env("RUSTLLM_DIAG_SCALAR_OPS")
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -576,7 +599,10 @@ pub fn quantize_row_q8_0(_ctx: &ComputeContext, x: &[f32], dst: &mut [BlockQ8_0]
 
 pub fn quantize_row_q8_k(_ctx: &ComputeContext, x: &[f32], dst: &mut [BlockQ8_K]) {
     #[cfg(target_arch = "x86_64")]
-    if _ctx.backend() != KernelBackend::Scalar && x86::avx512f_bw_available() {
+    if _ctx.backend() != KernelBackend::Scalar
+        && x86::avx512f_bw_available()
+        && !diag_env("RUSTLLM_DIAG_SCALAR_K_QUANT")
+    {
         return unsafe { x86::quantize_k(x, dst) };
     }
     #[cfg(target_arch = "aarch64")]
@@ -2051,6 +2077,28 @@ fn matmul_multi_impl(
                     let x = &xs[t * ncols..(t + 1) * ncols];
                     ys[w][t * mw.nrows + row] =
                         dot_f32(ctx, &scratch.dequant_row[..ncols], x) + bias;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Diagnostic isolation: replace K-quant integer kernels (and their Q8_K
+    // activation quantization) with scalar row dequantization while retaining
+    // whichever elementwise backend `ctx` selected.
+    #[cfg(target_arch = "x86_64")]
+    if ctx.backend() != KernelBackend::Scalar && diag_env("RUSTLLM_DIAG_SCALAR_K_MATH") {
+        let mut tmp = vec![0.0f32; ncols];
+        for w in 0..nw {
+            let mw = weights[w];
+            let rb = row_bytes[w];
+            for row in 0..mw.nrows {
+                let raw = &mw.data[row * rb..(row + 1) * rb];
+                dequantize_row_into(mw.ty, raw, &mut tmp)?;
+                let bias = mw.bias.map(|b| b[row]).unwrap_or(0.0);
+                for t in 0..batch {
+                    let x = &xs[t * ncols..(t + 1) * ncols];
+                    ys[w][t * mw.nrows + row] = dot_f32(ctx, &tmp, x) + bias;
                 }
             }
         }
