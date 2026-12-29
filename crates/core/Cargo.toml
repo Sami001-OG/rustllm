@@ -12,3 +12,8 @@ bytemuck = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+# Keep the process-wide allocation counter isolated from libtest's runner thread.
+[[test]]
+name = "speculative_zero_alloc"
+harness = false

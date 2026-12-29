@@ -17,6 +17,10 @@ Matching rules:
     measured decode counts agree.  Zero measured decode tokens is an error.
   * Each pair alternates engine order. Separate llama-bench prefill and
     decode invocations allow decode to start at the prompt's KV depth.
+  * Prompt text may be given directly or via --prompt-file; when
+    --expected-prompt-tokens is set, the tokenized prompt length must match.
+  * llama-bench child peak RSS is measured per invocation with wait4/ru_maxrss
+    where available and compared descriptively with rustllm-bench VmHWM.
   * Any missing/incorrect token count, thread count, repetition count, or
     sample array is a hard error, as is a missing model or executable.
 
@@ -35,6 +39,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -79,6 +84,69 @@ def run_cmd(cmd: list[str], timeout: int, what: str) -> subprocess.CompletedProc
         raise BenchError(f"{what}: timed out after {timeout}s") from exc
     except OSError as exc:
         raise BenchError(f"{what}: failed to run {cmd[0]} ({exc})") from exc
+
+
+def peak_rss_mb_from_rusage(ru) -> float | None:
+    """Convert wait4 ru_maxrss to MiB (Linux/Android KiB, macOS bytes)."""
+    try:
+        raw = float(ru.ru_maxrss)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not math.isfinite(raw) or raw <= 0.0:
+        return None
+    return raw / (1024.0 * 1024.0) if sys.platform == "darwin" else raw / 1024.0
+
+
+def run_cmd_rss(
+    cmd: list[str], timeout: int, what: str
+) -> tuple[subprocess.CompletedProcess[str], float | None]:
+    """Run cmd and, where wait4 exists, return that child's peak RSS in MiB.
+
+    Using a temporary-file sink for stdout/stderr keeps os.wait4 as the only
+    waiter, so the rusage belongs to exactly this invocation (unlike
+    RUSAGE_CHILDREN, which is a running maximum over all children).
+    """
+    if not hasattr(os, "wait4"):
+        return run_cmd(cmd, timeout, what), None
+    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=str(ROOT), env=os.environ.copy(),
+                stdout=out_f, stderr=err_f,
+            )
+        except FileNotFoundError as exc:
+            raise BenchError(f"{what}: executable not found: {cmd[0]} ({exc})") from exc
+        except PermissionError as exc:
+            raise BenchError(f"{what}: cannot execute {cmd[0]} ({exc})") from exc
+        except OSError as exc:
+            raise BenchError(f"{what}: failed to run {cmd[0]} ({exc})") from exc
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                pid, status, ru = os.wait4(proc.pid, os.WNOHANG)
+            except ChildProcessError as exc:
+                raise BenchError(f"{what}: child process disappeared ({exc})") from exc
+            if pid:
+                break
+            if time.monotonic() >= deadline:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    _, status, _ = os.wait4(proc.pid, 0)
+                    proc.returncode = os.waitstatus_to_exitcode(status)
+                except ChildProcessError:
+                    proc.returncode = -9
+                raise BenchError(f"{what}: timed out after {timeout}s")
+            time.sleep(0.02)
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        out_f.seek(0)
+        err_f.seek(0)
+        stdout = out_f.read().decode("utf-8", errors="replace")
+        stderr = err_f.read().decode("utf-8", errors="replace")
+        cp = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+        return cp, peak_rss_mb_from_rusage(ru)
 
 
 def default_threads() -> int:
@@ -267,7 +335,12 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("-m", "--model", required=True, help="path to the GGUF model (used by both engines)")
-    parser.add_argument("--prompt", default=DEFAULT_PROMPT, help=f"prompt text (default: {DEFAULT_PROMPT!r})")
+    parser.add_argument("--prompt", default=None, help=f"prompt text (default: {DEFAULT_PROMPT!r})")
+    parser.add_argument("--prompt-file", type=Path, default=None, help="read prompt text from this UTF-8 file instead of --prompt")
+    parser.add_argument(
+        "--expected-prompt-tokens", type=positive_int, default=None,
+        help="fail unless the prompt tokenizes to exactly this many tokens",
+    )
     parser.add_argument(
         "--decode-tokens", type=positive_int, default=DEFAULT_DECODE_TOKENS,
         help="target measured decode forward passes (default: 32); rustllm-bench uses -n target+1",
@@ -286,7 +359,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if not args.prompt:
+        if args.prompt is not None and args.prompt_file is not None:
+            raise BenchError("--prompt and --prompt-file are mutually exclusive")
+        if args.prompt_file is not None:
+            try:
+                prompt_text = args.prompt_file.expanduser().read_text(encoding="utf-8")
+            except OSError as exc:
+                raise BenchError(f"failed to read --prompt-file {args.prompt_file}: {exc}") from exc
+            prompt_file_path = args.prompt_file.expanduser().resolve()
+        else:
+            prompt_text = args.prompt if args.prompt is not None else DEFAULT_PROMPT
+            prompt_file_path = None
+        if not prompt_text:
             raise BenchError("--prompt must not be empty")
 
         model = Path(args.model).expanduser()
@@ -332,9 +416,12 @@ def main(argv: list[str] | None = None) -> int:
         timeout = args.timeout
 
         # 1. Prompt token count from rustllm's tokenizer (BOS included, same as rustllm-bench).
-        tokenize_cmd = [
-            str(rustllm_cli), "tokenize", "-m", str(model), "-p", args.prompt, "--ids-only",
-        ]
+        tokenize_cmd = [str(rustllm_cli), "tokenize", "-m", str(model)]
+        if prompt_file_path is not None:
+            tokenize_cmd.extend(["--prompt-file", str(prompt_file_path)])
+        else:
+            tokenize_cmd.extend(["-p", prompt_text])
+        tokenize_cmd.append("--ids-only")
         print("[paired_cpu] measuring prompt token count with rustllm tokenize ...", file=sys.stderr)
         cp = run_cmd(tokenize_cmd, timeout, "rustllm tokenize")
         if cp.returncode != 0:
@@ -348,6 +435,11 @@ def main(argv: list[str] | None = None) -> int:
         ):
             raise BenchError(f"rustllm tokenize did not return a non-empty JSON array of token ids: {ids!r}")
         prompt_tokens = len(ids)
+        if args.expected_prompt_tokens is not None and prompt_tokens != args.expected_prompt_tokens:
+            raise BenchError(
+                f"prompt tokenized to {prompt_tokens} tokens, expected {args.expected_prompt_tokens} "
+                "(--expected-prompt-tokens); refusing to benchmark a different prompt length"
+            )
         if prompt_tokens + rust_n_predict > ctx_size:
             raise BenchError(
                 f"prompt ({prompt_tokens} tokens) + rustllm-bench -n {rust_n_predict} exceeds ctx {ctx_size}; "
@@ -358,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
 
         # 2. rustllm-bench: one measured pass per invocation, so each repetition is visible.
         rust_cmd = [
-            str(rustllm_bench), "-m", str(model), "-p", args.prompt, "-n", str(rust_n_predict),
+            str(rustllm_bench), "-m", str(model), "-p", prompt_text, "-n", str(rust_n_predict),
             "-t", str(threads), "-c", str(ctx_size), "--repeat", "1", "--json",
         ]
         rust_records: list[dict] = []
@@ -412,7 +504,7 @@ def main(argv: list[str] | None = None) -> int:
             rust_records.append(record)
         llama_cmd = {}
         llama_samples = {f"{phase}_{unit}": [] for phase in ("prefill", "decode")
-                         for unit in ("tok_s", "ns")}
+                         for unit in ("tok_s", "ns", "peak_rss_mb")}
 
         def sample_llama(rep):
             for phase, p, n, depth in (("prefill", prompt_tokens, 0, 0),
@@ -422,7 +514,7 @@ def main(argv: list[str] | None = None) -> int:
                 cmd = [str(llama_bench), "-m", str(model), "-p", str(p), "-n", str(n),
                        "-d", str(depth), "-t", str(threads), "-r", "1", "-ngl", "0", "-o", "json"]
                 llama_cmd[phase] = cmd
-                cp = run_cmd(cmd, timeout, what)
+                cp, rss_mb = run_cmd_rss(cmd, timeout, what)
                 if cp.returncode:
                     raise BenchError(f"{what} failed (exit {cp.returncode}): {tail(cp.stderr)}")
                 entries = parse_llama_entries(cp.stdout, cp.stderr)
@@ -435,6 +527,7 @@ def main(argv: list[str] | None = None) -> int:
                     require_field(entry, key, expected, what)
                 llama_samples[phase + "_tok_s"].extend(positive_sample_array(entry, "samples_ts", 1, what))
                 llama_samples[phase + "_ns"].extend(optional_ns_array(entry, "samples_ns", 1) or [None])
+                llama_samples[phase + "_peak_rss_mb"].append(rss_mb if rss_mb and rss_mb > 0 else None)
 
         # The first Rust sample establishes the measured count even on early EOS.
         for rep in range(1, repeat + 1):
@@ -450,6 +543,42 @@ def main(argv: list[str] | None = None) -> int:
         rust_decode_median = statistics.median(rust_decode)
         llama_prefill_median = statistics.median(llama_prefill)
         llama_decode_median = statistics.median(llama_decode)
+
+        def positive_median(values):
+            if not values:
+                return None
+            result = []
+            for value in values:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    return None
+                number = float(value)
+                if not math.isfinite(number) or number <= 0.0:
+                    return None
+                result.append(number)
+            return statistics.median(result)
+
+        llama_pair_max_rss = [
+            max(a, b) if (a is not None and b is not None and a > 0 and b > 0) else None
+            for a, b in zip(llama_samples["prefill_peak_rss_mb"],
+                            llama_samples["decode_peak_rss_mb"])
+        ]
+        rss_summary = {
+            "rustllm": positive_median([r["peak_rss_mb"] for r in rust_records]),
+            "llama_cpp_prefill": positive_median(llama_samples["prefill_peak_rss_mb"]),
+            "llama_cpp_decode": positive_median(llama_samples["decode_peak_rss_mb"]),
+            "llama_cpp_pair_max": positive_median(llama_pair_max_rss),
+            "method": (
+                "rustllm: median VmHWM reported by rustllm-bench per invocation; "
+                "llama.cpp: median of per-invocation child peak RSS from os.wait4/ru_maxrss, "
+                "with the comparison value taking max(prefill_peak, decode_peak) per pair because "
+                "prefill and decode run in separate llama-bench processes; unavailable values are null."
+            ),
+        }
+        rss_summary["ratio_rustllm_over_llamacpp"] = (
+            rss_summary["rustllm"] / rss_summary["llama_cpp_pair_max"]
+            if rss_summary["rustllm"] is not None and rss_summary["llama_cpp_pair_max"] is not None
+            else None
+        )
 
         disclosures = [
             "Not identical workloads: llama-bench has no exact-text prompt mode. It is run with "
@@ -478,15 +607,27 @@ def main(argv: list[str] | None = None) -> int:
             "Odd pairs run rustllm first, even pairs run llama-bench first. No CPU affinity/frequency "
             "locking or thermal control is applied. On Android/Termux phones, "
             "thermal throttling or background load can bias results by tens of percent.",
-            "rustllm peak_rss_mb is recorded per invocation in raw samples only (VmHWM) and is not paired "
-            "with a llama-bench RSS measurement. TTFT is recorded for rustllm only and is outside the tok/s "
-            "ratios. No download, build, or model mutation is performed by this script.",
+            "Peak RSS: rustllm-bench reports its own VmHWM per invocation; llama-bench child "
+            "processes are measured by the parent with os.wait4/ru_maxrss (Linux/Android KiB, macOS "
+            "bytes; null where wait4 is unavailable). Since llama-bench runs prefill and decode in "
+            "separate processes, the comparison uses the per-pair maximum of the two phase peaks. Peak "
+            "process RSS definitions match, but workload phases, warmup, KV/context allocation, "
+            "mmap/repacking, allocator and thread-pool details differ, so RSS is descriptive rather "
+            "than a strict apples-to-apples memory bound. TTFT is recorded for rustllm only and is "
+            "outside the tok/s ratios. No download, build, or model mutation is performed by this script.",
         ]
+        if rss_summary["rustllm"] is None or rss_summary["llama_cpp_pair_max"] is None:
+            disclosures.append(
+                "Paired RSS comparison is unavailable in this run because at least one peak_rss_mb "
+                "measurement was missing or zero."
+            )
         if measured_decode != target_decode:
             disclosures.append(
                 f"rustllm-bench stopped with M={measured_decode} measured decode passes instead of the "
                 f"target {target_decode} (e.g. EOS/stop token); llama-bench was shortened to -n {measured_decode} "
-                "so the measured decode counts still agree."
+                "so the measured decode counts still agree. Callers that require the requested target, "
+                "including bench/matrix.py and large-model.yml, reject this mismatch rather than "
+                "reporting throughput for the requested target."
             )
 
         result = {
@@ -512,7 +653,9 @@ def main(argv: list[str] | None = None) -> int:
             "workload": {
                 "model_path": str(model),
                 "model_size_bytes": model.stat().st_size,
-                "prompt": args.prompt,
+                "prompt": prompt_text,
+                "prompt_source": str(prompt_file_path) if prompt_file_path is not None else None,
+                "expected_prompt_tokens": args.expected_prompt_tokens,
                 "prompt_tokens": prompt_tokens,
                 "requested_decode_tokens": target_decode,
                 "measured_decode_tokens": measured_decode,
@@ -566,6 +709,8 @@ def main(argv: list[str] | None = None) -> int:
                 "prefill": rust_prefill_median - llama_prefill_median,
                 "decode": rust_decode_median - llama_decode_median,
             },
+            "median_peak_rss_mb": rss_summary,
+            "median_peak_rss_ratio_rustllm_over_llamacpp": rss_summary["ratio_rustllm_over_llamacpp"],
             "rustllm_faster_pairs": {
                 "prefill": sum(a > b for a, b in zip(rust_prefill, llama_prefill)),
                 "decode": sum(a > b for a, b in zip(rust_decode, llama_decode)),
@@ -574,6 +719,9 @@ def main(argv: list[str] | None = None) -> int:
                 "same_model_path": True,
                 "same_threads_passed": True,
                 "llama_bench_reported_threads_match": True,
+                "rustllm_prompt_tokens_match_expected": (
+                    args.expected_prompt_tokens is None or prompt_tokens == args.expected_prompt_tokens
+                ),
                 "rustllm_prompt_tokens_match_llama_bench_n_prompt": True,
                 "rustllm_measured_decode_tokens_match_llama_bench_n_gen": True,
                 "rustllm_samples": len(rust_prefill),

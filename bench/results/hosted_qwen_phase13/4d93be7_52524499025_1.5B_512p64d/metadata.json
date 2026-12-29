@@ -1,0 +1,112 @@
+{
+  "schema": 1,
+  "cpu_binary_bytes": 959208,
+  "vnni_k_tested": true,
+  "generated_utc": "2026-12-29T12:58:09.279145+00:00",
+  "workflow": {
+    "repository": "Sami001-OG/rustllm",
+    "commit": "4d93be7bbd030bf11346e17bd1b2b1d2cc254347",
+    "ref": "refs/heads/phase13-cpu",
+    "run_id": "52524499025",
+    "run_number": "450",
+    "event": "workflow_dispatch",
+    "runner_name": "GitHub Actions 1000003751",
+    "runner_os": "Linux",
+    "runner_arch": "X64",
+    "image_os": "ubuntu26",
+    "image_version": "20261214.36.1"
+  },
+  "inputs": {
+    "model": "1.5B",
+    "threads": 4,
+    "repeats": 6,
+    "prompt_tokens": 512,
+    "decode_tokens": 64,
+    "ctx_size": 2048,
+    "parity_prompt_tokens": 128,
+    "prompt": "Both paths use revision-pinned Qwen2.5 Instruct Q4_K_M GGUFs from bartowski. scripts/cloud_model.py checks the byte count and SHA-256 before use. Start with 1.5B (0.99 GB); 3B and 7B require 1.93 GB and 4.68 GB for the weights alone. Run the GitHub workflow from Run workflow on main. Download the report artifact from the completed run. See Phase 10 1.5B, 3B and 7B baseline results and Phase 11 optimized results. The machine is shared and heterogeneous (AMX flags vary even within one CPU model name), so compare paired samples within a run and hardware class. Open the notebook in Colab. Select an NVIDIA GPU runtime and Run all. Free GPU availability varies. The default test pins one layer. The notebook checks synthetic parity, runs the real GGUF on CPU and strict hybrid CUDA, checks decoded text bytes, and downloads a ZIP of results and logs. Inspect report.json for status, hardware, layers and timings. A skipped GPU parity test or a CPU-only run cannot pass. Unsupported operations within a hybrid layer can still run on CPU. The ZIP excludes weights. The notebook checks out a specific revision to keep its procedure stable. On a Linux NVIDIA machine with stable Rust and Python 3.10+ you can instead run the current checkout directly: Use a new output directory per run. The CLI comparison includes sampling and output, whereas the CPU matrix below times forward passes. CUDA testing compares rustllm with itself, not with llama.cpp's GPU backend. Phase 12 focuses on closing the remaining x86_64 gaps against llama.cpp: AMX prefill (x86_amx): inline asm! ldtilecfg/tileloadd/tilezero/tdpbssd/ tilestored kernels gated on CPUID leaf-7 and Linux arch_prctl tile permission, with pre-expanded int8 Q4_K/Q6_K tiles, signed-16 minima folded via vpdpwssd, mixed Q4/Q6 staging, and TMUL groups pipelined against the AVX-512 scale pass. Compact contiguous decode layouts (x86_packed): 1152-byte Q4_K blocks (18 64 aligned) with BMI2 pdep scale/mins unpack; on AMD Zen 4/5 with modern vector code.",
+    "prompt_file": "logs/prompt.txt",
+    "prompt_chars": 2004,
+    "prompt_sha256": "7993552f73693d7d789fd68023565e592484ed9d5a78d4089adad523e6ee64ab"
+  },
+  "hardware": {
+    "platform": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "logical_cpus": 4,
+    "uname": "Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64 GNU/Linux",
+    "lscpu": [
+      "Architecture:                            x86_64",
+      "CPU(s):                                  4",
+      "Vendor ID:                               AuthenticAMD",
+      "Model name:                              AMD EPYC 9V45 96-Core Processor",
+      "Thread(s) per core:                      2",
+      "Core(s) per socket:                      2",
+      "Socket(s):                               1",
+      "Hypervisor vendor:                       Microsoft",
+      "Virtualization type:                     full",
+      "L3 cache:                                32 MiB (1 instance)"
+    ],
+    "memory": "total        used        free      shared  buff/cache   available\nMem:            15Gi       1.0Gi        10Gi        50Mi       4.0Gi        14Gi\nSwap:          3.0Gi          0B       3.0Gi"
+  },
+  "model": {
+    "path": "models/test.gguf",
+    "exists": true,
+    "bytes": 986048768,
+    "sha256": "1adf0b11065d8ad2e8123ea110d1ec956dab4ab038eab665614adba04b6c3370"
+  },
+  "tokenizer": {
+    "match": true,
+    "expected_tokens": 512,
+    "rustllm_tokens": 512,
+    "llama_cpp_tokens": 512,
+    "prompt_sha256": "7993552f73693d7d789fd68023565e592484ed9d5a78d4089adad523e6ee64ab",
+    "token_ids_file": "logs/tokenizer.json"
+  },
+  "revisions": {
+    "rustllm_commit": "4d93be7bbd030bf11346e17bd1b2b1d2cc254347",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "cargo": "cargo 1.101.0 (6b5fa4792 2026-12-16)",
+    "llama_cpp_commit": "fd36a77cf9f29abaabf0ab43dbd0667110077e15",
+    "llama_cpp_url": "https://github.com/ggml-org/llama.cpp/commit/fd36a77cf9f29abaabf0ab43dbd0667110077e15",
+    "llama_bench_version": "version: 1.2.0-dev (build 1, commit fd36a77)\nbuilt with GNU 15.2.0 for Linux x86_64",
+    "python": "3.14.4"
+  },
+  "commands": {
+    "prompt": [
+      "python3",
+      "bench/prompts.py",
+      "--tokens",
+      "512",
+      "--decode-tokens",
+      "64",
+      "--output",
+      "logs/prompt.txt",
+      "--parity-output",
+      "logs/parity-prompt.txt"
+    ],
+    "matrix": [
+      "python3",
+      "bench/matrix.py",
+      "-m",
+      "models/test.gguf",
+      "--threads",
+      "4",
+      "--repeat",
+      "6",
+      "--decode-tokens",
+      "64",
+      "--prompt-file",
+      "logs/prompt.txt",
+      "--expected-prompt-tokens",
+      "512",
+      "--ctx-size",
+      "2048",
+      "--timeout",
+      "1800",
+      "--llama-bench",
+      "/home/runner/work/_temp/llama.cpp/build/bin/llama-bench",
+      "-o",
+      "results"
+    ]
+  }
+}

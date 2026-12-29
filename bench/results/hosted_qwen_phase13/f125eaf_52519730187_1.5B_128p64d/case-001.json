@@ -1,0 +1,300 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-29 12:31:19 UTC",
+  "environment": {
+    "system": "Linux",
+    "machine": "x86_64",
+    "release": "7.0.0-1024-azure",
+    "termux": false,
+    "python": "3.14.4"
+  },
+  "device": "4 CPUs, AMD EPYC 7763 64-Core Processor",
+  "tools": {
+    "rustllm_bench": {
+      "path": "/home/runner/work/rustllm/rustllm/target/release/rustllm-bench"
+    },
+    "rustllm": {
+      "path": "/home/runner/work/rustllm/rustllm/target/release/rustllm"
+    },
+    "llama_bench": {
+      "path": "/home/runner/work/_temp/llama.cpp/build/bin/llama-bench",
+      "version": "version: 1.2.0-dev (build 1, commit fd36a77)",
+      "cpu_backend": null
+    }
+  },
+  "workload": {
+    "model_path": "/home/runner/work/rustllm/rustllm/models/test.gguf",
+    "model_size_bytes": 986048768,
+    "prompt": "Both paths use revision-pinned Qwen2.5 Instruct Q4_K_M GGUFs from bartowski. scripts/cloud_model.py checks the byte count and SHA-256 before use. Start with 1.5B (0.99 GB); 3B and 7B require 1.93 GB and 4.68 GB for the weights alone. Run the GitHub workflow from Run workflow on main. Download the report artifact from the completed run. See Phase 10 1.5B, 3B and 7B baseline results and Phase 11 optimized results.",
+    "prompt_source": null,
+    "expected_prompt_tokens": 128,
+    "prompt_tokens": 128,
+    "requested_decode_tokens": 64,
+    "measured_decode_tokens": 64,
+    "rustllm_n_predict": 65,
+    "llama_bench_n_prompt": 128,
+    "llama_bench_n_gen": 64,
+    "threads": 4,
+    "llama_bench_decode_depth": 128,
+    "ctx_size": 2048,
+    "repetitions": 6,
+    "llama_bench_ngl": 0
+  },
+  "commands": {
+    "tokenize": [
+      "/home/runner/work/rustllm/rustllm/target/release/rustllm",
+      "tokenize",
+      "-m",
+      "/home/runner/work/rustllm/rustllm/models/test.gguf",
+      "-p",
+      "Both paths use revision-pinned Qwen2.5 Instruct Q4_K_M GGUFs from bartowski. scripts/cloud_model.py checks the byte count and SHA-256 before use. Start with 1.5B (0.99 GB); 3B and 7B require 1.93 GB and 4.68 GB for the weights alone. Run the GitHub workflow from Run workflow on main. Download the report artifact from the completed run. See Phase 10 1.5B, 3B and 7B baseline results and Phase 11 optimized results.",
+      "--ids-only"
+    ],
+    "rustllm_bench_each_repetition": [
+      "/home/runner/work/rustllm/rustllm/target/release/rustllm-bench",
+      "-m",
+      "/home/runner/work/rustllm/rustllm/models/test.gguf",
+      "-p",
+      "Both paths use revision-pinned Qwen2.5 Instruct Q4_K_M GGUFs from bartowski. scripts/cloud_model.py checks the byte count and SHA-256 before use. Start with 1.5B (0.99 GB); 3B and 7B require 1.93 GB and 4.68 GB for the weights alone. Run the GitHub workflow from Run workflow on main. Download the report artifact from the completed run. See Phase 10 1.5B, 3B and 7B baseline results and Phase 11 optimized results.",
+      "-n",
+      "65",
+      "-t",
+      "4",
+      "-c",
+      "2048",
+      "--repeat",
+      "1",
+      "--json"
+    ],
+    "llama_bench": {
+      "prefill": [
+        "/home/runner/work/_temp/llama.cpp/build/bin/llama-bench",
+        "-m",
+        "/home/runner/work/rustllm/rustllm/models/test.gguf",
+        "-p",
+        "128",
+        "-n",
+        "0",
+        "-d",
+        "0",
+        "-t",
+        "4",
+        "-r",
+        "1",
+        "-ngl",
+        "0",
+        "-o",
+        "json"
+      ],
+      "decode": [
+        "/home/runner/work/_temp/llama.cpp/build/bin/llama-bench",
+        "-m",
+        "/home/runner/work/rustllm/rustllm/models/test.gguf",
+        "-p",
+        "0",
+        "-n",
+        "64",
+        "-d",
+        "128",
+        "-t",
+        "4",
+        "-r",
+        "1",
+        "-ngl",
+        "0",
+        "-o",
+        "json"
+      ]
+    }
+  },
+  "raw_samples": {
+    "rustllm": {
+      "prefill_tok_s": [
+        62.542,
+        62.387,
+        61.067,
+        62.896,
+        62.355,
+        50.444
+      ],
+      "decode_tok_s": [
+        29.196,
+        28.61,
+        28.371,
+        29.201,
+        28.881,
+        28.195
+      ],
+      "prefill_ms": [
+        2046.632,
+        2051.697,
+        2096.065,
+        2035.109,
+        2052.759,
+        2537.484
+      ],
+      "ttft_ms": [
+        2046.852,
+        2051.929,
+        2096.297,
+        2035.338,
+        2053.003,
+        2537.725
+      ],
+      "decode_ms_per_tok": [
+        34.251,
+        34.953,
+        35.247,
+        34.245,
+        34.625,
+        35.468
+      ],
+      "peak_rss_mb": [
+        1900.03,
+        1899.96,
+        1899.95,
+        1900.05,
+        1900.05,
+        1900.06
+      ],
+      "prompt_tokens": [
+        128,
+        128,
+        128,
+        128,
+        128,
+        128
+      ],
+      "decode_tokens_requested": [
+        65,
+        65,
+        65,
+        65,
+        65,
+        65
+      ],
+      "decode_tokens_measured": [
+        64,
+        64,
+        64,
+        64,
+        64,
+        64
+      ],
+      "generated_tokens": [
+        65,
+        65,
+        65,
+        65,
+        65,
+        65
+      ]
+    },
+    "llama_cpp": {
+      "prefill_tok_s": [
+        74.7674,
+        74.0196,
+        75.1338,
+        74.6917,
+        75.3846,
+        74.3567
+      ],
+      "prefill_ns": [
+        1711976653.0,
+        1729271873.0,
+        1703628178.0,
+        1713711788.0,
+        1697959488.0,
+        1721433111.0
+      ],
+      "prefill_peak_rss_mb": [
+        1619.12109375,
+        1619.29296875,
+        1619.5234375,
+        1619.29296875,
+        1619.328125,
+        1618.96484375
+      ],
+      "decode_tok_s": [
+        32.6604,
+        32.7985,
+        32.1127,
+        32.7269,
+        32.7623,
+        31.6829
+      ],
+      "decode_ns": [
+        1959559451.0,
+        1951308514.0,
+        1992980291.0,
+        1955579889.0,
+        1953463547.0,
+        2020019312.0
+      ],
+      "decode_peak_rss_mb": [
+        1622.92578125,
+        1622.8515625,
+        1622.8203125,
+        1622.78515625,
+        1622.890625,
+        1622.82421875
+      ]
+    }
+  },
+  "median_tok_s": {
+    "rustllm": {
+      "prefill": 62.370999999999995,
+      "decode": 28.7455
+    },
+    "llama_cpp": {
+      "prefill": 74.72954999999999,
+      "decode": 32.693650000000005
+    }
+  },
+  "median_tok_s_ratios": {
+    "definition": "median(raw rustllm tok/s) / median(raw llama.cpp tok/s); >1 means rustllm is faster",
+    "rustllm_over_llamacpp": {
+      "prefill": 0.834622983812963,
+      "decode": 0.8792380171684714
+    }
+  },
+  "median_tok_s_difference_rustllm_minus_llamacpp": {
+    "prefill": -12.358549999999994,
+    "decode": -3.9481500000000054
+  },
+  "median_peak_rss_mb": {
+    "rustllm": 1900.04,
+    "llama_cpp_prefill": 1619.29296875,
+    "llama_cpp_decode": 1622.837890625,
+    "llama_cpp_pair_max": 1622.837890625,
+    "method": "rustllm: median VmHWM reported by rustllm-bench per invocation; llama.cpp: median of per-invocation child peak RSS from os.wait4/ru_maxrss, with the comparison value taking max(prefill_peak, decode_peak) per pair because prefill and decode run in separate llama-bench processes; unavailable values are null.",
+    "ratio_rustllm_over_llamacpp": 1.170813185331926
+  },
+  "median_peak_rss_ratio_rustllm_over_llamacpp": 1.170813185331926,
+  "rustllm_faster_pairs": {
+    "prefill": 0,
+    "decode": 0
+  },
+  "verification": {
+    "same_model_path": true,
+    "same_threads_passed": true,
+    "llama_bench_reported_threads_match": true,
+    "rustllm_prompt_tokens_match_expected": true,
+    "rustllm_prompt_tokens_match_llama_bench_n_prompt": true,
+    "rustllm_measured_decode_tokens_match_llama_bench_n_gen": true,
+    "rustllm_samples": 6,
+    "llama_bench_prefill_samples": 6,
+    "llama_bench_decode_samples": 6,
+    "all_rustllm_decode_counts_identical": true
+  },
+  "disclosures": [
+    "Not identical workloads: llama-bench has no exact-text prompt mode. It is run with -p 128 and -n 64, so both engines measure the same numbers of prompt/decode tokens, but llama-bench uses its own synthetic token sequences instead of the actual prompt text and generated tokens.",
+    "llama-bench measures prefill (-p P -n 0) and decode (-p 0 -n M) as separate synthetic workloads; rustllm-bench prefills the real tokenized prompt and decodes from that prompt's KV cache, so prompt/cache state and sampled token IDs differ even though token counts match.",
+    "Raw rustllm samples are 6 separate rustllm-bench --repeat 1 invocations (each reloads the model and performs its own default warmup), because rustllm-bench JSON reports only a median per invocation. Each llama-bench phase runs in a fresh process per pair. Decode starts at the prompt depth (-d); warmup procedures differ.",
+    "CLI token semantics: rustllm-bench --repeat 1 was called with -n 65 (-n target+1 for --decode-tokens 64); its measured decode count M=64 was then passed as llama-bench -n 64. Thus the matched measured decode count is M=64, not necessarily the requested target 64.",
+    "Engine options are not fully identical: rustllm-bench uses its defaults (F16 KV cache, greedy sampling, default warmup, load-time weight repacking and prefill batch size) with only -t, -c, and -n set; llama-bench uses -ngl 0 (no GPU offload) and its own defaults for warmup, batch/ubatch size, flash-attention, KV cache type and weight repacking. Any of those defaults can differ between llama.cpp builds.",
+    "Median tok/s ratios are ratios of independent medians from the raw samples (median rustllm / median llama.cpp), not paired per-repetition speedups; a ratio > 1 means rustllm is faster. Median ratios do not describe variance or statistical significance.",
+    "Odd pairs run rustllm first, even pairs run llama-bench first. No CPU affinity/frequency locking or thermal control is applied. On Android/Termux phones, thermal throttling or background load can bias results by tens of percent.",
+    "Peak RSS: rustllm-bench reports its own VmHWM per invocation; llama-bench child processes are measured by the parent with os.wait4/ru_maxrss (Linux/Android KiB, macOS bytes; null where wait4 is unavailable). Since llama-bench runs prefill and decode in separate processes, the comparison uses the per-pair maximum of the two phase peaks. Peak process RSS definitions match, but workload phases, warmup, KV/context allocation, mmap/repacking, allocator and thread-pool details differ, so RSS is descriptive rather than a strict apples-to-apples memory bound. TTFT is recorded for rustllm only and is outside the tok/s ratios. No download, build, or model mutation is performed by this script."
+  ]
+}

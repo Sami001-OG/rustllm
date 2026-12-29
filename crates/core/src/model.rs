@@ -133,11 +133,29 @@ pub struct ModelWeights<'m> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RepackMode {
     /// Prefer a valid offline sidecar. Otherwise repack eligible tensors in
-    /// memory, except Q4_K/Q6_K on hosts with direct AVX-512 VNNI kernels.
+    /// memory where the target kernels consume the packed layout; sidecar
+    /// files remain portable across targets.
     #[default]
     Auto,
     /// Keep every tensor as a zero-copy GGUF view (no extra memory).
     Off,
+}
+
+/// The AMX prefill path only runs for batches of 2..=32 tokens. The model
+/// output head (or a tied embedding used as the head) is evaluated with a
+/// single token during normal prefill/decode, so expanded AMX tiles for it
+/// are unused in default inference; verification falls back to the regular
+/// slow path for that one matrix.
+#[inline]
+fn amx_weight_unused(name: &str) -> bool {
+    matches!(name, "token_embd.weight" | "output.weight")
+}
+
+/// With a separate `output.weight`, `token_embd` is only used as raw rows for
+/// embedding lookup, so its in-memory packed copy is dead weight.
+#[inline]
+fn in_memory_pack_skipped(name: &str, untied_output: bool) -> bool {
+    untied_output && name == "token_embd.weight"
 }
 
 /// A loaded GGUF model: memory map + validated hyper-parameters.
@@ -195,6 +213,7 @@ impl Model {
                 }
                 _ => {
                     let jobs = eligible_jobs(&gguf);
+                    let untied_output = gguf.tensor("output.weight").is_some();
                     let mut portable: HashMap<String, PackedTensorData> = HashMap::new();
                     let mut x86: HashMap<String, rustllm_kernels::X86Packed> = HashMap::new();
                     let mut amx: HashMap<String, rustllm_kernels::AmxPacked> = HashMap::new();
@@ -202,7 +221,10 @@ impl Model {
                     // to leave headroom for raw mmap pages and decode weights.
                     let mut amx_est = 0usize;
                     let mut amx_ok = rustllm_kernels::x86_amx_available();
-                    for (_, ty, rows, cols) in &jobs {
+                    for (name, ty, rows, cols) in &jobs {
+                        if amx_weight_unused(name) {
+                            continue;
+                        }
                         if matches!(ty, TensorType::Q4_K | TensorType::Q6_K) {
                             let block = 4416usize;
                             if rows.is_multiple_of(32) && cols.is_multiple_of(256) {
@@ -218,11 +240,17 @@ impl Model {
                         amx_ok = false;
                     }
                     for (name, ty, rows, cols) in jobs {
+                        // With an explicit output head, token_embd is only read
+                        // as raw rows by the embedding lookup; its packed copy
+                        // is never consumed by inference.
+                        if in_memory_pack_skipped(&name, untied_output) {
+                            continue;
+                        }
                         let data = gguf
                             .tensor(&name)
                             .ok_or_else(|| CoreError::Config(format!("missing tensor `{name}`")))?
                             .data();
-                        if amx_ok {
+                        if amx_ok && !amx_weight_unused(&name) {
                             if let Some(packed) =
                                 rustllm_kernels::pack_tensor_amx(ty, data, rows, cols)
                                     .map_err(CoreError::Kernel)?
@@ -692,4 +720,20 @@ fn projection<'a>(
         None => None,
     };
     mat.with_bias(bias).map_err(CoreError::Config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_head_and_untied_embedding_allocations_are_skipped() {
+        assert!(amx_weight_unused("token_embd.weight"));
+        assert!(amx_weight_unused("output.weight"));
+        assert!(!amx_weight_unused("blk.0.attn_q.weight"));
+        assert!(in_memory_pack_skipped("token_embd.weight", true));
+        assert!(!in_memory_pack_skipped("token_embd.weight", false));
+        assert!(!in_memory_pack_skipped("output.weight", true));
+        assert!(!in_memory_pack_skipped("blk.0.attn_q.weight", true));
+    }
 }

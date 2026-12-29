@@ -56,6 +56,33 @@ def report(out, rows, total):
         "pairs; thermal drift can violate that assumption. Intervals are per case, not adjusted "
         "for multiple comparisons. See [manifest](manifest.json) for inputs and CPU affinity.", "",
     ])
+    rss_rows = [
+        row for row in rows
+        if isinstance(row.get("rss"), dict)
+        and row["rss"].get("rustllm") is not None
+        and row["rss"].get("llama_cpp_pair_max") is not None
+    ]
+    if rss_rows:
+        lines.extend([
+            "## Peak RSS comparison", "",
+            "Median peak RSS in MiB. rustllm uses VmHWM; llama.cpp uses per-process ru_maxrss via "
+            "os.wait4, with the pair value taking max(prefill, decode) because llama-bench runs those "
+            "phases as separate processes. Warmups, context/KV allocation, mmap/repacking and phase "
+            "scoping differ, so this is descriptive rather than a strict memory bound.", "",
+            "| Model | Threads | Prompt / decode tokens | rustllm | llama.cpp prefill | llama.cpp decode | llama.cpp pair max | rustllm / llama.cpp |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for row in rss_rows:
+            model = row["model"].replace("|", r"\|").replace("\n", " ")
+            rss = row["rss"]
+            ratio = rss.get("ratio_rustllm_over_llamacpp")
+            ratio_text = f"{ratio:.2f}×" if isinstance(ratio, (int, float)) else "n/a"
+            lines.append(
+                f"| [{model}]({row['raw']}) | {row['threads']} | {row['prompt']} / {row['decode']} "
+                f"| {rss['rustllm']:.1f} | {rss['llama_cpp_prefill']:.1f} | {rss['llama_cpp_decode']:.1f} "
+                f"| {rss['llama_cpp_pair_max']:.1f} | {ratio_text} |"
+            )
+        lines.append("")
     save(out / "summary.json", {"total": total, "completed": len(rows), "results": rows})
     save(out / "report.md", "\n".join(lines))
 
@@ -67,6 +94,10 @@ def main():
     p.add_argument("--decode-tokens", type=positive_int, nargs="+", default=[32])
     p.add_argument("--repeat", type=positive_int, default=10)
     p.add_argument("--prompt", action="append", help="repeat to compare multiple prompts")
+    p.add_argument("--prompt-file", action="append", type=Path,
+                   help="UTF-8 prompt file (repeat to compare multiple prompts)")
+    p.add_argument("--expected-prompt-tokens", type=positive_int, default=None,
+                   help="fail unless every prompt tokenizes to exactly this many tokens")
     p.add_argument("--ctx-size", type=positive_int, default=2048)
     p.add_argument("--timeout", type=positive_int, default=300, help="seconds per engine invocation")
     p.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
@@ -84,13 +115,24 @@ def main():
     for model in models:
         sidecar = Path(model["path"] + ".rustllm-pack")
         model["sidecar"] = fingerprint(sidecar) if sidecar.exists() else None
-    prompts = a.prompt or [DEFAULT_PROMPT]
+    prompts = list(a.prompt or [])
+    for path in a.prompt_file or []:
+        try:
+            text = path.expanduser().read_text(encoding="utf-8")
+        except OSError as exc:
+            p.error(f"cannot read --prompt-file {path}: {exc}")
+        if not text:
+            p.error(f"--prompt-file is empty: {path}")
+        prompts.append(text)
+    if not prompts:
+        prompts = [DEFAULT_PROMPT]
     manifest = {
         "schema": 1, "platform": platform.platform(), "machine": platform.machine(),
         "affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
         "tools": {key: fingerprint(path) for key, path in tools.items()},
         "models": models, "threads": a.threads, "decode": a.decode_tokens,
         "prompts": prompts, "repeat": a.repeat, "ctx_size": a.ctx_size,
+        "expected_prompt_tokens": a.expected_prompt_tokens,
         "scripts": {f: fingerprint(ROOT / "bench" / f)["sha256"]
                     for f in ("paired_cpu.py", "paired_stats.py", "matrix.py")},
     }
@@ -115,6 +157,8 @@ def main():
             cmd = [sys.executable, str(ROOT / "bench/paired_cpu.py"), "-m", model["path"],
                    "--prompt=" + prompt, "--threads", str(threads), "--decode-tokens", str(tokens),
                    "--repeat", str(a.repeat), "--ctx-size", str(a.ctx_size), "--timeout", str(a.timeout)]
+            if a.expected_prompt_tokens is not None:
+                cmd.extend(["--expected-prompt-tokens", str(a.expected_prompt_tokens)])
             for key, tool in manifest["tools"].items():
                 cmd.extend(["--" + key, tool["path"]])
             result = json.loads(subprocess.check_output(cmd))
@@ -122,14 +166,21 @@ def main():
         stats = summarize(result["raw_samples"])
         expected = {"model_path": model["path"], "threads": threads, "prompt": prompt,
                     "ctx_size": a.ctx_size, "repetitions": a.repeat, "requested_decode_tokens": tokens}
+        if a.expected_prompt_tokens is not None:
+            expected["prompt_tokens"] = a.expected_prompt_tokens
         if (any(w[k] != v for k, v in expected.items())
                 or any(s["pairs"] != a.repeat for s in stats.values())
                 or w["measured_decode_tokens"] != tokens):
-            raise ValueError(f"{path}: workload mismatch or early stop; try a shorter decode")
+            raise ValueError(
+                f"{path}: workload mismatch or early EOS stop (requested decode {tokens}, "
+                f"measured {w.get('measured_decode_tokens')}, prompt tokens {w.get('prompt_tokens')}); "
+                "try a shorter decode or a different prompt"
+            )
         if not cached:
             save(path, result)
         rows.append({"raw": path.name, "model": Path(model["path"]).name, "threads": threads,
-                     "prompt": w["prompt_tokens"], "decode": tokens, "stats": stats})
+                     "prompt": w["prompt_tokens"], "decode": tokens, "stats": stats,
+                     "rss": result.get("median_peak_rss_mb")})
         report(out, rows, total)
     print(out / "report.md")
 

@@ -601,8 +601,11 @@ pub unsafe fn gemm_q4(
                         } else {
                             _mm512_loadu_ps(dstp)
                         };
-                        v = _mm512_fmadd_ps(sv, dv, v);
-                        v = _mm512_fnmadd_ps(mv, dm, v);
+                        // Match scalar ordering exactly:
+                        // sumf += (d * sum as f32) - (dmin * minsum as f32).
+                        let svdv = _mm512_mul_ps(sv, dv);
+                        let mvdm = _mm512_mul_ps(mv, dm);
+                        v = _mm512_add_ps(v, _mm512_sub_ps(svdv, mvdm));
                         _mm512_storeu_ps(dstp, v);
                     }
                 }
@@ -729,7 +732,9 @@ pub unsafe fn gemm_q6(
                         } else {
                             _mm512_loadu_ps(dstp)
                         };
-                        v = _mm512_fmadd_ps(sv, dv, v);
+                        // Match scalar ordering exactly:
+                        // sumf += (f16(d) * y.d) * sum as f32.
+                        v = _mm512_add_ps(v, _mm512_mul_ps(sv, dv));
                         _mm512_storeu_ps(dstp, v);
                     }
                 }

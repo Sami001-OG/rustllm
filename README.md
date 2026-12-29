@@ -1015,6 +1015,19 @@ AVX2 prefill remains 5–12% behind. These are hosted hardware-specific measurem
 not a universal leadership claim; full methodology, disclosures, byte/RSS data and
 residual gaps are in the results README.
 
+### Phase 13 — Hosted CPU results (`b65b220`)
+
+On EPYC 9V74 with VNNI, rustllm beat llama.cpp in all 18 prefill pairs across three
+four-thread Qwen2.5 Q4_K_M runs. Median paired gains were +19.07 and +19.95 tok/s for
+1.5B (512 prompt / 64 decode tokens) and +18.37 tok/s for 3B (128/64).
+Decode gains were smaller (+0.65, +0.82 and +0.24 tok/s); all three 95% intervals
+included zero. Peak RSS was higher for rustllm. The x86_64 CLI was **955,928 bytes**.
+
+All three runs matched tokenizer IDs and produced exact auto/scalar logits and identical
+eight-token greedy text on the full prompt. Earlier `9af37fa` runs on AVX2-only EPYC
+7763 trailed in both phases. Shared runners and llama-bench's separate synthetic workloads
+limit comparisons. See [raw data, CPU flags and failed checks](bench/results/hosted_qwen_phase13/README.md).
+
 ### Phase 9 — Paired CPU benchmark matrix
 
 Build both Rust binaries and install `llama-bench` with JSON samples and

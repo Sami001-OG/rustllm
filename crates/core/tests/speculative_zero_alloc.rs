@@ -55,7 +55,11 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
-#[test]
+fn main() {
+    speculative_draft_verify_reject_rollback_is_zero_allocation();
+    println!("speculative draft/verify/reject/rollback: zero allocations");
+}
+
 fn speculative_draft_verify_reject_rollback_is_zero_allocation() {
     let tag = std::process::id();
     let target_path = std::env::temp_dir().join(format!("rustllm_specza_target_{tag}.gguf"));

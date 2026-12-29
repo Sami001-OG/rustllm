@@ -1,0 +1,12 @@
+{
+  "rev_a": "f125eaf",
+  "rev_b": "4d93be7",
+  "logits": 151936,
+  "byte_identical": true,
+  "rev_a_sha256": "04781b9f484506c3d22bac79cfa1142a07045e3386e37f6fd15b3c7d7ed4ee6a",
+  "rev_b_sha256": "04781b9f484506c3d22bac79cfa1142a07045e3386e37f6fd15b3c7d7ed4ee6a",
+  "max_abs": 0.0,
+  "rev_a_top": 856,
+  "rev_b_top": 856,
+  "all_finite": true
+}

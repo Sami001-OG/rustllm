@@ -592,8 +592,39 @@ impl KvCache {
         match &self.store {
             KvStore::F16 { k, v } => {
                 let base = self.f16_index(layer, kv_head, 0);
-                kernels::dequantize_f16_slice(ctx, &k[base..base + need], &mut k_out[..need]);
-                kernels::dequantize_f16_slice(ctx, &v[base..base + need], &mut v_out[..need]);
+                let k_src = &k[base..base + need];
+                let v_src = &v[base..base + need];
+                let threads = ctx.threads();
+                let hd = self.head_dim;
+                // Below this size the pool barrier costs more than the saved
+                // conversion work; larger long-context reads split positions
+                // into contiguous per-thread chunks (no extra scratch).
+                const PAR_MIN_VALUES: usize = 32 * 1024;
+                if threads <= 1 || need < PAR_MIN_VALUES {
+                    kernels::dequantize_f16_slice(ctx, k_src, &mut k_out[..need]);
+                    kernels::dequantize_f16_slice(ctx, v_src, &mut v_out[..need]);
+                } else {
+                    let chunks = threads.min(len);
+                    let kd = k_out.as_mut_ptr() as usize;
+                    let vd = v_out.as_mut_ptr() as usize;
+                    ctx.parallel_for_limited(chunks, threads, |_, task| {
+                        let t0 = len * task / chunks;
+                        let t1 = len * (task + 1) / chunks;
+                        let off = t0 * hd;
+                        let n = (t1 - t0) * hd;
+                        // SAFETY: each task owns a disjoint position range in
+                        // both checked output slices. The pool joins all tasks
+                        // before either exclusive borrow can be reused.
+                        let (ko, vo) = unsafe {
+                            (
+                                core::slice::from_raw_parts_mut((kd as *mut f32).add(off), n),
+                                core::slice::from_raw_parts_mut((vd as *mut f32).add(off), n),
+                            )
+                        };
+                        kernels::dequantize_f16_slice(ctx, &k_src[off..off + n], ko);
+                        kernels::dequantize_f16_slice(ctx, &v_src[off..off + n], vo);
+                    });
+                }
             }
             KvStore::Q8_0 {
                 k_q,
@@ -678,6 +709,34 @@ mod tests {
             assert!(ko[..hd].iter().all(|&x| x == 0.0));
             // Overflow returns an error, never allocates or panics.
             assert!(cache.append(1, 1, max_seq, &k, &v).is_err());
+        }
+    }
+
+    #[test]
+    fn f16_dequantize_parallel_matches_serial_bitwise() {
+        let hd = 128usize;
+        let len = 501usize; // uneven partition across four workers
+        let mut c1 = KvCache::new(1, 1, hd, 512, KvCacheDtype::F16).unwrap();
+        for p in 0..len {
+            let k: Vec<f32> = (0..hd)
+                .map(|j| ((p * 7 + j * 3) as f32 * 0.017).sin() * 2.5)
+                .collect();
+            let v: Vec<f32> = (0..hd)
+                .map(|j| ((p * 11 + j * 5) as f32 * 0.013).cos() * 1.25)
+                .collect();
+            c1.append(0, 0, p, &k, &v).unwrap();
+        }
+        let one = ComputeContext::new(rustllm_kernels::KernelBackend::Auto, 1).unwrap();
+        let four = ComputeContext::new(rustllm_kernels::KernelBackend::Auto, 4).unwrap();
+        let mut k1 = vec![0.0f32; len * hd];
+        let mut v1 = vec![0.0f32; len * hd];
+        let mut k4 = vec![0.0f32; len * hd];
+        let mut v4 = vec![0.0f32; len * hd];
+        c1.dequantize_head(&one, 0, 0, len, &mut k1, &mut v1).unwrap();
+        c1.dequantize_head(&four, 0, 0, len, &mut k4, &mut v4).unwrap();
+        for i in 0..len * hd {
+            assert_eq!(k4[i].to_bits(), k1[i].to_bits(), "K mismatch at {i}");
+            assert_eq!(v4[i].to_bits(), v1[i].to_bits(), "V mismatch at {i}");
         }
     }
 

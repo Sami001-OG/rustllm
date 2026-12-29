@@ -1,0 +1,9 @@
+{
+  "expected_tokens": 512,
+  "rev_a": "9af37fa",
+  "rev_a_tokens": 512,
+  "rev_b": "d6538f3",
+  "rev_b_tokens": 512,
+  "ids_identical": true,
+  "prompt_sha256": "7993552f73693d7d789fd68023565e592484ed9d5a78d4089adad523e6ee64ab"
+}
