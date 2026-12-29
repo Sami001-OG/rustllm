@@ -445,34 +445,7 @@ unsafe fn block6_quad(
     let zero = _mm512_setzero_si512();
     let m4 = _mm512_set1_epi8(0x0f);
     let three = _mm512_set1_epi8(0x03);
-    let (mut total0, mut total1, mut total2, mut total3) = (zero, zero, zero, zero);
-    macro_rules! plane_quad {
-        ($a:expr, $b:expr, $c:expr, $d:expr, $p:expr) => {{
-            let qa: __m512i = $a;
-            let qb: __m512i = $b;
-            let qc: __m512i = $c;
-            let qd: __m512i = $d;
-            let p: usize = $p;
-            for q in 0..4usize {
-                let s = p * 4 + q;
-                let sum = _mm512_cvtepi16_epi32(_mm256_load_si256(y.sums[s].as_ptr().cast()));
-                let neg = _mm512_sub_epi32(zero, _mm512_slli_epi32(sum, 5));
-                let (mut d0, mut d1, mut d2, mut d3) = (neg, neg, neg, neg);
-                for jj in 0..4usize {
-                    let idx = _mm512_set1_epi32((q * 4 + jj) as i32);
-                    let a = _mm512_load_si512(y.qs[p * 16 + q * 4 + jj].as_ptr().cast());
-                    d0 = _mm512_dpbusd_epi32(d0, _mm512_permutexvar_epi32(idx, qa), a);
-                    d1 = _mm512_dpbusd_epi32(d1, _mm512_permutexvar_epi32(idx, qb), a);
-                    d2 = _mm512_dpbusd_epi32(d2, _mm512_permutexvar_epi32(idx, qc), a);
-                    d3 = _mm512_dpbusd_epi32(d3, _mm512_permutexvar_epi32(idx, qd), a);
-                }
-                total0 = _mm512_add_epi32(total0, _mm512_mullo_epi32(d0, _mm512_set1_epi32(x0.scales[s] as i32)));
-                total1 = _mm512_add_epi32(total1, _mm512_mullo_epi32(d1, _mm512_set1_epi32(x1.scales[s] as i32)));
-                total2 = _mm512_add_epi32(total2, _mm512_mullo_epi32(d2, _mm512_set1_epi32(x2.scales[s] as i32)));
-                total3 = _mm512_add_epi32(total3, _mm512_mullo_epi32(d3, _mm512_set1_epi32(x3.scales[s] as i32)));
-            }
-        }};
-    }
+    let mut planes = [[0u32; 64]; 4];
     macro_rules! decode_planes {
         ($x:expr, $half:expr) => {{
             let x: &BlockQ6_K = $x;
@@ -495,13 +468,34 @@ unsafe fn block6_quad(
             (_mm512_or_si512(l0, h0), _mm512_or_si512(l1, h1))
         }};
     }
+    let xs = [x0, x1, x2, x3];
     for half in 0..2usize {
-        let (p00, p01) = decode_planes!(x0, half);
-        let (p10, p11) = decode_planes!(x1, half);
-        let (p20, p21) = decode_planes!(x2, half);
-        let (p30, p31) = decode_planes!(x3, half);
-        plane_quad!(p00, p10, p20, p30, half * 2);
-        plane_quad!(p01, p11, p21, p31, half * 2 + 1);
+        for r in 0..4usize {
+            let (p0, p1) = decode_planes!(xs[r], half);
+            _mm512_storeu_si512(planes[r].as_mut_ptr().add(half * 32) as *mut __m512i, p0);
+            _mm512_storeu_si512(planes[r].as_mut_ptr().add(half * 32 + 16) as *mut __m512i, p1);
+        }
+    }
+    let (mut total0, mut total1, mut total2, mut total3) = (zero, zero, zero, zero);
+    for p in 0..4usize {
+        for q in 0..4usize {
+            let s = p * 4 + q;
+            let sum = _mm512_cvtepi16_epi32(_mm256_load_si256(y.sums[s].as_ptr().cast()));
+            let neg = _mm512_sub_epi32(zero, _mm512_slli_epi32(sum, 5));
+            let (mut d0, mut d1, mut d2, mut d3) = (neg, neg, neg, neg);
+            for jj in 0..4usize {
+                let a = _mm512_load_si512(y.qs[p * 16 + q * 4 + jj].as_ptr().cast());
+                let idx = p * 16 + q * 4 + jj;
+                d0 = _mm512_dpbusd_epi32(d0, _mm512_set1_epi32(planes[0][idx] as i32), a);
+                d1 = _mm512_dpbusd_epi32(d1, _mm512_set1_epi32(planes[1][idx] as i32), a);
+                d2 = _mm512_dpbusd_epi32(d2, _mm512_set1_epi32(planes[2][idx] as i32), a);
+                d3 = _mm512_dpbusd_epi32(d3, _mm512_set1_epi32(planes[3][idx] as i32), a);
+            }
+            total0 = _mm512_add_epi32(total0, _mm512_mullo_epi32(d0, _mm512_set1_epi32(x0.scales[s] as i32)));
+            total1 = _mm512_add_epi32(total1, _mm512_mullo_epi32(d1, _mm512_set1_epi32(x1.scales[s] as i32)));
+            total2 = _mm512_add_epi32(total2, _mm512_mullo_epi32(d2, _mm512_set1_epi32(x2.scales[s] as i32)));
+            total3 = _mm512_add_epi32(total3, _mm512_mullo_epi32(d3, _mm512_set1_epi32(x3.scales[s] as i32)));
+        }
     }
     let d = _mm512_load_ps(y.d.as_ptr());
     let out0 = _mm512_mul_ps(
