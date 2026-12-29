@@ -468,3 +468,188 @@ pub unsafe fn weighted_sum_avx2(weights: &[f32], v: &[f32], out: &mut [f32], n_v
         j += 1;
     }
 }
+
+#[target_feature(enable = "avx2,f16c")]
+pub unsafe fn dequantize_f16(src: &[u16], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let a = _mm256_cvtph_ps(_mm_loadu_si128(sp.add(i).cast()));
+        let b = _mm256_cvtph_ps(_mm_loadu_si128(sp.add(i + 8).cast()));
+        _mm256_storeu_ps(dp.add(i), a);
+        _mm256_storeu_ps(dp.add(i + 8), b);
+        i += 16;
+    }
+    while i + 8 <= n {
+        _mm256_storeu_ps(dp.add(i), _mm256_cvtph_ps(_mm_loadu_si128(sp.add(i).cast())));
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = half_to_f32_scalar(*sp.add(i));
+        i += 1;
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn half_to_f32_scalar(bits: u16) -> f32 {
+    let h = [bits, 0, 0, 0, 0, 0, 0, 0];
+    let v = _mm256_cvtph_ps(_mm_loadu_si128(h.as_ptr().cast()));
+    let mut out = [0.0f32; 8];
+    _mm256_storeu_ps(out.as_mut_ptr(), v);
+    out[0]
+}
+
+/// Fused single-query attention head: scores + softmax + weighted sum with
+/// arithmetic identical to `dot_f32` + `softmax` + `weighted_sum`.
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw")]
+pub unsafe fn attention_head(q: &[f32], k: &[f32], v: &[f32], len: usize, scale: f32, scores: &mut [f32], out: &mut [f32]) {
+    let hd = q.len();
+    let ap = q.as_ptr();
+    for p in 0..len {
+        let bp = k.as_ptr().add(p * hd);
+        let mut acc0 = _mm512_setzero_ps();
+        let mut acc1 = _mm512_setzero_ps();
+        let mut i = 0usize;
+        while i + 32 <= hd {
+            acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(ap.add(i)), _mm512_loadu_ps(bp.add(i)), acc0);
+            acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(ap.add(i + 16)), _mm512_loadu_ps(bp.add(i + 16)), acc1);
+            i += 32;
+        }
+        while i + 16 <= hd {
+            acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(ap.add(i)), _mm512_loadu_ps(bp.add(i)), acc0);
+            i += 16;
+        }
+        let mut s = hsum512(_mm512_add_ps(acc0, acc1));
+        while i < hd {
+            s += *ap.add(i) * *bp.add(i);
+            i += 1;
+        }
+        *scores.get_unchecked_mut(p) = s * scale;
+    }
+    softmax(scores);
+    weighted_sum(scores, &v[..len * hd], out, len, hd);
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn attention_head_avx2(q: &[f32], k: &[f32], v: &[f32], len: usize, scale: f32, scores: &mut [f32], out: &mut [f32]) {
+    let hd = q.len();
+    let ap = q.as_ptr();
+    for p in 0..len {
+        let bp = k.as_ptr().add(p * hd);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= hd {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i + 8)), _mm256_loadu_ps(bp.add(i + 8)), acc1);
+            i += 16;
+        }
+        while i + 8 <= hd {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), acc0);
+            i += 8;
+        }
+        let mut s = hsum256(_mm256_add_ps(acc0, acc1));
+        while i < hd {
+            s += *ap.add(i) * *bp.add(i);
+            i += 1;
+        }
+        *scores.get_unchecked_mut(p) = s * scale;
+    }
+    softmax_avx2(scores);
+    weighted_sum_avx2(scores, &v[..len * hd], out, len, hd);
+}
+
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw")]
+pub unsafe fn rope(layout: crate::RopeLayout, x: &mut [f32], n_heads: usize, head_dim: usize, rope_dim: usize, cos: &[f32], sin: &[f32]) {
+    let half = rope_dim / 2;
+    match layout {
+        crate::RopeLayout::NeoX => {
+            for h in 0..n_heads {
+                let base = h * head_dim;
+                let xp = x.as_mut_ptr().add(base);
+                let mut j = 0usize;
+                while j + 16 <= half {
+                    let a = _mm512_loadu_ps(xp.add(j));
+                    let b = _mm512_loadu_ps(xp.add(half + j));
+                    let c = _mm512_loadu_ps(cos.as_ptr().add(j));
+                    let s = _mm512_loadu_ps(sin.as_ptr().add(j));
+                    let o1 = _mm512_sub_ps(_mm512_mul_ps(a, c), _mm512_mul_ps(b, s));
+                    let o2 = _mm512_add_ps(_mm512_mul_ps(a, s), _mm512_mul_ps(b, c));
+                    _mm512_storeu_ps(xp.add(j), o1);
+                    _mm512_storeu_ps(xp.add(half + j), o2);
+                    j += 16;
+                }
+                while j < half {
+                    let a = *xp.add(j);
+                    let b = *xp.add(half + j);
+                    let (c, s) = (*cos.get_unchecked(j), *sin.get_unchecked(j));
+                    *xp.add(j) = a * c - b * s;
+                    *xp.add(half + j) = a * s + b * c;
+                    j += 1;
+                }
+            }
+        }
+        crate::RopeLayout::Adjacent => {
+            for h in 0..n_heads {
+                let base = h * head_dim;
+                let xp = x.as_mut_ptr().add(base);
+                for j in 0..half {
+                    let a = *xp.add(2 * j);
+                    let b = *xp.add(2 * j + 1);
+                    let (c, s) = (*cos.get_unchecked(j), *sin.get_unchecked(j));
+                    *xp.add(2 * j) = a * c - b * s;
+                    *xp.add(2 * j + 1) = a * s + b * c;
+                }
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn rope_avx2(layout: crate::RopeLayout, x: &mut [f32], n_heads: usize, head_dim: usize, rope_dim: usize, cos: &[f32], sin: &[f32]) {
+    let half = rope_dim / 2;
+    match layout {
+        crate::RopeLayout::NeoX => {
+            for h in 0..n_heads {
+                let base = h * head_dim;
+                let xp = x.as_mut_ptr().add(base);
+                let mut j = 0usize;
+                while j + 8 <= half {
+                    let a = _mm256_loadu_ps(xp.add(j));
+                    let b = _mm256_loadu_ps(xp.add(half + j));
+                    let c = _mm256_loadu_ps(cos.as_ptr().add(j));
+                    let s = _mm256_loadu_ps(sin.as_ptr().add(j));
+                    let o1 = _mm256_sub_ps(_mm256_mul_ps(a, c), _mm256_mul_ps(b, s));
+                    let o2 = _mm256_add_ps(_mm256_mul_ps(a, s), _mm256_mul_ps(b, c));
+                    _mm256_storeu_ps(xp.add(j), o1);
+                    _mm256_storeu_ps(xp.add(half + j), o2);
+                    j += 8;
+                }
+                while j < half {
+                    let a = *xp.add(j);
+                    let b = *xp.add(half + j);
+                    let (c, s) = (*cos.get_unchecked(j), *sin.get_unchecked(j));
+                    *xp.add(j) = a * c - b * s;
+                    *xp.add(half + j) = a * s + b * c;
+                    j += 1;
+                }
+            }
+        }
+        crate::RopeLayout::Adjacent => {
+            for h in 0..n_heads {
+                let base = h * head_dim;
+                let xp = x.as_mut_ptr().add(base);
+                for j in 0..half {
+                    let a = *xp.add(2 * j);
+                    let b = *xp.add(2 * j + 1);
+                    let (c, s) = (*cos.get_unchecked(j), *sin.get_unchecked(j));
+                    *xp.add(2 * j) = a * c - b * s;
+                    *xp.add(2 * j + 1) = a * s + b * c;
+                }
+            }
+        }
+    }
+}

@@ -176,12 +176,12 @@ impl Scratch {
             attn_out: alloc_f32(max_batch * q_dim, "attn_out")?,
             gate: alloc_f32(max_batch * n_ffn, "gate")?,
             up: alloc_f32(max_batch * n_ffn, "up")?,
-            attn_k: alloc_f32(max_seq * hd, "attn_k")?,
-            attn_v: alloc_f32(max_seq * hd, "attn_v")?,
-            attn_scores: alloc_f32(max_seq, "attn_scores")?,
+            attn_k: alloc_f32(2 * max_seq * hd, "attn_k")?,
+            attn_v: alloc_f32(2 * max_seq * hd, "attn_v")?,
+            attn_scores: alloc_f32(max_seq * cfg.n_head.max(1), "attn_scores")?,
             rope_inv_freq,
-            rope_cos: alloc_f32(rope_half, "rope_cos")?,
-            rope_sin: alloc_f32(rope_half, "rope_sin")?,
+            rope_cos: alloc_f32(rope_half * max_batch, "rope_cos")?,
+            rope_sin: alloc_f32(rope_half * max_batch, "rope_sin")?,
             quant,
             qk_norm_tmp: alloc_f32(hd.max(q_dim).max(kv_dim), "qk_norm_tmp")?,
             moe_logits: alloc_f32(max_batch * cfg.n_expert, "moe_logits")?,
@@ -271,9 +271,10 @@ impl Scratch {
         let mut f32_count = max_batch
             * (2 * n_embd + proj_cols + 2 * q_dim + 2 * kv_dim + 2 * n_ffn)
             + hd.max(q_dim).max(kv_dim)
-            + 2 * max_seq * hd
-            + max_seq
-            + 3 * rope_half;
+            + 4 * max_seq * hd
+            + max_seq * cfg.n_head.max(1)
+            + rope_half
+            + 2 * max_batch * rope_half;
         if cfg.n_expert > 0 {
             // logits, selected/weights/unique/status, gather tokens+weights,
             // hidden/up, xbatch

@@ -578,6 +578,27 @@ fn forward_chunk<B: Backend>(
             .map_err(CoreError::Kernel)?;
     }
 
+    // Cache RoPE tables for every token in this chunk once; all layers reuse
+    // the same positions.
+    let rope_half = sc.rope_inv_freq.len();
+    for t in 0..n {
+        let (cos_t, sin_t) = {
+            let base = t * rope_half;
+            let (cos_all, sin_all) = (&mut sc.rope_cos, &mut sc.rope_sin);
+            (
+                &mut cos_all[base..base + rope_half],
+                &mut sin_all[base..base + rope_half],
+            )
+        };
+        fill_rope_tables(
+            &sc.rope_inv_freq,
+            cos_t,
+            sin_t,
+            start_pos + t,
+            cfg.rope_attn_factor,
+        );
+    }
+
     for l in 0..cfg.n_layers {
         backend.begin_layer(l);
         let lw = &w.layers[l];
@@ -642,14 +663,9 @@ fn forward_chunk<B: Backend>(
 
         // ---- RoPE for Q and K at each token's absolute position ----
         for t in 0..n {
-            let abs_pos = start_pos + t;
-            fill_rope_tables(
-                &sc.rope_inv_freq,
-                &mut sc.rope_cos,
-                &mut sc.rope_sin,
-                abs_pos,
-                cfg.rope_attn_factor,
-            );
+            let base = t * rope_half;
+            let cos_t = &sc.rope_cos[base..base + rope_half];
+            let sin_t = &sc.rope_sin[base..base + rope_half];
             let q_slice = &mut sc.q[t * qd..(t + 1) * qd];
             backend.rope(
                 cfg.rope_layout,
@@ -657,8 +673,8 @@ fn forward_chunk<B: Backend>(
                 n_head,
                 hd,
                 cfg.rope_dim,
-                &sc.rope_cos,
-                &sc.rope_sin,
+                cos_t,
+                sin_t,
             );
             let k_slice = &mut sc.k[t * kvd..(t + 1) * kvd];
             backend.rope(
@@ -667,8 +683,8 @@ fn forward_chunk<B: Backend>(
                 n_kv,
                 hd,
                 cfg.rope_dim,
-                &sc.rope_cos,
-                &sc.rope_sin,
+                cos_t,
+                sin_t,
             );
         }
 
@@ -729,9 +745,22 @@ fn forward_chunk<B: Backend>(
                     let ws = [*gate, *up];
                     backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
                 }
-                for t in 0..n {
-                    let (_, gate_after) = sc.gate.split_at_mut(t * ffn);
-                    backend.swiglu(&mut gate_after[..ffn], &sc.up[t * ffn..(t + 1) * ffn]);
+                if n > 1 {
+                    let gate_ptr = sc.gate.as_mut_ptr() as usize;
+                    let up = &sc.up[..n * ffn];
+                    let threads = backend.threads();
+                    backend.parallel_for(n, threads, &|_, t| unsafe {
+                        let gate = core::slice::from_raw_parts_mut(
+                            (gate_ptr as *mut f32).add(t * ffn),
+                            ffn,
+                        );
+                        backend.swiglu(gate, &up[t * ffn..(t + 1) * ffn]);
+                    });
+                } else {
+                    for t in 0..n {
+                        let (_, gate_after) = sc.gate.split_at_mut(t * ffn);
+                        backend.swiglu(&mut gate_after[..ffn], &sc.up[t * ffn..(t + 1) * ffn]);
+                    }
                 }
 
                 // Down projection into `proj`.

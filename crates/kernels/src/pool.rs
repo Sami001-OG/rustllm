@@ -29,23 +29,33 @@ struct Job {
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
 
-struct State {
-    stop: bool,
-    job: Option<Job>,
-}
+/// Job payload published by the single caller thread before bumping
+/// `generation` and read by active workers after observing the new
+/// generation. The caller does not return (or publish another job) until all
+/// active workers have incremented `finished`, so the payload remains valid
+/// for the whole job without locking.
+struct JobCell(std::cell::UnsafeCell<Job>);
+// SAFETY: see the publication protocol above; only the caller writes and only
+// after a generation bump do workers read.
+unsafe impl Send for JobCell {}
+unsafe impl Sync for JobCell {}
 
-/// Per-worker parking spot so the caller can wake only participating workers.
+/// Per-worker parking spot. `sleeping` is an atomic fast-path flag so the
+/// caller can avoid touching a parked worker's mutex unless it actually went
+/// to sleep.
 struct Park {
-    sleeping: Mutex<bool>,
+    sleeping: AtomicBool,
+    mutex: Mutex<()>,
     cv: Condvar,
 }
 
 struct Shared {
-    state: Mutex<State>,
-    /// Separate mutex for completion notifications so workers can acquire
-    /// `state` to pick up a job while the caller waits for completion.
+    job: JobCell,
+    /// Separate mutex for completion notifications used only when the caller
+    /// stops spinning and waits for a straggler.
     done_lock: Mutex<()>,
     done_cv: Condvar,
+    caller_sleeping: AtomicBool,
     generation: AtomicU64,
     active: AtomicUsize,
     next_task: AtomicUsize,
@@ -53,6 +63,8 @@ struct Shared {
     stop: AtomicBool,
     parks: Vec<Park>,
 }
+
+unsafe fn dummy_job(_data: *const (), _id: usize, _task: usize) {}
 
 /// Number of `spin_loop` iterations a worker spins before parking.
 const WORKER_SPINS: u32 = 8_000;
@@ -155,14 +167,21 @@ impl ThreadPool {
         let mut parks = Vec::with_capacity(threads);
         for _ in 0..threads {
             parks.push(Park {
-                sleeping: Mutex::new(false),
+                sleeping: AtomicBool::new(false),
+                mutex: Mutex::new(()),
                 cv: Condvar::new(),
             });
         }
         let shared = Arc::new(Shared {
-            state: Mutex::new(State { stop: false, job: None }),
+            job: JobCell(std::cell::UnsafeCell::new(Job {
+                run: dummy_job,
+                data: core::ptr::null(),
+                n_tasks: 0,
+                active: 0,
+            })),
             done_lock: Mutex::new(()),
             done_cv: Condvar::new(),
+            caller_sleeping: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             active: AtomicUsize::new(1),
             next_task: AtomicUsize::new(0),
@@ -271,19 +290,23 @@ impl ThreadPool {
             n_tasks,
             active,
         };
-        {
-            let mut st = self.shared.state.lock().unwrap();
-            self.shared.next_task.store(0, Ordering::Relaxed);
-            self.shared.finished.store(0, Ordering::Relaxed);
-            st.job = Some(job);
-            self.shared.active.store(active, Ordering::SeqCst);
-            self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        // Single caller: all previous active workers finished before we got
+        // here, so writing the payload and resetting the counters is safe.
+        unsafe {
+            *self.shared.job.0.get() = job;
         }
-        // Wake only the workers that participate in this job and are parked.
+        self.shared.next_task.store(0, Ordering::Relaxed);
+        self.shared.finished.store(0, Ordering::Relaxed);
+        self.shared.active.store(active, Ordering::Relaxed);
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+
+        // Wake only parked participating workers. The SeqCst generation store
+        // / sleeping load pair (with the worker's SeqCst announce-before-check
+        // protocol) prevents lost wakeups without locking in the hot path.
         for id in 1..active {
             let park = &self.shared.parks[id];
-            let sleeping = park.sleeping.lock().unwrap();
-            if *sleeping {
+            if park.sleeping.load(Ordering::SeqCst) {
+                let _guard = park.mutex.lock().unwrap();
                 park.cv.notify_one();
             }
         }
@@ -306,16 +329,15 @@ impl ThreadPool {
                     spins += 1;
                 } else {
                     let mut guard = self.shared.done_lock.lock().unwrap();
-                    while self.shared.finished.load(Ordering::Acquire) < need {
+                    self.shared.caller_sleeping.store(true, Ordering::SeqCst);
+                    while self.shared.finished.load(Ordering::SeqCst) < need {
                         guard = self.shared.done_cv.wait(guard).unwrap();
                     }
+                    self.shared.caller_sleeping.store(false, Ordering::Relaxed);
                     break;
                 }
             }
         }
-        // Invalidate the job payload before the closure goes out of scope.
-        let mut st = self.shared.state.lock().unwrap();
-        st.job = None;
     }
 }
 
@@ -331,7 +353,7 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
             let g = shared.generation.load(Ordering::Acquire);
             if g != last_generation {
                 last_generation = g;
-                let active = shared.active.load(Ordering::Acquire);
+                let active = shared.active.load(Ordering::Relaxed);
                 if id < active {
                     break;
                 }
@@ -342,33 +364,24 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
                 spins += 1;
                 continue;
             }
-            // Park on this worker's own condvar, re-checking after announcing
-            // sleep so a concurrent publish cannot be missed.
+            // Park on this worker's own condvar, announcing sleep before
+            // re-checking for a concurrent publication.
             let park = &shared.parks[id];
-            let mut sleeping = park.sleeping.lock().unwrap();
-            *sleeping = true;
+            let mut guard = park.mutex.lock().unwrap();
+            park.sleeping.store(true, Ordering::SeqCst);
             let g = shared.generation.load(Ordering::SeqCst);
             let active = shared.active.load(Ordering::SeqCst);
             if !shared.stop.load(Ordering::SeqCst) && !(g != last_generation && id < active) {
-                sleeping = park.cv.wait(sleeping).unwrap();
+                guard = park.cv.wait(guard).unwrap();
             }
-            *sleeping = false;
+            park.sleeping.store(false, Ordering::SeqCst);
+            drop(guard);
             spins = 0;
         }
 
-        let job = {
-            let st = shared.state.lock().unwrap();
-            // A previously inactive worker can observe the old generation
-            // followed by the next job's wider active count. Bind its cursor
-            // to the payload under the publication lock, or it could count
-            // itself twice and release the caller before other workers finish.
-            last_generation = shared.generation.load(Ordering::Relaxed);
-            match st.job {
-                Some(j) if id < j.active => j,
-                _ => continue,
-            }
-        };
-        // All workers that reach this point satisfy id < job.active.
+        // Acquire pairs with the caller's SeqCst generation store; the job
+        // payload is immutable until every active worker increments finished.
+        let job = unsafe { *shared.job.0.get() };
         debug_assert!(id < job.active);
         loop {
             let task = shared.next_task.fetch_add(1, Ordering::Relaxed);
@@ -382,25 +395,24 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
                 (job.run)(job.data, id, task);
             }
         }
-        // Increment and notify while holding the completion mutex to avoid a
-        // lost wakeup when the caller transitions from spinning to waiting.
-        let _done = shared.done_lock.lock().unwrap();
-        shared.finished.fetch_add(1, Ordering::Release);
-        shared.done_cv.notify_one();
+        let prev = shared.finished.fetch_add(1, Ordering::SeqCst);
+        let need = job.active - 1;
+        if prev + 1 == need && shared.caller_sleeping.load(Ordering::SeqCst) {
+            let _guard = shared.done_lock.lock().unwrap();
+            shared.done_cv.notify_one();
+        }
     }
 }
 
 impl Drop for ThreadPool {
     fn drop(&mut self) {
-        {
-            let mut st = self.shared.state.lock().unwrap();
-            st.stop = true;
-            self.shared.stop.store(true, Ordering::SeqCst);
-            self.shared.generation.fetch_add(1, Ordering::SeqCst);
-        }
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
         for park in &self.shared.parks {
-            let _sleeping = park.sleeping.lock().unwrap();
-            park.cv.notify_one();
+            if park.sleeping.load(Ordering::SeqCst) {
+                let _guard = park.mutex.lock().unwrap();
+                park.cv.notify_one();
+            }
         }
         for h in self.workers.drain(..) {
             let _ = h.join();
