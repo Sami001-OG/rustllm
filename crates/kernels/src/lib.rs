@@ -4337,6 +4337,191 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn x86_avx2_q4_tile_extreme_accumulation_matches_scalar() {
+        use crate::x86;
+        if !x86::avx2_fma_available() {
+            return;
+        }
+        let cols = 256usize;
+        let nb = cols / QK_K;
+        let rows = 11usize;
+        let mut q8_tokens = vec![BlockQ8_K::default(); 8 * nb];
+        for t in 0..8 {
+            for b in 0..nb {
+                let yb = &mut q8_tokens[t * nb + b];
+                yb.d = 0.01 + 0.001 * t as f32;
+                let fill = if t % 2 == 0 { 127i8 } else { -128i8 };
+                yb.qs.fill(fill);
+                for (s, sum) in yb.bsums.iter_mut().enumerate() {
+                    *sum = 16 * fill as i16;
+                    let _ = s;
+                }
+            }
+        }
+        // All weight nibbles at their maximum (15) and large non-zero scales
+        // force the worst-case 16-bit partial sum for each Q4_K sub-block.
+        let mut blocks = vec![
+            BlockQ4_K {
+                d: 0x3c00,
+                dmin: 0x3c00,
+                scales: [63u8; 12],
+                qs: [0xffu8; 128],
+            };
+            rows * nb
+        ];
+        for (i, blk) in blocks.iter_mut().enumerate() {
+            blk.d = f32_to_f16(0.005 + 0.0002 * i as f32);
+            blk.dmin = f32_to_f16(0.004 + 0.0001 * i as f32);
+        }
+        let mut tiles: Vec<x86_tiles::Tile8> = vec![bytemuck::Zeroable::zeroed(); nb];
+        x86_tiles::pack8(&q8_tokens, nb, 8, &mut tiles);
+        let mut out_new = vec![0.0f32; rows * 8];
+        let mut out_old = vec![0.0f32; rows * 8];
+        unsafe {
+            x86_tiles::q4_avx2(&blocks, &tiles, nb, rows, out_new.as_mut_ptr(), rows);
+            x86_tiles::baseline::q4_avx2(
+                &blocks,
+                &tiles,
+                nb,
+                rows,
+                out_old.as_mut_ptr(),
+                rows,
+            );
+        }
+        for (i, (&a, &b)) in out_new.iter().zip(out_old.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "extreme Q4 AVX2 tile index {i}: {a} vs baseline {b}"
+            );
+        }
+        for t in 0..8 {
+            let y = &q8_tokens[t * nb..(t + 1) * nb];
+            for r in 0..rows {
+                let row = &blocks[r * nb..(r + 1) * nb];
+                let want = scalar::dot_q4_k_q8_k(row, y);
+                let got = out_new[t * rows + r];
+                assert!(
+                    (got - want).abs() <= 2e-3 * (1.0 + want.abs()),
+                    "extreme Q4 AVX2 tile t={t} r={r}: {got} vs scalar {want}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn benchmark_avx2_q4_prefill_tiles() {
+        use std::time::Instant;
+        if !x86::avx2_fma_available() {
+            eprintln!("AVX2 unavailable; skipping AVX2 Q4 prefill tile benchmark");
+            return;
+        }
+        let cols = 1536usize;
+        let nb = cols / QK_K;
+        let rows = 3072usize;
+        let batch = 16usize;
+        let groups = batch / 8;
+        let mut rng = 0x7763_2026_1229_a5c3u64;
+        let mut q8_tokens = vec![BlockQ8_K::default(); batch * nb];
+        for t in 0..batch {
+            let x: Vec<f32> = (0..cols)
+                .map(|i| {
+                    rand_f32(&mut rng, 1.5)
+                        * ((i % 17) as f32 / 17.0 + 0.2 + 0.013 * t as f32)
+                })
+                .collect();
+            scalar::quantize_row_q8_k(&x, &mut q8_tokens[t * nb..(t + 1) * nb]);
+        }
+        let mut data = Vec::new();
+        for _ in 0..rows {
+            data.extend_from_slice(&build_row(TensorType::Q4_K, cols, &mut rng).0);
+        }
+        let blocks: &[BlockQ4_K] = bytemuck::cast_slice(&data);
+        let mut tiles: Vec<x86_tiles::Tile8> =
+            vec![bytemuck::Zeroable::zeroed(); groups * nb];
+        x86_tiles::pack8(&q8_tokens, nb, batch, &mut tiles);
+        let mut out_new = vec![0.0f32; rows * batch];
+        let mut out_base = vec![0.0f32; rows * batch];
+        unsafe {
+            x86_tiles::q4_avx2(
+                blocks,
+                &tiles,
+                nb,
+                rows,
+                out_new.as_mut_ptr(),
+                rows,
+            );
+            x86_tiles::baseline::q4_avx2(
+                blocks,
+                &tiles,
+                nb,
+                rows,
+                out_base.as_mut_ptr(),
+                rows,
+            );
+        }
+        let maxdiff = out_new
+            .iter()
+            .zip(&out_base)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(maxdiff, 0.0, "AVX2 Q4 tile kernel differs from baseline");
+        let mut base_ns = Vec::new();
+        let mut new_ns = Vec::new();
+        fn time_one(f: &mut dyn FnMut()) -> f64 {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos() as f64
+        }
+        for round in 0..12 {
+            let mut base = || unsafe {
+                x86_tiles::baseline::q4_avx2(
+                    blocks,
+                    &tiles,
+                    nb,
+                    rows,
+                    out_base.as_mut_ptr(),
+                    rows,
+                );
+                std::hint::black_box(&out_base);
+            };
+            let mut new = || unsafe {
+                x86_tiles::q4_avx2(
+                    blocks,
+                    &tiles,
+                    nb,
+                    rows,
+                    out_new.as_mut_ptr(),
+                    rows,
+                );
+                std::hint::black_box(&out_new);
+            };
+            if round % 2 == 0 {
+                base_ns.push(time_one(&mut base));
+                new_ns.push(time_one(&mut new));
+            } else {
+                new_ns.push(time_one(&mut new));
+                base_ns.push(time_one(&mut base));
+            }
+        }
+        base_ns.sort_by(|a, b| a.total_cmp(b));
+        new_ns.sort_by(|a, b| a.total_cmp(b));
+        let base_ms = base_ns[base_ns.len() / 2] / 1e6;
+        let new_ms = new_ns[new_ns.len() / 2] / 1e6;
+        let macs = rows as f64 * cols as f64 * batch as f64;
+        let tile_speedup = base_ms / new_ms;
+        let est_21 = 21.0 / (5.0 + 16.0 / tile_speedup);
+        eprintln!(
+            "AVX2 Q4_K tile prefill {batch}x{rows}x{cols} ({groups} tiles): baseline {base_ms:.3} ms ({:.1} GFLOP/s), new {new_ms:.3} ms ({:.1} GFLOP/s), tile speedup {tile_speedup:.3}x (maxdiff=0); est. 21-token Q4 matmul speedup if 5 tail tokens unchanged: {est_21:.3}x",
+            2.0 * macs / (base_ms * 1e6),
+            2.0 * macs / (new_ms * 1e6),
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     #[ignore]
     fn benchmark_amx_kernels() {
         use std::time::Instant;
