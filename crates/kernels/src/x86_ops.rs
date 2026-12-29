@@ -9,38 +9,130 @@
 
 use core::arch::x86_64::*;
 
-#[target_feature(enable = "avx2,avx512f,avx512bw")]
-pub unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let ap = a.as_ptr();
-    let bp = b.as_ptr();
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+#[inline(always)]
+unsafe fn hsum4_scalar_order(acc: __m128) -> f32 {
+    let s01 = _mm_add_ss(acc, _mm_shuffle_ps::<0x55>(acc, acc));
+    let s23 = _mm_add_ss(
+        _mm_shuffle_ps::<0xAA>(acc, acc),
+        _mm_shuffle_ps::<0xFF>(acc, acc),
+    );
+    _mm_cvtss_f32(_mm_add_ss(s01, s23))
+}
+
+#[inline(always)]
+unsafe fn dot_sse_row(qp: *const f32, kp: *const f32, n: usize) -> f32 {
+    let mut acc = _mm_setzero_ps();
     let mut i = 0usize;
-    while i + 16 <= n {
-        let v = _mm512_mul_ps(_mm512_loadu_ps(ap.add(i)), _mm512_loadu_ps(bp.add(i)));
-        let mut prod = [0.0f32; 16];
-        _mm512_storeu_ps(prod.as_mut_ptr(), v);
-        for k in (0..16).step_by(4) {
-            s0 += prod[k];
-            s1 += prod[k + 1];
-            s2 += prod[k + 2];
-            s3 += prod[k + 3];
-        }
-        i += 16;
-    }
     while i + 4 <= n {
-        s0 += *ap.add(i) * *bp.add(i);
-        s1 += *ap.add(i + 1) * *bp.add(i + 1);
-        s2 += *ap.add(i + 2) * *bp.add(i + 2);
-        s3 += *ap.add(i + 3) * *bp.add(i + 3);
+        acc = _mm_add_ps(
+            acc,
+            _mm_mul_ps(_mm_loadu_ps(qp.add(i)), _mm_loadu_ps(kp.add(i))),
+        );
         i += 4;
     }
-    let mut s = (s0 + s1) + (s2 + s3);
+    let mut s = hsum4_scalar_order(acc);
     while i < n {
-        s += *ap.add(i) * *bp.add(i);
+        s += *qp.add(i) * *kp.add(i);
         i += 1;
     }
     s
+}
+
+#[inline(always)]
+unsafe fn dot_sse_slices(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    dot_sse_row(a.as_ptr(), b.as_ptr(), n)
+}
+
+#[inline(never)]
+unsafe fn attention_scores(
+    q: &[f32],
+    k: &[f32],
+    len: usize,
+    scale: f32,
+    scores: &mut [f32],
+) {
+    let hd = q.len();
+    let ap = q.as_ptr();
+    let mut p = 0usize;
+    while p + 8 <= len {
+        let k0 = k.as_ptr().add(p * hd);
+        let k1 = k.as_ptr().add((p + 1) * hd);
+        let k2 = k.as_ptr().add((p + 2) * hd);
+        let k3 = k.as_ptr().add((p + 3) * hd);
+        let k4 = k.as_ptr().add((p + 4) * hd);
+        let k5 = k.as_ptr().add((p + 5) * hd);
+        let k6 = k.as_ptr().add((p + 6) * hd);
+        let k7 = k.as_ptr().add((p + 7) * hd);
+        let (mut a0, mut a1, mut a2, mut a3) = (
+            _mm_setzero_ps(),
+            _mm_setzero_ps(),
+            _mm_setzero_ps(),
+            _mm_setzero_ps(),
+        );
+        let (mut a4, mut a5, mut a6, mut a7) = (
+            _mm_setzero_ps(),
+            _mm_setzero_ps(),
+            _mm_setzero_ps(),
+            _mm_setzero_ps(),
+        );
+        let mut i = 0usize;
+        while i + 4 <= hd {
+            let qv = _mm_loadu_ps(ap.add(i));
+            a0 = _mm_add_ps(a0, _mm_mul_ps(qv, _mm_loadu_ps(k0.add(i))));
+            a1 = _mm_add_ps(a1, _mm_mul_ps(qv, _mm_loadu_ps(k1.add(i))));
+            a2 = _mm_add_ps(a2, _mm_mul_ps(qv, _mm_loadu_ps(k2.add(i))));
+            a3 = _mm_add_ps(a3, _mm_mul_ps(qv, _mm_loadu_ps(k3.add(i))));
+            a4 = _mm_add_ps(a4, _mm_mul_ps(qv, _mm_loadu_ps(k4.add(i))));
+            a5 = _mm_add_ps(a5, _mm_mul_ps(qv, _mm_loadu_ps(k5.add(i))));
+            a6 = _mm_add_ps(a6, _mm_mul_ps(qv, _mm_loadu_ps(k6.add(i))));
+            a7 = _mm_add_ps(a7, _mm_mul_ps(qv, _mm_loadu_ps(k7.add(i))));
+            i += 4;
+        }
+        let (mut s0, mut s1, mut s2, mut s3) = (
+            hsum4_scalar_order(a0),
+            hsum4_scalar_order(a1),
+            hsum4_scalar_order(a2),
+            hsum4_scalar_order(a3),
+        );
+        let (mut s4, mut s5, mut s6, mut s7) = (
+            hsum4_scalar_order(a4),
+            hsum4_scalar_order(a5),
+            hsum4_scalar_order(a6),
+            hsum4_scalar_order(a7),
+        );
+        while i < hd {
+            let qv = *ap.add(i);
+            s0 += qv * *k0.add(i);
+            s1 += qv * *k1.add(i);
+            s2 += qv * *k2.add(i);
+            s3 += qv * *k3.add(i);
+            s4 += qv * *k4.add(i);
+            s5 += qv * *k5.add(i);
+            s6 += qv * *k6.add(i);
+            s7 += qv * *k7.add(i);
+            i += 1;
+        }
+        *scores.get_unchecked_mut(p) = s0 * scale;
+        *scores.get_unchecked_mut(p + 1) = s1 * scale;
+        *scores.get_unchecked_mut(p + 2) = s2 * scale;
+        *scores.get_unchecked_mut(p + 3) = s3 * scale;
+        *scores.get_unchecked_mut(p + 4) = s4 * scale;
+        *scores.get_unchecked_mut(p + 5) = s5 * scale;
+        *scores.get_unchecked_mut(p + 6) = s6 * scale;
+        *scores.get_unchecked_mut(p + 7) = s7 * scale;
+        p += 8;
+    }
+    while p < len {
+        let s = dot_sse_row(ap, k.as_ptr().add(p * hd), hd);
+        *scores.get_unchecked_mut(p) = s * scale;
+        p += 1;
+    }
+}
+
+#[target_feature(enable = "avx2,avx512f,avx512bw")]
+pub unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    dot_sse_slices(a, b)
 }
 
 #[target_feature(enable = "avx2,avx512f,avx512bw")]
@@ -195,6 +287,27 @@ pub unsafe fn softmax(x: &mut [f32]) {
 pub unsafe fn weighted_sum(weights: &[f32], v: &[f32], out: &mut [f32], n_vec: usize, dim: usize) {
     let o = out.as_mut_ptr();
     let mut j = 0usize;
+    while j + 64 <= dim {
+        let (mut a0, mut a1, mut a2, mut a3) = (
+            _mm512_setzero_ps(),
+            _mm512_setzero_ps(),
+            _mm512_setzero_ps(),
+            _mm512_setzero_ps(),
+        );
+        for t in 0..n_vec {
+            let p = _mm512_set1_ps(*weights.get_unchecked(t));
+            let row = v.as_ptr().add(t * dim + j);
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(p, _mm512_loadu_ps(row)));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(p, _mm512_loadu_ps(row.add(16))));
+            a2 = _mm512_add_ps(a2, _mm512_mul_ps(p, _mm512_loadu_ps(row.add(32))));
+            a3 = _mm512_add_ps(a3, _mm512_mul_ps(p, _mm512_loadu_ps(row.add(48))));
+        }
+        _mm512_storeu_ps(o.add(j), a0);
+        _mm512_storeu_ps(o.add(j + 16), a1);
+        _mm512_storeu_ps(o.add(j + 32), a2);
+        _mm512_storeu_ps(o.add(j + 48), a3);
+        j += 64;
+    }
     while j + 16 <= dim {
         let mut acc = _mm512_setzero_ps();
         for t in 0..n_vec {
@@ -217,36 +330,7 @@ pub unsafe fn weighted_sum(weights: &[f32], v: &[f32], out: &mut [f32], n_vec: u
 
 #[target_feature(enable = "avx2")]
 pub unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let ap = a.as_ptr();
-    let bp = b.as_ptr();
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let mut i = 0usize;
-    while i + 8 <= n {
-        let v = _mm256_mul_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)));
-        let mut prod = [0.0f32; 8];
-        _mm256_storeu_ps(prod.as_mut_ptr(), v);
-        for k in (0..8).step_by(4) {
-            s0 += prod[k];
-            s1 += prod[k + 1];
-            s2 += prod[k + 2];
-            s3 += prod[k + 3];
-        }
-        i += 8;
-    }
-    while i + 4 <= n {
-        s0 += *ap.add(i) * *bp.add(i);
-        s1 += *ap.add(i + 1) * *bp.add(i + 1);
-        s2 += *ap.add(i + 2) * *bp.add(i + 2);
-        s3 += *ap.add(i + 3) * *bp.add(i + 3);
-        i += 4;
-    }
-    let mut s = (s0 + s1) + (s2 + s3);
-    while i < n {
-        s += *ap.add(i) * *bp.add(i);
-        i += 1;
-    }
-    s
+    dot_sse_slices(a, b)
 }
 
 #[target_feature(enable = "avx2")]
@@ -401,6 +485,27 @@ pub unsafe fn softmax_avx2(x: &mut [f32]) {
 pub unsafe fn weighted_sum_avx2(weights: &[f32], v: &[f32], out: &mut [f32], n_vec: usize, dim: usize) {
     let o = out.as_mut_ptr();
     let mut j = 0usize;
+    while j + 32 <= dim {
+        let (mut a0, mut a1, mut a2, mut a3) = (
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+        );
+        for t in 0..n_vec {
+            let p = _mm256_set1_ps(*weights.get_unchecked(t));
+            let row = v.as_ptr().add(t * dim + j);
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(p, _mm256_loadu_ps(row)));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(p, _mm256_loadu_ps(row.add(8))));
+            a2 = _mm256_add_ps(a2, _mm256_mul_ps(p, _mm256_loadu_ps(row.add(16))));
+            a3 = _mm256_add_ps(a3, _mm256_mul_ps(p, _mm256_loadu_ps(row.add(24))));
+        }
+        _mm256_storeu_ps(o.add(j), a0);
+        _mm256_storeu_ps(o.add(j + 8), a1);
+        _mm256_storeu_ps(o.add(j + 16), a2);
+        _mm256_storeu_ps(o.add(j + 24), a3);
+        j += 32;
+    }
     while j + 8 <= dim {
         let mut acc = _mm256_setzero_ps();
         for t in 0..n_vec {
@@ -460,37 +565,7 @@ pub unsafe fn dequantize_f16(src: &[u16], dst: &mut [f32]) {
 #[target_feature(enable = "avx2,avx512f,avx512bw")]
 pub unsafe fn attention_head(q: &[f32], k: &[f32], v: &[f32], len: usize, scale: f32, scores: &mut [f32], out: &mut [f32]) {
     let hd = q.len();
-    let ap = q.as_ptr();
-    for p in 0..len {
-        let bp = k.as_ptr().add(p * hd);
-        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let mut i = 0usize;
-        while i + 16 <= hd {
-            let prod = _mm512_mul_ps(_mm512_loadu_ps(ap.add(i)), _mm512_loadu_ps(bp.add(i)));
-            let mut buf = [0.0f32; 16];
-            _mm512_storeu_ps(buf.as_mut_ptr(), prod);
-            for kk in (0..16).step_by(4) {
-                s0 += buf[kk];
-                s1 += buf[kk + 1];
-                s2 += buf[kk + 2];
-                s3 += buf[kk + 3];
-            }
-            i += 16;
-        }
-        while i + 4 <= hd {
-            s0 += *ap.add(i) * *bp.add(i);
-            s1 += *ap.add(i + 1) * *bp.add(i + 1);
-            s2 += *ap.add(i + 2) * *bp.add(i + 2);
-            s3 += *ap.add(i + 3) * *bp.add(i + 3);
-            i += 4;
-        }
-        let mut s = (s0 + s1) + (s2 + s3);
-        while i < hd {
-            s += *ap.add(i) * *bp.add(i);
-            i += 1;
-        }
-        *scores.get_unchecked_mut(p) = s * scale;
-    }
+    attention_scores(q, k, len, scale, scores);
     softmax(&mut scores[..len]);
     weighted_sum(&scores[..len], &v[..len * hd], out, len, hd);
 }
@@ -498,37 +573,7 @@ pub unsafe fn attention_head(q: &[f32], k: &[f32], v: &[f32], len: usize, scale:
 #[target_feature(enable = "avx2")]
 pub unsafe fn attention_head_avx2(q: &[f32], k: &[f32], v: &[f32], len: usize, scale: f32, scores: &mut [f32], out: &mut [f32]) {
     let hd = q.len();
-    let ap = q.as_ptr();
-    for p in 0..len {
-        let bp = k.as_ptr().add(p * hd);
-        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let mut i = 0usize;
-        while i + 8 <= hd {
-            let prod = _mm256_mul_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)));
-            let mut buf = [0.0f32; 8];
-            _mm256_storeu_ps(buf.as_mut_ptr(), prod);
-            for kk in (0..8).step_by(4) {
-                s0 += buf[kk];
-                s1 += buf[kk + 1];
-                s2 += buf[kk + 2];
-                s3 += buf[kk + 3];
-            }
-            i += 8;
-        }
-        while i + 4 <= hd {
-            s0 += *ap.add(i) * *bp.add(i);
-            s1 += *ap.add(i + 1) * *bp.add(i + 1);
-            s2 += *ap.add(i + 2) * *bp.add(i + 2);
-            s3 += *ap.add(i + 3) * *bp.add(i + 3);
-            i += 4;
-        }
-        let mut s = (s0 + s1) + (s2 + s3);
-        while i < hd {
-            s += *ap.add(i) * *bp.add(i);
-            i += 1;
-        }
-        *scores.get_unchecked_mut(p) = s * scale;
-    }
+    attention_scores(q, k, len, scale, scores);
     softmax_avx2(&mut scores[..len]);
     weighted_sum_avx2(&scores[..len], &v[..len * hd], out, len, hd);
 }
