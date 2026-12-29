@@ -87,12 +87,15 @@ jobs:
             --tokens "$PROMPT_TOKENS" \
             --decode-tokens "$DECODE_TOKENS" \
             --output logs/prompt.txt \
-            --parity-output logs/parity-prompt.txt \
-            --env | tee logs/prompt-context.env | tee -a "$GITHUB_ENV"
+            --env | grep -v '^PARITY_PROMPT_TOKENS=' | tee logs/prompt-context.env | tee -a "$GITHUB_ENV"
+          # Temporary full-check branch: parity uses the complete selected prompt,
+          # not the capped 128-token parity prefix.
+          cp logs/prompt.txt logs/parity-prompt.txt
           {
             echo "PROMPT_FILE=logs/prompt.txt"
             echo "PARITY_PROMPT_FILE=logs/parity-prompt.txt"
-          } >> "$GITHUB_ENV"
+            echo "PARITY_PROMPT_TOKENS=$PROMPT_TOKENS"
+          } | tee -a logs/prompt-context.env | tee -a "$GITHUB_ENV"
           wc -c logs/prompt.txt logs/parity-prompt.txt
           sha256sum logs/prompt.txt logs/parity-prompt.txt | tee logs/prompt-sha256.txt
 
