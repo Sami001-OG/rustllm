@@ -1,19 +1,91 @@
-name: x86 VNNI kernel bench
+name: x86 size check 0226951 vs 9295c69
+run-name: x86-size-0226951-vs-9295c69
+
 on:
   workflow_dispatch:
+
 permissions:
   contents: read
+
+env:
+  BASELINE: "0226951"
+  CANDIDATE: "9295c6986a941c292bf333fd39a5c2d910ee899b"
+
 jobs:
-  bench:
+  size:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - uses: dtolnay/rust-toolchain@stable
+
       - name: CPU
-        run: lscpu | grep -E 'Model name|Flags' | cut -c1-260
-      - name: AVX2 parity and paired tile timing
+        run: lscpu | grep -E 'Model name|Flags' | cut -c1-300
+
+      - name: Build baseline and candidate release rustllm binaries
+        shell: bash
         run: |
-          cargo test --release --locked -p rustllm-kernels --lib -- --nocapture
-          cargo test --release --locked -p rustllm-kernels --lib benchmark_avx2_q4_prefill_tiles -- --ignored --nocapture
-      - name: Isolated VNNI kernel timing
-        run: cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_kernels -- --ignored --nocapture
+          set -euo pipefail
+          mkdir -p bin logs
+          for pair in "baseline:$BASELINE" "candidate:$CANDIDATE"; do
+            label="${pair%%:*}"
+            rev="${pair#*:}"
+            src="$RUNNER_TEMP/src-$label"
+            target="$RUNNER_TEMP/target-$label"
+            git worktree add --detach "$src" "$rev"
+            echo "$label commit $(git -C "$src" rev-parse HEAD)"
+            CARGO_TARGET_DIR="$target" cargo build --release --locked \
+              --manifest-path "$src/Cargo.toml" --bin rustllm \
+              2>&1 | tee "logs/build-$label.log"
+            cp "$target/release/rustllm" "bin/rustllm-$label"
+            stat -c '%s' "bin/rustllm-$label" > "logs/size-$label.txt"
+            sha256sum "bin/rustllm-$label" | tee "logs/sha256-$label.txt"
+          done
+
+      - name: Compare sizes and verify Linux default_threads on x86
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee logs/size-report.json
+          import json
+          from pathlib import Path
+          base = int(Path("logs/size-baseline.txt").read_text())
+          cand = int(Path("logs/size-candidate.txt").read_text())
+          out = {
+              "baseline_commit": "0226951",
+              "candidate_commit": "9295c6986a941c292bf333fd39a5c2d910ee899b",
+              "baseline_bytes": base,
+              "candidate_bytes": cand,
+              "saved_bytes": base - cand,
+              "saved_percent": round((base - cand) * 100.0 / base, 3),
+          }
+          print(json.dumps(out, indent=2))
+          Path("logs/size-report.md").write_text(
+              f"baseline {base} B, candidate {cand} B, saved {base - cand} B "
+              f"({out['saved_percent']}%)\n", encoding="utf-8")
+          if cand >= base:
+              raise SystemExit("candidate binary did not shrink")
+          PY
+          src="$RUNNER_TEMP/src-candidate"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target-candidate" cargo test --release --locked \
+            --manifest-path "$src/Cargo.toml" -p rustllm-core --lib default_threads_tests -- --nocapture \
+            2>&1 | tee logs/default-threads-tests.log
+          ./bin/rustllm-candidate --help > /dev/null
+
+      - name: Upload size report
+        uses: actions/upload-artifact@v4
+        with:
+          name: x86-size-0226951-vs-9295c69-${{ github.run_number }}
+          path: |
+            logs/size-report.json
+            logs/size-report.md
+            logs/size-baseline.txt
+            logs/size-candidate.txt
+            logs/sha256-baseline.txt
+            logs/sha256-candidate.txt
+            logs/default-threads-tests.log
+          retention-days: 14
