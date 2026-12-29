@@ -612,11 +612,14 @@ impl KvCache {
                         let t1 = len * (task + 1) / chunks;
                         let off = t0 * hd;
                         let n = (t1 - t0) * hd;
-                        let ko = unsafe {
-                            core::slice::from_raw_parts_mut((kd as *mut f32).add(off), n)
-                        };
-                        let vo = unsafe {
-                            core::slice::from_raw_parts_mut((vd as *mut f32).add(off), n)
+                        // SAFETY: each task owns a disjoint position range in
+                        // both checked output slices. The pool joins all tasks
+                        // before either exclusive borrow can be reused.
+                        let (ko, vo) = unsafe {
+                            (
+                                core::slice::from_raw_parts_mut((kd as *mut f32).add(off), n),
+                                core::slice::from_raw_parts_mut((vd as *mut f32).add(off), n),
+                            )
                         };
                         kernels::dequantize_f16_slice(ctx, &k_src[off..off + n], ko);
                         kernels::dequantize_f16_slice(ctx, &v_src[off..off + n], vo);
@@ -712,9 +715,8 @@ mod tests {
     #[test]
     fn f16_dequantize_parallel_matches_serial_bitwise() {
         let hd = 128usize;
-        let len = 500usize;
+        let len = 501usize; // uneven partition across four workers
         let mut c1 = KvCache::new(1, 1, hd, 512, KvCacheDtype::F16).unwrap();
-        let mut c4 = KvCache::new(1, 1, hd, 512, KvCacheDtype::F16).unwrap();
         for p in 0..len {
             let k: Vec<f32> = (0..hd)
                 .map(|j| ((p * 7 + j * 3) as f32 * 0.017).sin() * 2.5)
@@ -723,7 +725,6 @@ mod tests {
                 .map(|j| ((p * 11 + j * 5) as f32 * 0.013).cos() * 1.25)
                 .collect();
             c1.append(0, 0, p, &k, &v).unwrap();
-            c4.append(0, 0, p, &k, &v).unwrap();
         }
         let one = ComputeContext::new(rustllm_kernels::KernelBackend::Auto, 1).unwrap();
         let four = ComputeContext::new(rustllm_kernels::KernelBackend::Auto, 4).unwrap();
@@ -732,7 +733,7 @@ mod tests {
         let mut k4 = vec![0.0f32; len * hd];
         let mut v4 = vec![0.0f32; len * hd];
         c1.dequantize_head(&one, 0, 0, len, &mut k1, &mut v1).unwrap();
-        c4.dequantize_head(&four, 0, 0, len, &mut k4, &mut v4).unwrap();
+        c1.dequantize_head(&four, 0, 0, len, &mut k4, &mut v4).unwrap();
         for i in 0..len * hd {
             assert_eq!(k4[i].to_bits(), k1[i].to_bits(), "K mismatch at {i}");
             assert_eq!(v4[i].to_bits(), v1[i].to_bits(), "V mismatch at {i}");
