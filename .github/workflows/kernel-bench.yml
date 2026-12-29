@@ -1,4 +1,4 @@
-name: x86 VNNI kernel bench
+name: phase13 tiles A/B
 on:
   workflow_dispatch:
 permissions:
@@ -6,14 +6,41 @@ permissions:
 jobs:
   bench:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - name: CPU
-        run: lscpu | grep -E 'Model name|Flags' | cut -c1-260
-      - name: AVX2 parity and paired tile timing
         run: |
+          lscpu | grep -E 'Model name|Flags' | cut -c1-400
+          nproc
+      - name: Build release binary and enforce size
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo build --release --locked --bin rustllm
+          bytes=$(stat -c%s target/release/rustllm)
+          echo "rustllm binary bytes: $bytes"
+          test "$bytes" -lt 960000
+      - name: Kernel parity tests
+        run: |
+          set -euo pipefail
           cargo test --release --locked -p rustllm-kernels --lib -- --nocapture
-          cargo test --release --locked -p rustllm-kernels --lib benchmark_avx2_q4_prefill_tiles -- --ignored --nocapture
-      - name: Isolated VNNI kernel timing
-        run: cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_kernels -- --ignored --nocapture
+      - name: Q4 multi-tile A/B microbench
+        run: |
+          set -euo pipefail
+          cp crates/kernels/src/x86_tiles.rs /tmp/x86_tiles_candidate.rs
+          cargo test --release --locked -p rustllm-kernels --lib benchmark_q4_multitile_prefill -- --ignored --nocapture 2>&1 | tee /tmp/candidate.log
+          grep '^Q4BENCH ' /tmp/candidate.log | sed -E 's/ ms=[0-9.]+//; s/ gflops=[0-9.]+//' > /tmp/candidate.sig
+          git checkout 0226951 -- crates/kernels/src/x86_tiles.rs
+          cargo test --release --locked -p rustllm-kernels --lib benchmark_q4_multitile_prefill -- --ignored --nocapture 2>&1 | tee /tmp/baseline.log
+          grep '^Q4BENCH ' /tmp/baseline.log | sed -E 's/ ms=[0-9.]+//; s/ gflops=[0-9.]+//' > /tmp/baseline.sig
+          cp /tmp/x86_tiles_candidate.rs crates/kernels/src/x86_tiles.rs
+          echo "=== candidate ==="
+          grep '^Q4BENCH ' /tmp/candidate.log
+          echo "=== baseline ==="
+          grep '^Q4BENCH ' /tmp/baseline.log
+          diff -u /tmp/baseline.sig /tmp/candidate.sig
+          echo "PARITY_BIT_IDENTICAL_OK"
