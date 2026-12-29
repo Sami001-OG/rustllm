@@ -15,19 +15,24 @@ VARIANTS = [
     ("scalar", ["--backend", "scalar"], {}),
     ("auto_default", [], {}),
     ("auto_scalar_ops", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1"}),
-    ("auto_scalar_kquant", [], {"RUSTLLM_DIAG_SCALAR_K_QUANT": "1"}),
-    ("auto_scalar_ops_kquant", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_SCALAR_K_QUANT": "1"}),
-    ("auto_scalar_kmath", [], {"RUSTLLM_DIAG_SCALAR_K_MATH": "1"}),
-    ("auto_scalar_ops_kmath", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_SCALAR_K_MATH": "1"}),
-    ("auto_norepack", ["--no-repack"], {}),
-    ("auto_scalar_silu", [], {"RUSTLLM_DIAG_SCALAR_SILU": "1"}),
-    ("auto_scalar_rmsnorm", [], {"RUSTLLM_DIAG_SCALAR_RMSNORM": "1"}),
-    ("auto_scalar_rope", [], {"RUSTLLM_DIAG_SCALAR_ROPE": "1"}),
-    ("auto_scalar_dot", [], {"RUSTLLM_DIAG_SCALAR_DOT": "1"}),
-    ("auto_scalar_attention", [], {"RUSTLLM_DIAG_SCALAR_ATTENTION": "1"}),
-    ("auto_scalar_attn_score", [], {"RUSTLLM_DIAG_SCALAR_ATTN_SCORE": "1"}),
-    ("auto_scalar_attn_softmax", [], {"RUSTLLM_DIAG_SCALAR_ATTN_SOFTMAX": "1"}),
-    ("auto_scalar_attn_wsum", [], {"RUSTLLM_DIAG_SCALAR_ATTN_WSUM": "1"}),
+    ("keep_rmsnorm", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_KEEP_RMSNORM": "1"}),
+    ("keep_silu", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_KEEP_SILU": "1"}),
+    ("keep_rope", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_KEEP_ROPE": "1"}),
+    ("keep_dot", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_KEEP_DOT": "1"}),
+    ("keep_softmax", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_KEEP_SOFTMAX": "1"}),
+    ("keep_wsum", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_KEEP_WSUM": "1"}),
+    ("keep_attention", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_KEEP_ATTENTION": "1"}),
+    ("keep_attn_score", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_KEEP_ATTN_SCORE": "1"}),
+    ("keep_attn_softmax", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_KEEP_ATTN_SOFTMAX": "1"}),
+    ("keep_attn_wsum", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_KEEP_ATTN_WSUM": "1"}),
+    ("scalar_silu", [], {"RUSTLLM_DIAG_SCALAR_SILU": "1"}),
+    ("scalar_rmsnorm", [], {"RUSTLLM_DIAG_SCALAR_RMSNORM": "1"}),
+    ("scalar_rope", [], {"RUSTLLM_DIAG_SCALAR_ROPE": "1"}),
+    ("scalar_dot", [], {"RUSTLLM_DIAG_SCALAR_DOT": "1"}),
+    ("scalar_attention", [], {"RUSTLLM_DIAG_SCALAR_ATTENTION": "1"}),
+    ("scalar_attn_score", [], {"RUSTLLM_DIAG_SCALAR_ATTN_SCORE": "1"}),
+    ("scalar_attn_softmax", [], {"RUSTLLM_DIAG_SCALAR_ATTN_SOFTMAX": "1"}),
+    ("scalar_attn_wsum", [], {"RUSTLLM_DIAG_SCALAR_ATTN_WSUM": "1"}),
 ]
 
 def load(path):
@@ -90,8 +95,21 @@ def main():
         }
     scalar = results["scalar"]["logits"]
     auto = results["auto_default"]["logits"]
-    summary = {"prompt_tokens": len(ids), "prompt_ids": ids, "variants": {}}
+    lscpu = subprocess.check_output(["lscpu"], text=True)
+    cpu = [line.strip() for line in lscpu.splitlines()
+           if line.startswith("Model name:") or line.startswith("Flags:")]
+    summary = {"prompt_tokens": len(ids), "prompt_ids": ids, "cpu": cpu, "variants": {}}
     for name, item in results.items():
+        stats_lines = [line for line in item["run_stderr"].splitlines()
+                       if "loaded in" in line or "generated " in line
+                       or "CPU raw Q4_K/Q6_K:" in line or "packed weights:" in line]
+        if name == "scalar":
+            assert any("backend=Scalar" in line for line in stats_lines), stats_lines
+        else:
+            assert any("backend=Auto" in line for line in stats_lines), (name, stats_lines)
+            assert any("AVX-512 VNNI" in line for line in stats_lines), (name, stats_lines)
+            if name != "auto_norepack":
+                assert any("packed weights:" in line for line in stats_lines), (name, stats_lines)
         summary["variants"][name] = {
             "vs_scalar": compare(item["logits"], scalar),
             "vs_auto_default": compare(item["logits"], auto),
@@ -100,7 +118,7 @@ def main():
             "greedy_matches_scalar": item["text_bytes_hex"] == results["scalar"]["text_bytes_hex"],
             "greedy_matches_auto_default": item["text_bytes_hex"] == results["auto_default"]["text_bytes_hex"],
             "common_prefix_vs_scalar": common_prefix(item["text_bytes_hex"], results["scalar"]["text_bytes_hex"]),
-            "stats": [line for line in item["run_stderr"].splitlines() if "loaded in" in line or "generated " in line],
+            "stats": stats_lines,
         }
     (LOGS / "ablation.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps({k: {kk: vv for kk, vv in v.items() if kk != "stats"}

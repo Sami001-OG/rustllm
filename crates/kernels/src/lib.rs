@@ -68,6 +68,16 @@ fn diag_env(name: &str) -> bool {
             "RUSTLLM_DIAG_SCALAR_ATTN_SCORE",
             "RUSTLLM_DIAG_SCALAR_ATTN_SOFTMAX",
             "RUSTLLM_DIAG_SCALAR_ATTN_WSUM",
+            "RUSTLLM_DIAG_KEEP_ATTN_WSUM",
+            "RUSTLLM_DIAG_KEEP_ATTN_SOFTMAX",
+            "RUSTLLM_DIAG_KEEP_ATTN_SCORE",
+            "RUSTLLM_DIAG_KEEP_ATTENTION",
+            "RUSTLLM_DIAG_KEEP_WSUM",
+            "RUSTLLM_DIAG_KEEP_DOT",
+            "RUSTLLM_DIAG_KEEP_SOFTMAX",
+            "RUSTLLM_DIAG_KEEP_ROPE",
+            "RUSTLLM_DIAG_KEEP_SILU",
+            "RUSTLLM_DIAG_KEEP_RMSNORM",
         ]
         .into_iter()
         .map(|k| (k, std::env::var_os(k).is_some_and(|v| v != "0")))
@@ -77,10 +87,32 @@ fn diag_env(name: &str) -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn x86_ops_base(ctx: &ComputeContext) -> bool {
+    ctx.backend() != KernelBackend::Scalar && x86::avx2_fma_available()
+}
+
+#[cfg(target_arch = "x86_64")]
 fn x86_ops_available(ctx: &ComputeContext) -> bool {
-    ctx.backend() != KernelBackend::Scalar
-        && x86::avx2_fma_available()
-        && !diag_env("RUSTLLM_DIAG_SCALAR_OPS")
+    x86_ops_base(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_OPS")
+}
+
+/// True when one elementwise subgroup may use its x86 implementation.
+/// `KEEP_*` re-enables just that subgroup under the global scalar-ops toggle.
+#[cfg(target_arch = "x86_64")]
+fn x86_op_enabled(ctx: &ComputeContext, scalar_flag: &str, keep_flag: &str) -> bool {
+    x86_ops_base(ctx)
+        && !diag_env(scalar_flag)
+        && (!diag_env("RUSTLLM_DIAG_SCALAR_OPS") || diag_env(keep_flag))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn x86_attn_part(ctx: &ComputeContext, scalar_flag: &str, keep_flag: &str) -> bool {
+    x86_ops_base(ctx)
+        && !diag_env(scalar_flag)
+        && !diag_env("RUSTLLM_DIAG_SCALAR_ATTENTION")
+        && (!diag_env("RUSTLLM_DIAG_SCALAR_OPS")
+            || diag_env(keep_flag)
+            || diag_env("RUSTLLM_DIAG_KEEP_ATTENTION"))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -625,7 +657,7 @@ pub fn quantize_row_q8_k(_ctx: &ComputeContext, x: &[f32], dst: &mut [BlockQ8_K]
 
 pub fn dot_f32(ctx: &ComputeContext, a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_DOT") {
+    if x86_op_enabled(ctx, "RUSTLLM_DIAG_SCALAR_DOT", "RUSTLLM_DIAG_KEEP_DOT") {
         return unsafe { if x86_ops_avx512() { x86_ops::dot_f32(a, b) } else { x86_ops::dot_f32_avx2(a, b) } };
     }
     debug_assert_eq!(a.len(), b.len());
@@ -699,7 +731,7 @@ pub fn vec_add_inplace(ctx: &ComputeContext, dst: &mut [f32], src: &[f32]) {
 
 pub fn rmsnorm(ctx: &ComputeContext, x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_RMSNORM") {
+    if x86_op_enabled(ctx, "RUSTLLM_DIAG_SCALAR_RMSNORM", "RUSTLLM_DIAG_KEEP_RMSNORM") {
         return unsafe { if x86_ops_avx512() { x86_ops::rmsnorm(x, w, out, eps) } else { x86_ops::rmsnorm_avx2(x, w, out, eps) } };
     }
     #[cfg(target_arch = "aarch64")]
@@ -714,7 +746,7 @@ pub fn rmsnorm(ctx: &ComputeContext, x: &[f32], w: &[f32], out: &mut [f32], eps:
 
 pub fn silu(ctx: &ComputeContext, x: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_SILU") {
+    if x86_op_enabled(ctx, "RUSTLLM_DIAG_SCALAR_SILU", "RUSTLLM_DIAG_KEEP_SILU") {
         return unsafe { if x86_ops_avx512() { x86_ops::silu_mul(x, &[], true) } else { x86_ops::silu_mul_avx2(x, &[], true) } };
     }
     #[cfg(target_arch = "aarch64")]
@@ -730,7 +762,7 @@ pub fn silu(ctx: &ComputeContext, x: &mut [f32]) {
 /// In-place fused SwiGLU: `gate[i] = silu(gate[i]) * up[i]`.
 pub fn silu_mul(ctx: &ComputeContext, gate: &mut [f32], up: &[f32]) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_SILU") {
+    if x86_op_enabled(ctx, "RUSTLLM_DIAG_SCALAR_SILU", "RUSTLLM_DIAG_KEEP_SILU") {
         return unsafe { if x86_ops_avx512() { x86_ops::silu_mul(gate, up, false) } else { x86_ops::silu_mul_avx2(gate, up, false) } };
     }
     #[cfg(target_arch = "aarch64")]
@@ -746,7 +778,7 @@ pub fn silu_mul(ctx: &ComputeContext, gate: &mut [f32], up: &[f32]) {
 /// Numerically stable in-place softmax.
 pub fn softmax(ctx: &ComputeContext, x: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_SOFTMAX") {
+    if x86_op_enabled(ctx, "RUSTLLM_DIAG_SCALAR_SOFTMAX", "RUSTLLM_DIAG_KEEP_SOFTMAX") {
         return unsafe { if x86_ops_avx512() { x86_ops::softmax(x) } else { x86_ops::softmax_avx2(x) } };
     }
     #[cfg(target_arch = "aarch64")]
@@ -771,7 +803,7 @@ pub fn rope(
     sin: &[f32],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_ROPE") {
+    if x86_op_enabled(ctx, "RUSTLLM_DIAG_SCALAR_ROPE", "RUSTLLM_DIAG_KEEP_ROPE") {
         unsafe {
             if x86_ops_avx512() {
                 x86_ops::rope(layout, x, n_heads, head_dim, rope_dim, cos, sin);
@@ -839,48 +871,58 @@ pub fn attention_head(
     let hd = q.len();
     debug_assert!(k.len() >= len * hd && v.len() >= len * hd && scores.len() >= len);
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) {
-        let all = diag_env("RUSTLLM_DIAG_SCALAR_ATTENTION");
-        let score_scalar = all || diag_env("RUSTLLM_DIAG_SCALAR_ATTN_SCORE");
-        let softmax_scalar = all || diag_env("RUSTLLM_DIAG_SCALAR_ATTN_SOFTMAX");
-        let wsum_scalar = all || diag_env("RUSTLLM_DIAG_SCALAR_ATTN_WSUM");
-        if score_scalar || softmax_scalar || wsum_scalar {
-            for p in 0..len {
-                let kp = &k[p * hd..(p + 1) * hd];
-                scores[p] = if score_scalar {
-                    scalar::dot_f32(q, kp)
+    if x86_ops_base(ctx) {
+        let score_opt = x86_attn_part(ctx, "RUSTLLM_DIAG_SCALAR_ATTN_SCORE", "RUSTLLM_DIAG_KEEP_ATTN_SCORE");
+        let softmax_opt = x86_attn_part(ctx, "RUSTLLM_DIAG_SCALAR_ATTN_SOFTMAX", "RUSTLLM_DIAG_KEEP_ATTN_SOFTMAX");
+        let wsum_opt = x86_attn_part(ctx, "RUSTLLM_DIAG_SCALAR_ATTN_WSUM", "RUSTLLM_DIAG_KEEP_ATTN_WSUM");
+        if score_opt && softmax_opt && wsum_opt {
+            unsafe {
+                if x86_ops_avx512() {
+                    x86_ops::attention_head(q, k, v, len, scale, scores, out);
                 } else {
-                    dot_f32(ctx, q, kp)
-                } * scale;
-            }
-            if softmax_scalar {
-                scalar::softmax(&mut scores[..len]);
-            } else {
-                softmax(ctx, &mut scores[..len]);
-            }
-            if wsum_scalar {
-                out[..hd].fill(0.0);
-                for t in 0..len {
-                    let w = scores[t];
-                    let vt = &v[t * hd..(t + 1) * hd];
-                    for j in 0..hd {
-                        out[j] += w * vt[j];
-                    }
+                    x86_ops::attention_head_avx2(q, k, v, len, scale, scores, out);
                 }
-            } else {
-                weighted_sum(ctx, &scores[..len], &v[..len * hd], out, len, hd);
             }
             return;
         }
-        unsafe {
-            if x86_ops_avx512() {
-                x86_ops::attention_head(q, k, v, len, scale, scores, out);
+        for p in 0..len {
+            let kp = &k[p * hd..(p + 1) * hd];
+            scores[p] = if score_opt {
+                unsafe {
+                    if x86_ops_avx512() { x86_ops::dot_f32(q, kp) } else { x86_ops::dot_f32_avx2(q, kp) }
+                }
             } else {
-                x86_ops::attention_head_avx2(q, k, v, len, scale, scores, out);
+                scalar::dot_f32(q, kp)
+            } * scale;
+        }
+        if softmax_opt {
+            unsafe {
+                if x86_ops_avx512() { x86_ops::softmax(&mut scores[..len]) } else { x86_ops::softmax_avx2(&mut scores[..len]) }
+            }
+        } else {
+            scalar::softmax(&mut scores[..len]);
+        }
+        if wsum_opt {
+            unsafe {
+                if x86_ops_avx512() {
+                    x86_ops::weighted_sum(&scores[..len], &v[..len * hd], out, len, hd);
+                } else {
+                    x86_ops::weighted_sum_avx2(&scores[..len], &v[..len * hd], out, len, hd);
+                }
+            }
+        } else {
+            out[..hd].fill(0.0);
+            for t in 0..len {
+                let w = scores[t];
+                let vt = &v[t * hd..(t + 1) * hd];
+                for j in 0..hd {
+                    out[j] += w * vt[j];
+                }
             }
         }
         return;
     }
+
     for p in 0..len {
         scores[p] = dot_f32(ctx, q, &k[p * hd..(p + 1) * hd]) * scale;
     }
@@ -897,7 +939,7 @@ pub fn weighted_sum(
     dim: usize,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_WSUM") {
+    if x86_op_enabled(ctx, "RUSTLLM_DIAG_SCALAR_WSUM", "RUSTLLM_DIAG_KEEP_WSUM") {
         return unsafe { if x86_ops_avx512() { x86_ops::weighted_sum(weights, v, out, n_vec, dim) } else { x86_ops::weighted_sum_avx2(weights, v, out, n_vec, dim) } };
     }
     #[cfg(target_arch = "aarch64")]
