@@ -1759,9 +1759,29 @@ unsafe fn x86_raw_gemm(
                         x86_tiles::q4_avx2(blocks, tiles8, nbk, count, out, out_stride)
                     };
                     if let Some(xp) = x86_rows {
-                        for t in done..batch {
+                        let mut t = done;
+                        while t + 2 <= batch {
+                            let (lo, hi) = y.split_at((t + 1) * nbk);
+                            let dst0 =
+                                core::slice::from_raw_parts_mut(out.add(t * out_stride), count);
+                            let dst1 = core::slice::from_raw_parts_mut(
+                                out.add((t + 1) * out_stride),
+                                count,
+                            );
+                            x86_packed::gemv_q4_avx2_pair(
+                                xp,
+                                nbk,
+                                &lo[t * nbk..],
+                                &hi[..nbk],
+                                dst0,
+                                dst1,
+                            );
+                            t += 2;
+                        }
+                        while t < batch {
                             let dst = core::slice::from_raw_parts_mut(out.add(t * out_stride), count);
                             x86_packed::gemv_q4_avx2(xp, nbk, &y[t * nbk..(t + 1) * nbk], dst);
+                            t += 1;
                         }
                     } else if done < batch {
                         x86::gemm_q4_k_q8_k_avx2(
@@ -4243,6 +4263,25 @@ mod tests {
         out4.fill(0.0);
         unsafe { x86_packed::gemv_q4_avx2(&p4s, nb, &q8, &mut out4) };
         check("Q4 AVX2 split", &out4, &ref4);
+        let x2: Vec<f32> = (0..cols).map(|_| rand_f32(&mut rng, 1.1)).collect();
+        let mut q8b = vec![BlockQ8_K::default(); nb];
+        scalar::quantize_row_q8_k(&x2, &mut q8b);
+        let mut ref4b = vec![0.0f32; rows];
+        for (r, v) in ref4b.iter_mut().enumerate() {
+            let row: &[BlockQ4_K] = bytemuck::cast_slice(&data4[r * rb4..(r + 1) * rb4]);
+            *v = scalar::dot_q4_k_q8_k(row, &q8b);
+        }
+        let mut out4b = vec![0.0f32; rows];
+        unsafe { x86_packed::gemv_q4_avx2(&p4s, nb, &q8b, &mut out4b) };
+        check("Q4 AVX2 split B", &out4b, &ref4b);
+        let (mut out4p0, mut out4p1) = (vec![0.0f32; rows], vec![0.0f32; rows]);
+        unsafe {
+            x86_packed::gemv_q4_avx2_pair(&p4s, nb, &q8, &q8b, &mut out4p0, &mut out4p1);
+        }
+        check("Q4 AVX2 pair A", &out4p0, &ref4);
+        check("Q4 AVX2 pair B", &out4p1, &ref4b);
+        assert_eq!(out4p0, out4);
+        assert_eq!(out4p1, out4b);
         let p6 = x86_packed::pack_q6(&data6, rows, cols).unwrap();
         let mut out6 = vec![0.0f32; rows];
         unsafe { x86_packed::gemv_q6_avx2(&p6, nb, &q8, &mut out6) };
@@ -4337,7 +4376,7 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn x86_avx2_q4_tile_extreme_accumulation_matches_scalar() {
+    fn x86_avx2_tile_extreme_accumulation_matches_scalar() {
         use crate::x86;
         if !x86::avx2_fma_available() {
             return;
@@ -4352,15 +4391,15 @@ mod tests {
                 yb.d = 0.01 + 0.001 * t as f32;
                 let fill = if t % 2 == 0 { 127i8 } else { -128i8 };
                 yb.qs.fill(fill);
-                for (s, sum) in yb.bsums.iter_mut().enumerate() {
-                    *sum = 16 * fill as i16;
-                    let _ = s;
-                }
+                yb.bsums.fill(16 * fill as i16);
             }
         }
-        // All weight nibbles at their maximum (15) and large non-zero scales
-        // force the worst-case 16-bit partial sum for each Q4_K sub-block.
-        let mut blocks = vec![
+        let mut tiles: Vec<x86_tiles::Tile8> = vec![bytemuck::Zeroable::zeroed(); nb];
+        x86_tiles::pack8(&q8_tokens, nb, 8, &mut tiles);
+
+        // Q4_K: maximum nibbles and non-zero scales force the worst-case
+        // 16-bit partial sum for each 32-weight sub-block.
+        let mut blocks4 = vec![
             BlockQ4_K {
                 d: 0x3c00,
                 dmin: 0x3c00,
@@ -4369,41 +4408,54 @@ mod tests {
             };
             rows * nb
         ];
-        for (i, blk) in blocks.iter_mut().enumerate() {
+        for (i, blk) in blocks4.iter_mut().enumerate() {
             blk.d = f32_to_f16(0.005 + 0.0002 * i as f32);
             blk.dmin = f32_to_f16(0.004 + 0.0001 * i as f32);
         }
-        let mut tiles: Vec<x86_tiles::Tile8> = vec![bytemuck::Zeroable::zeroed(); nb];
-        x86_tiles::pack8(&q8_tokens, nb, 8, &mut tiles);
-        let mut out_new = vec![0.0f32; rows * 8];
-        let mut out_old = vec![0.0f32; rows * 8];
+        let mut out4 = vec![0.0f32; rows * 8];
         unsafe {
-            x86_tiles::q4_avx2(&blocks, &tiles, nb, rows, out_new.as_mut_ptr(), rows);
-            x86_tiles::baseline::q4_avx2(
-                &blocks,
-                &tiles,
-                nb,
-                rows,
-                out_old.as_mut_ptr(),
-                rows,
-            );
-        }
-        for (i, (&a, &b)) in out_new.iter().zip(out_old.iter()).enumerate() {
-            assert_eq!(
-                a.to_bits(),
-                b.to_bits(),
-                "extreme Q4 AVX2 tile index {i}: {a} vs baseline {b}"
-            );
+            x86_tiles::q4_avx2(&blocks4, &tiles, nb, rows, out4.as_mut_ptr(), rows);
         }
         for t in 0..8 {
             let y = &q8_tokens[t * nb..(t + 1) * nb];
             for r in 0..rows {
-                let row = &blocks[r * nb..(r + 1) * nb];
+                let row = &blocks4[r * nb..(r + 1) * nb];
                 let want = scalar::dot_q4_k_q8_k(row, y);
-                let got = out_new[t * rows + r];
+                let got = out4[t * rows + r];
                 assert!(
                     (got - want).abs() <= 2e-3 * (1.0 + want.abs()),
                     "extreme Q4 AVX2 tile t={t} r={r}: {got} vs scalar {want}"
+                );
+            }
+        }
+
+        // Q6_K: maximum 6-bit codes and scales exercise the paired i16
+        // accumulation edge (2 dwords x 2 products x 63 x 128 = 32256).
+        let mut blocks6 = vec![
+            BlockQ6_K {
+                ql: [0xffu8; 128],
+                qh: [0xffu8; 64],
+                scales: [127i8; 16],
+                d: 0x3c00,
+            };
+            rows * nb
+        ];
+        for (i, blk) in blocks6.iter_mut().enumerate() {
+            blk.d = f32_to_f16(0.0005 + 0.00002 * i as f32);
+        }
+        let mut out6 = vec![0.0f32; rows * 8];
+        unsafe {
+            x86_tiles::q6_avx2(&blocks6, &tiles, nb, rows, out6.as_mut_ptr(), rows);
+        }
+        for t in 0..8 {
+            let y = &q8_tokens[t * nb..(t + 1) * nb];
+            for r in 0..rows {
+                let row = &blocks6[r * nb..(r + 1) * nb];
+                let want = scalar::dot_q6_k_q8_k(row, y);
+                let got = out6[t * rows + r];
+                assert!(
+                    (got - want).abs() <= 2e-3 * (1.0 + want.abs()),
+                    "extreme Q6 AVX2 tile t={t} r={r}: {got} vs scalar {want}"
                 );
             }
         }
@@ -4442,81 +4494,95 @@ mod tests {
         let mut tiles: Vec<x86_tiles::Tile8> =
             vec![bytemuck::Zeroable::zeroed(); groups * nb];
         x86_tiles::pack8(&q8_tokens, nb, batch, &mut tiles);
-        let mut out_new = vec![0.0f32; rows * batch];
-        let mut out_base = vec![0.0f32; rows * batch];
+        let mut out_tile = vec![0.0f32; rows * batch];
         unsafe {
-            x86_tiles::q4_avx2(
-                blocks,
-                &tiles,
-                nb,
-                rows,
-                out_new.as_mut_ptr(),
-                rows,
-            );
-            x86_tiles::baseline::q4_avx2(
-                blocks,
-                &tiles,
-                nb,
-                rows,
-                out_base.as_mut_ptr(),
-                rows,
-            );
+            x86_tiles::q4_avx2(blocks, &tiles, nb, rows, out_tile.as_mut_ptr(), rows);
         }
-        let maxdiff = out_new
+        // Tail A/B: 4 tokens via four single-token GEMVs versus two paired GEMVs.
+        let packed = x86_packed::pack_q4_avx2(&data, rows, cols).unwrap();
+        let mut tail_single = vec![0.0f32; rows * 4];
+        let mut tail_pair = vec![0.0f32; rows * 4];
+        for t in 0..4 {
+            unsafe {
+                x86_packed::gemv_q4_avx2(
+                    &packed,
+                    nb,
+                    &q8_tokens[t * nb..(t + 1) * nb],
+                    &mut tail_single[t * rows..(t + 1) * rows],
+                );
+            }
+        }
+        for pair in 0..2 {
+            let t = pair * 2;
+            unsafe {
+                let (lo, hi) = tail_pair.split_at_mut((t + 1) * rows);
+                x86_packed::gemv_q4_avx2_pair(
+                    &packed,
+                    nb,
+                    &q8_tokens[t * nb..(t + 1) * nb],
+                    &q8_tokens[(t + 1) * nb..(t + 2) * nb],
+                    &mut lo[t * rows..],
+                    &mut hi[..rows],
+                );
+            }
+        }
+        let tail_maxdiff = tail_single
             .iter()
-            .zip(&out_base)
+            .zip(&tail_pair)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert_eq!(maxdiff, 0.0, "AVX2 Q4 tile kernel differs from baseline");
-        let mut base_ns = Vec::new();
-        let mut new_ns = Vec::new();
+        assert_eq!(tail_maxdiff, 0.0, "paired Q4 tail differs from single GEMV");
+        let mut tile_ns = Vec::new();
+        let mut single_ns = Vec::new();
+        let mut pair_ns = Vec::new();
         fn time_one(f: &mut dyn FnMut()) -> f64 {
             let t = Instant::now();
             f();
             t.elapsed().as_nanos() as f64
         }
-        for round in 0..12 {
-            let mut base = || unsafe {
-                x86_tiles::baseline::q4_avx2(
-                    blocks,
-                    &tiles,
-                    nb,
-                    rows,
-                    out_base.as_mut_ptr(),
-                    rows,
-                );
-                std::hint::black_box(&out_base);
-            };
-            let mut new = || unsafe {
-                x86_tiles::q4_avx2(
-                    blocks,
-                    &tiles,
-                    nb,
-                    rows,
-                    out_new.as_mut_ptr(),
-                    rows,
-                );
-                std::hint::black_box(&out_new);
-            };
-            if round % 2 == 0 {
-                base_ns.push(time_one(&mut base));
-                new_ns.push(time_one(&mut new));
-            } else {
-                new_ns.push(time_one(&mut new));
-                base_ns.push(time_one(&mut base));
-            }
+        for _ in 0..12 {
+            tile_ns.push(time_one(&mut || unsafe {
+                x86_tiles::q4_avx2(blocks, &tiles, nb, rows, out_tile.as_mut_ptr(), rows);
+                std::hint::black_box(&out_tile);
+            }));
+            single_ns.push(time_one(&mut || unsafe {
+                for t in 0..4 {
+                    x86_packed::gemv_q4_avx2(
+                        &packed,
+                        nb,
+                        &q8_tokens[t * nb..(t + 1) * nb],
+                        &mut tail_single[t * rows..(t + 1) * rows],
+                    );
+                }
+                std::hint::black_box(&tail_single);
+            }));
+            pair_ns.push(time_one(&mut || unsafe {
+                for pair in 0..2 {
+                    let t = pair * 2;
+                    let (lo, hi) = tail_pair.split_at_mut((t + 1) * rows);
+                    x86_packed::gemv_q4_avx2_pair(
+                        &packed,
+                        nb,
+                        &q8_tokens[t * nb..(t + 1) * nb],
+                        &q8_tokens[(t + 1) * nb..(t + 2) * nb],
+                        &mut lo[t * rows..],
+                        &mut hi[..rows],
+                    );
+                }
+                std::hint::black_box(&tail_pair);
+            }));
         }
-        base_ns.sort_by(|a, b| a.total_cmp(b));
-        new_ns.sort_by(|a, b| a.total_cmp(b));
-        let base_ms = base_ns[base_ns.len() / 2] / 1e6;
-        let new_ms = new_ns[new_ns.len() / 2] / 1e6;
+        for v in [&mut tile_ns, &mut single_ns, &mut pair_ns] {
+            v.sort_by(|a, b| a.total_cmp(b));
+        }
+        let tile_ms = tile_ns[6] / 1e6;
+        let single_ms = single_ns[6] / 1e6;
+        let pair_ms = pair_ns[6] / 1e6;
         let macs = rows as f64 * cols as f64 * batch as f64;
-        let tile_speedup = base_ms / new_ms;
-        let est_21 = 21.0 / (5.0 + 16.0 / tile_speedup);
         eprintln!(
-            "AVX2 Q4_K tile prefill {batch}x{rows}x{cols} ({groups} tiles): baseline {base_ms:.3} ms ({:.1} GFLOP/s), new {new_ms:.3} ms ({:.1} GFLOP/s), tile speedup {tile_speedup:.3}x (maxdiff=0); est. 21-token Q4 matmul speedup if 5 tail tokens unchanged: {est_21:.3}x",
-            2.0 * macs / (base_ms * 1e6),
-            2.0 * macs / (new_ms * 1e6),
+            "AVX2 Q4_K tile prefill {batch}x{rows}x{cols}: {tile_ms:.3} ms ({:.1} GFLOP/s); 4-token packed tail single {single_ms:.3} ms vs paired {pair_ms:.3} ms ({:.3}x), maxdiff=0",
+            2.0 * macs / (tile_ms * 1e6),
+            single_ms / pair_ms,
         );
     }
 
