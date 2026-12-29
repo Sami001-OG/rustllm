@@ -20,6 +20,14 @@ VARIANTS = [
     ("auto_scalar_kmath", [], {"RUSTLLM_DIAG_SCALAR_K_MATH": "1"}),
     ("auto_scalar_ops_kmath", [], {"RUSTLLM_DIAG_SCALAR_OPS": "1", "RUSTLLM_DIAG_SCALAR_K_MATH": "1"}),
     ("auto_norepack", ["--no-repack"], {}),
+    ("auto_scalar_silu", [], {"RUSTLLM_DIAG_SCALAR_SILU": "1"}),
+    ("auto_scalar_rmsnorm", [], {"RUSTLLM_DIAG_SCALAR_RMSNORM": "1"}),
+    ("auto_scalar_rope", [], {"RUSTLLM_DIAG_SCALAR_ROPE": "1"}),
+    ("auto_scalar_dot", [], {"RUSTLLM_DIAG_SCALAR_DOT": "1"}),
+    ("auto_scalar_attention", [], {"RUSTLLM_DIAG_SCALAR_ATTENTION": "1"}),
+    ("auto_scalar_attn_score", [], {"RUSTLLM_DIAG_SCALAR_ATTN_SCORE": "1"}),
+    ("auto_scalar_attn_softmax", [], {"RUSTLLM_DIAG_SCALAR_ATTN_SOFTMAX": "1"}),
+    ("auto_scalar_attn_wsum", [], {"RUSTLLM_DIAG_SCALAR_ATTN_WSUM": "1"}),
 ]
 
 def load(path):
@@ -36,7 +44,7 @@ def compare(x, y):
         "cosine": dot(x, y) / denom,
         "max_abs": max(abs(a - b) for a, b in zip(x, y)),
         "top": x.index(max(x)),
-        "other_top": y.index(max(x)),
+        "other_top": y.index(max(y)),
     }
 
 def common_prefix(a, b):
@@ -49,8 +57,9 @@ def common_prefix(a, b):
 
 def run(args, env_extra, stdout_path, stderr_path):
     env = os.environ.copy()
-    for key in ("RUSTLLM_DIAG_SCALAR_OPS", "RUSTLLM_DIAG_SCALAR_K_QUANT", "RUSTLLM_DIAG_SCALAR_K_MATH"):
-        env.pop(key, None)
+    for key in list(env):
+        if key.startswith("RUSTLLM_DIAG_"):
+            env.pop(key)
     env.update(env_extra)
     with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
         subprocess.run(args, env=env, stdout=out, stderr=err, check=True)

@@ -48,25 +48,32 @@ mod x86_packed;
 #[cfg(target_arch = "x86_64")]
 mod x86_tiles;
 
-/// Temporary hosted-ablation toggles. Each is read once per process.
+/// Temporary hosted-ablation toggles. Read once per process.
 #[cfg(target_arch = "x86_64")]
 fn diag_env(name: &str) -> bool {
     use std::sync::OnceLock;
-    match name {
-        "RUSTLLM_DIAG_SCALAR_OPS" => {
-            static F: OnceLock<bool> = OnceLock::new();
-            *F.get_or_init(|| std::env::var_os(name).is_some_and(|v| v != "0"))
-        }
-        "RUSTLLM_DIAG_SCALAR_K_QUANT" => {
-            static F: OnceLock<bool> = OnceLock::new();
-            *F.get_or_init(|| std::env::var_os(name).is_some_and(|v| v != "0"))
-        }
-        "RUSTLLM_DIAG_SCALAR_K_MATH" => {
-            static F: OnceLock<bool> = OnceLock::new();
-            *F.get_or_init(|| std::env::var_os(name).is_some_and(|v| v != "0"))
-        }
-        _ => false,
-    }
+    static FLAGS: OnceLock<std::collections::HashMap<&'static str, bool>> = OnceLock::new();
+    let flags = FLAGS.get_or_init(|| {
+        [
+            "RUSTLLM_DIAG_SCALAR_OPS",
+            "RUSTLLM_DIAG_SCALAR_K_QUANT",
+            "RUSTLLM_DIAG_SCALAR_K_MATH",
+            "RUSTLLM_DIAG_SCALAR_RMSNORM",
+            "RUSTLLM_DIAG_SCALAR_SILU",
+            "RUSTLLM_DIAG_SCALAR_ROPE",
+            "RUSTLLM_DIAG_SCALAR_SOFTMAX",
+            "RUSTLLM_DIAG_SCALAR_DOT",
+            "RUSTLLM_DIAG_SCALAR_WSUM",
+            "RUSTLLM_DIAG_SCALAR_ATTENTION",
+            "RUSTLLM_DIAG_SCALAR_ATTN_SCORE",
+            "RUSTLLM_DIAG_SCALAR_ATTN_SOFTMAX",
+            "RUSTLLM_DIAG_SCALAR_ATTN_WSUM",
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var_os(k).is_some_and(|v| v != "0")))
+        .collect()
+    });
+    flags.get(name).copied().unwrap_or(false)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -618,7 +625,7 @@ pub fn quantize_row_q8_k(_ctx: &ComputeContext, x: &[f32], dst: &mut [BlockQ8_K]
 
 pub fn dot_f32(ctx: &ComputeContext, a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) {
+    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_DOT") {
         return unsafe { if x86_ops_avx512() { x86_ops::dot_f32(a, b) } else { x86_ops::dot_f32_avx2(a, b) } };
     }
     debug_assert_eq!(a.len(), b.len());
@@ -692,7 +699,7 @@ pub fn vec_add_inplace(ctx: &ComputeContext, dst: &mut [f32], src: &[f32]) {
 
 pub fn rmsnorm(ctx: &ComputeContext, x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) {
+    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_RMSNORM") {
         return unsafe { if x86_ops_avx512() { x86_ops::rmsnorm(x, w, out, eps) } else { x86_ops::rmsnorm_avx2(x, w, out, eps) } };
     }
     #[cfg(target_arch = "aarch64")]
@@ -707,7 +714,7 @@ pub fn rmsnorm(ctx: &ComputeContext, x: &[f32], w: &[f32], out: &mut [f32], eps:
 
 pub fn silu(ctx: &ComputeContext, x: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) {
+    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_SILU") {
         return unsafe { if x86_ops_avx512() { x86_ops::silu_mul(x, &[], true) } else { x86_ops::silu_mul_avx2(x, &[], true) } };
     }
     #[cfg(target_arch = "aarch64")]
@@ -723,7 +730,7 @@ pub fn silu(ctx: &ComputeContext, x: &mut [f32]) {
 /// In-place fused SwiGLU: `gate[i] = silu(gate[i]) * up[i]`.
 pub fn silu_mul(ctx: &ComputeContext, gate: &mut [f32], up: &[f32]) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) {
+    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_SILU") {
         return unsafe { if x86_ops_avx512() { x86_ops::silu_mul(gate, up, false) } else { x86_ops::silu_mul_avx2(gate, up, false) } };
     }
     #[cfg(target_arch = "aarch64")]
@@ -739,7 +746,7 @@ pub fn silu_mul(ctx: &ComputeContext, gate: &mut [f32], up: &[f32]) {
 /// Numerically stable in-place softmax.
 pub fn softmax(ctx: &ComputeContext, x: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) {
+    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_SOFTMAX") {
         return unsafe { if x86_ops_avx512() { x86_ops::softmax(x) } else { x86_ops::softmax_avx2(x) } };
     }
     #[cfg(target_arch = "aarch64")]
@@ -764,7 +771,7 @@ pub fn rope(
     sin: &[f32],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) {
+    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_ROPE") {
         unsafe {
             if x86_ops_avx512() {
                 x86_ops::rope(layout, x, n_heads, head_dim, rope_dim, cos, sin);
@@ -833,6 +840,31 @@ pub fn attention_head(
     debug_assert!(k.len() >= len * hd && v.len() >= len * hd && scores.len() >= len);
     #[cfg(target_arch = "x86_64")]
     if x86_ops_available(ctx) {
+        let all = diag_env("RUSTLLM_DIAG_SCALAR_ATTENTION");
+        let score_scalar = all || diag_env("RUSTLLM_DIAG_SCALAR_ATTN_SCORE");
+        let softmax_scalar = all || diag_env("RUSTLLM_DIAG_SCALAR_ATTN_SOFTMAX");
+        let wsum_scalar = all || diag_env("RUSTLLM_DIAG_SCALAR_ATTN_WSUM");
+        if score_scalar || softmax_scalar || wsum_scalar {
+            for p in 0..len {
+                let kp = &k[p * hd..(p + 1) * hd];
+                scores[p] = if score_scalar {
+                    scalar::dot_f32(q, kp)
+                } else {
+                    dot_f32(ctx, q, kp)
+                } * scale;
+            }
+            if softmax_scalar {
+                scalar::softmax(&mut scores[..len]);
+            } else {
+                softmax(ctx, &mut scores[..len]);
+            }
+            if wsum_scalar {
+                scalar::weighted_sum(&scores[..len], &v[..len * hd], out, len, hd);
+            } else {
+                weighted_sum(ctx, &scores[..len], &v[..len * hd], out, len, hd);
+            }
+            return;
+        }
         unsafe {
             if x86_ops_avx512() {
                 x86_ops::attention_head(q, k, v, len, scale, scores, out);
@@ -858,7 +890,7 @@ pub fn weighted_sum(
     dim: usize,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if x86_ops_available(ctx) {
+    if x86_ops_available(ctx) && !diag_env("RUSTLLM_DIAG_SCALAR_WSUM") {
         return unsafe { if x86_ops_avx512() { x86_ops::weighted_sum(weights, v, out, n_vec, dim) } else { x86_ops::weighted_sum_avx2(weights, v, out, n_vec, dim) } };
     }
     #[cfg(target_arch = "aarch64")]
