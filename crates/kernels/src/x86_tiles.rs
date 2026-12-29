@@ -1088,3 +1088,50 @@ pub unsafe fn q6_avx2(
     }
     tiles.len() / nb * 8
 }
+
+#[cfg(test)]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vnni")]
+pub unsafe fn q4_quad_only(
+    x: &[BlockQ4_K],
+    tiles: &[Tile],
+    nb: usize,
+    rows: usize,
+    out: *mut f32,
+    stride: usize,
+) -> usize {
+    for (g, tile) in tiles.chunks_exact(nb).enumerate() {
+        let mut r = 0usize;
+        while r + 4 <= rows {
+            let mut s0 = _mm512_setzero_ps();
+            let mut s1 = _mm512_setzero_ps();
+            let mut s2 = _mm512_setzero_ps();
+            let mut s3 = _mm512_setzero_ps();
+            for b in 0..nb {
+                let (a, c, e, f) = block4_quad(
+                    x.get_unchecked(r * nb + b),
+                    x.get_unchecked((r + 1) * nb + b),
+                    x.get_unchecked((r + 2) * nb + b),
+                    x.get_unchecked((r + 3) * nb + b),
+                    tile.get_unchecked(b),
+                );
+                s0 = _mm512_add_ps(s0, a);
+                s1 = _mm512_add_ps(s1, c);
+                s2 = _mm512_add_ps(s2, e);
+                s3 = _mm512_add_ps(s3, f);
+            }
+            let v0: [f32; 16] = core::mem::transmute(s0);
+            let v1: [f32; 16] = core::mem::transmute(s1);
+            let v2: [f32; 16] = core::mem::transmute(s2);
+            let v3: [f32; 16] = core::mem::transmute(s3);
+            for t in 0..16 {
+                let base = out.add((g * 16 + t) * stride + r);
+                *base = v0[t];
+                *base.add(1) = v1[t];
+                *base.add(2) = v2[t];
+                *base.add(3) = v3[t];
+            }
+            r += 4;
+        }
+    }
+    tiles.len() / nb * 16
+}

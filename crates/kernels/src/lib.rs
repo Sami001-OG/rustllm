@@ -4461,6 +4461,17 @@ mod tests {
             }
             eprintln!("Q6_K AVX2 packed8 GEMV {rows}x{cols}: {:.3} ms ({:.1} GB/s), maxdiff={maxdiff6:e}", tp * 1e3, bytes6 as f64 / tp / 1e9);
             assert!(maxdiff6 < 1e-3);
+            let packed6c = x86_packed::pack_q6_amd(&data6, rows, cols).unwrap();
+            let mut outc = vec![0.0f32; rows];
+            let t = Instant::now();
+            for _ in 0..16 {
+                unsafe { x86_packed::gemv_q6_avx2_compact(&packed6c, nb, &q8[..nb], &mut outc); }
+                std::hint::black_box(&outc);
+            }
+            let tc = t.elapsed().as_secs_f64() / 16.0;
+            let dc = outc.iter().zip(&out6).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            eprintln!("Q6_K AVX2 compact GEMV {rows}x{cols}: {:.3} ms ({:.1} GB/s), maxdiff_old={dc:e}", tc * 1e3, bytes6 as f64 / tc / 1e9);
+            assert!(dc < 1e-3);
             let mut tiles8: Vec<x86_tiles::Tile8> = vec![bytemuck::Zeroable::zeroed(); nb * 2];
             x86_tiles::pack8(&q8, nb, 16, &mut tiles8);
             let mut outt = vec![0.0f32; rows * 16];
@@ -4570,6 +4581,13 @@ mod tests {
                     unsafe { x86_prefill::gemm_q4(f4, &q8[..16 * nb], nb, rows, 16, out_ref.as_mut_ptr(), rows); }
                     let diff = out[..rows * 16].iter().zip(&out_ref[..rows * 16]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                     eprintln!("Q4_K tile {label}: {:.3} ms maxdiff_ref={diff:e}", tt * 1e3);
+                    if label == "T16" {
+                        let mut outq = vec![0.0f32; rows * 16];
+                        let t = Instant::now();
+                        for _ in 0..8 { unsafe { x86_tiles::q4_quad_only(f4, &tiles, nb, rows, outq.as_mut_ptr(), rows); } std::hint::black_box(&outq); }
+                        let tq = t.elapsed().as_secs_f64() / 8.0;
+                        eprintln!("Q4_K tile quad T16: {:.3} ms", tq * 1e3);
+                    }
                 }
                 let mut tiles8: Vec<x86_tiles::Tile8> = vec![bytemuck::Zeroable::zeroed(); nb * 2];
                 x86_tiles::pack8(&q8, nb, 16, &mut tiles8);
