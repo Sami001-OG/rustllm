@@ -4763,6 +4763,14 @@ mod tests {
                 );
             }
         }
+        // Rust arithmetic does not guarantee a NaN sign or payload. Only
+        // canonicalize NaNs in arithmetic edge cases, never in F16 conversion.
+        fn same_arithmetic(label: &str, got: &[f32], want: &[f32]) {
+            let canonical = |xs: &[f32]| {
+                xs.iter().map(|&x| if x.is_nan() { f32::NAN } else { x }).collect::<Vec<_>>()
+            };
+            same_bits(label, &canonical(got), &canonical(want));
+        }
         let mut rng = 0x1357_9bdf_2468_ace0u64;
         let scalar = ComputeContext::new(KernelBackend::Scalar, 1).unwrap();
         let simd = ComputeContext::new(KernelBackend::Neon, 1).unwrap();
@@ -4854,21 +4862,21 @@ mod tests {
             let mut gg = gate.to_vec();
             silu_mul(&scalar, &mut gs, &up);
             silu_mul(&simd, &mut gg, &up);
-            same_bits("silu adversarial", &gg, &gs);
+            same_arithmetic("silu adversarial", &gg, &gs);
             if avx512 {
                 let mut ga = gate.to_vec();
                 unsafe { x86_ops::silu_mul_avx2(&mut ga, &up, false) };
-                same_bits("silu adversarial avx2", &ga, &gs);
+                same_arithmetic("silu adversarial avx2", &ga, &gs);
             }
             let mut ss = gate.to_vec();
             let mut sg = gate.to_vec();
             softmax(&scalar, &mut ss);
             softmax(&simd, &mut sg);
-            same_bits("softmax adversarial", &sg, &ss);
+            same_arithmetic("softmax adversarial", &sg, &ss);
             if avx512 {
                 let mut sa = gate.to_vec();
                 unsafe { x86_ops::softmax_avx2(&mut sa) };
-                same_bits("softmax adversarial avx2", &sa, &ss);
+                same_arithmetic("softmax adversarial avx2", &sa, &ss);
             }
         }
         for &dim in &[1usize, 3, 7, 8, 9, 15, 16, 17, 32, 33] {
@@ -4887,19 +4895,21 @@ mod tests {
             }
         }
         // F16C conversion must match scalar f16_to_f32 for every bit pattern.
-        let all_u16: Vec<u16> = (0..=u16::MAX).collect();
-        let mut f16_ref = vec![0.0f32; all_u16.len()];
-        dequantize_f16(&all_u16, &mut f16_ref);
-        let mut f16_got = vec![0.0f32; all_u16.len()];
-        unsafe { x86_ops::dequantize_f16(&all_u16, &mut f16_got) };
-        same_bits("dequantize_f16", &f16_got, &f16_ref);
-        for &n in &[1usize, 7, 8, 9, 15, 16, 17, 19] {
-            let src = &all_u16[..n];
-            let mut want = vec![0.0f32; n];
-            dequantize_f16(src, &mut want);
-            let mut got = vec![0.0f32; n];
-            unsafe { x86_ops::dequantize_f16(src, &mut got) };
-            same_bits("dequantize_f16 tail", &got, &want);
+        if is_x86_feature_detected!("f16c") {
+            let all_u16: Vec<u16> = (0..=u16::MAX).collect();
+            let mut f16_ref = vec![0.0f32; all_u16.len()];
+            dequantize_f16(&all_u16, &mut f16_ref);
+            let mut f16_got = vec![0.0f32; all_u16.len()];
+            unsafe { x86_ops::dequantize_f16(&all_u16, &mut f16_got) };
+            same_bits("dequantize_f16", &f16_got, &f16_ref);
+            for &n in &[1usize, 7, 8, 9, 15, 16, 17, 19] {
+                let src = &all_u16[..n];
+                let mut want = vec![0.0f32; n];
+                dequantize_f16(src, &mut want);
+                let mut got = vec![0.0f32; n];
+                unsafe { x86_ops::dequantize_f16(src, &mut got) };
+                same_bits("dequantize_f16 tail", &got, &want);
+            }
         }
         // RoPE both layouts including partial SIMD tails.
         for layout in [RopeLayout::Adjacent, RopeLayout::NeoX] {
