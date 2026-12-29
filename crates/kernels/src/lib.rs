@@ -4433,7 +4433,7 @@ mod tests {
                 data.extend_from_slice(&build_row(TensorType::Q4_K, cols, &mut rng).0);
             }
             let bytes = rows * TensorType::Q4_K.row_bytes(cols).unwrap();
-            let packed_data = x86_packed::pack_q4(&data, rows, cols).unwrap();
+            let packed_data = x86_packed::pack_q4_avx2(&data, rows, cols).unwrap();
             let mut out = vec![0.0f32; rows];
             let t = Instant::now();
             for _ in 0..16 {
