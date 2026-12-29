@@ -859,7 +859,14 @@ pub fn attention_head(
                 softmax(ctx, &mut scores[..len]);
             }
             if wsum_scalar {
-                scalar::weighted_sum(&scores[..len], &v[..len * hd], out, len, hd);
+                out[..hd].fill(0.0);
+                for t in 0..len {
+                    let w = scores[t];
+                    let vt = &v[t * hd..(t + 1) * hd];
+                    for j in 0..hd {
+                        out[j] += w * vt[j];
+                    }
+                }
             } else {
                 weighted_sum(ctx, &scores[..len], &v[..len * hd], out, len, hd);
             }
