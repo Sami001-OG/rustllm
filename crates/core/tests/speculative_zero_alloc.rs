@@ -28,26 +28,47 @@ use rustllm_core::{
 use rustllm_kernels::KernelBackend;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 struct CountingAlloc;
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+static DIAG: AtomicBool = AtomicBool::new(false);
+static IN_HOOK: AtomicBool = AtomicBool::new(false);
+
+#[inline(never)]
+unsafe fn note_alloc(layout: Layout) {
+    if !DIAG.load(Ordering::Relaxed) || IN_HOOK.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let bt = std::backtrace::Backtrace::force_capture();
+    eprintln!("DIAG_ALLOC size={} align={}\n{:?}", layout.size(), layout.align(), bt);
+    IN_HOOK.store(false, Ordering::Release);
+}
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        if !IN_HOOK.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            note_alloc(layout);
+        }
         System.alloc(layout)
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         System.dealloc(ptr, layout)
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        if !IN_HOOK.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            note_alloc(layout);
+        }
         System.alloc_zeroed(layout)
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        if !IN_HOOK.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            note_alloc(layout);
+        }
         System.realloc(ptr, layout, new_size)
     }
 }
@@ -126,15 +147,30 @@ fn speculative_draft_verify_reject_rollback_is_zero_allocation() {
     target.reset();
     draft.reset();
 
+    DIAG.store(true, Ordering::SeqCst);
     let before = ALLOCS.load(Ordering::SeqCst);
+    let mut marks = [0usize; 40];
+    let mut labels = [""; 40];
+    let mut mi = 0usize;
+    macro_rules! mark {
+        ($label:expr) => {{
+            marks[mi] = ALLOCS.load(Ordering::SeqCst);
+            labels[mi] = $label;
+            mi += 1;
+        }};
+    }
+    mark!("before");
     history.clear();
     for &t in &prompt {
         history.push(t);
     }
     target.prefill(&prompt, &mut target_logits).unwrap();
+    mark!("target_prefill");
     draft.prefill(&prompt, &mut draft_logits).unwrap();
+    mark!("draft_prefill");
     // n-gram proposal on repeated history (zero RAM helper path).
     index.propose(&mut draft_buf);
+    mark!("propose");
     // Draft + batched verify + rejection/correction + synchronous rollback.
     for _step in 0..4 {
         let k = 3usize;
@@ -148,29 +184,38 @@ fn speculative_draft_verify_reject_rollback_is_zero_allocation() {
                 draft.decode(tok, &mut draft_logits).unwrap();
             }
         }
+        mark!("draft_drafts_decode");
         history.truncate(committed_len);
         target
             .verify_tokens(&draft_buf[..k], &mut verify_logits[..k * vocab])
             .unwrap();
+        mark!("target_verify_tokens");
         let r = verify_greedy_logits(
             &target_logits,
             &draft_buf[..k],
             &verify_logits[..k * vocab],
             &mut emitted,
         );
+        mark!("verify_greedy");
         for i in 0..r.emitted {
             history.push(emitted[i]);
         }
         let y = emitted[r.accepted];
         target.truncate(start + r.accepted).unwrap();
+        mark!("target_truncate");
         target.decode(y, &mut target_logits).unwrap();
+        mark!("target_decode");
         let already = if r.accepted == k { k - 1 } else { r.accepted };
         draft.truncate(start + already).unwrap();
+        mark!("draft_truncate");
         if r.accepted < k {
             draft.decode(y, &mut draft_logits).unwrap();
+            mark!("draft_decode_reject");
         } else {
             draft.decode(draft_buf[k - 1], &mut draft_tmp).unwrap();
+            mark!("draft_decode_accept1");
             draft.decode(y, &mut draft_logits).unwrap();
+            mark!("draft_decode_accept2");
         }
     }
     // Explicit forced rejection: wrong token against target argmax, then
@@ -182,10 +227,13 @@ fn speculative_draft_verify_reject_rollback_is_zero_allocation() {
     target
         .verify_tokens(&draft_buf[..1], &mut verify_logits[..vocab])
         .unwrap();
+    mark!("forced_verify_tokens");
     let r = verify_greedy_logits(&target_logits, &draft_buf[..1], &verify_logits[..vocab], &mut emitted);
     assert_eq!(r.accepted, 0);
+    mark!("forced_verify_greedy");
     target.truncate(start).unwrap();
     target.decode(emitted[0], &mut target_logits).unwrap();
+    mark!("forced_truncate_decode");
     // Stochastic helpers (distribution fill, sampling, rejection residual).
     let _ = fill_sampling_distribution(
         &target_logits,
@@ -201,7 +249,9 @@ fn speculative_draft_verify_reject_rollback_is_zero_allocation() {
         &mut sample_scratch,
         &mut q_dist,
     );
+    mark!("sampling_distributions");
     let x = sample_from_distribution(&q_dist, &mut draft_rng);
+    mark!("sample_from_distribution");
     history.clear();
     for &t in &prompt {
         history.push(t);
@@ -220,8 +270,19 @@ fn speculative_draft_verify_reject_rollback_is_zero_allocation() {
         &mut emitted,
     )
     .unwrap();
+    mark!("verify_draft_stochastic");
     let _ = draft_rng.next_u64();
     let after = ALLOCS.load(Ordering::SeqCst);
+    DIAG.store(false, Ordering::SeqCst);
+    mark!("after");
+    if after - before != 0 {
+        for i in 1..mi {
+            let d = marks[i] - marks[i - 1];
+            if d != 0 {
+                eprintln!("ALLOC_SEG: {} -> {} delta={}", labels[i - 1], labels[i], d);
+            }
+        }
+    }
     assert_eq!(
         after - before,
         0,

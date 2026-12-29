@@ -1,19 +1,31 @@
-name: x86 VNNI kernel bench
+name: alloc diagnosis
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  bench:
+  diag:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: CPU
-        run: lscpu | grep -E 'Model name|Flags' | cut -c1-260
-      - name: AVX2 parity and paired tile timing
         run: |
-          cargo test --release --locked -p rustllm-kernels --lib -- --nocapture
-          cargo test --release --locked -p rustllm-kernels --lib benchmark_avx2_q4_prefill_tiles -- --ignored --nocapture
-      - name: Isolated VNNI kernel timing
-        run: cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_kernels -- --ignored --nocapture
+          lscpu | grep -E 'Model name|Flags' | cut -c1-1200
+          nproc
+      - name: Build test
+        run: cargo test --release --locked -p rustllm-core --test speculative_zero_alloc --no-run
+      - name: Run zero-alloc test repeatedly
+        run: |
+          set -uo pipefail
+          exe=$(find target/release -type f -name 'speculative_zero_alloc-*' -perm -u+x | head -1)
+          echo "exe=$exe"
+          for i in $(seq 1 2000); do
+            if ! "$exe" --nocapture > /tmp/sza.out 2>&1; then
+              echo "=== FAILURE at iteration $i ==="
+              cat /tmp/sza.out
+              exit 1
+            fi
+          done
+          echo ALL_2000_PASSED
