@@ -4588,6 +4588,155 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn x86_multitile_q4_tiles_match_scalar() {
+        use crate::x86;
+        if !x86::avx2_fma_available() {
+            return;
+        }
+        let mut rng = 0x7135_a9c1_4e82_d6f0u64;
+        let cols = 512usize;
+        let nb = cols / QK_K;
+        let rows = 12usize;
+        let max_batch = 32usize;
+        let mut q8_tokens = vec![BlockQ8_K::default(); max_batch * nb];
+        for t in 0..max_batch {
+            let x: Vec<f32> = (0..cols)
+                .map(|i| rand_f32(&mut rng, 1.25) * (1.0 + 0.01 * (i % 13) as f32))
+                .collect();
+            scalar::quantize_row_q8_k(&x, &mut q8_tokens[t * nb..(t + 1) * nb]);
+        }
+        let mut data = Vec::new();
+        for _ in 0..rows {
+            data.extend_from_slice(&build_row(TensorType::Q4_K, cols, &mut rng).0);
+        }
+        let blocks: &[BlockQ4_K] = bytemuck::cast_slice(&data);
+        let check = |label: &str, out: &[f32], batch: usize| {
+            for t in 0..batch {
+                let y = &q8_tokens[t * nb..(t + 1) * nb];
+                for r in 0..rows {
+                    let want = scalar::dot_q4_k_q8_k(&blocks[r * nb..(r + 1) * nb], y);
+                    let got = out[t * rows + r];
+                    assert!(
+                        (got - want).abs() <= 1e-4,
+                        "{label} batch={batch} t={t} r={r}: {got} vs {want}"
+                    );
+                }
+            }
+        };
+        for &batch in &[8usize, 16, 32] {
+            let mut tiles8: Vec<x86_tiles::Tile8> =
+                vec![bytemuck::Zeroable::zeroed(); (batch / 8) * nb];
+            x86_tiles::pack8(&q8_tokens, nb, batch, &mut tiles8);
+            let mut out = vec![0.0f32; rows * batch];
+            unsafe {
+                x86_tiles::q4_avx2(blocks, &tiles8, nb, rows, out.as_mut_ptr(), rows);
+            }
+            check("AVX2", &out, batch);
+        }
+        if raw_k_vnni_available() {
+            for &batch in &[16usize, 32] {
+                let mut tiles: Vec<x86_tiles::Tile> =
+                    vec![bytemuck::Zeroable::zeroed(); (batch / 16) * nb];
+                x86_tiles::pack(&q8_tokens, nb, &mut tiles);
+                let mut out = vec![0.0f32; rows * batch];
+                unsafe {
+                    x86_tiles::q4(blocks, &tiles, nb, rows, out.as_mut_ptr(), rows, &[]);
+                }
+                check("VNNI", &out, batch);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn benchmark_q4_multitile_prefill() {
+        use std::time::Instant;
+        if !x86::avx2_fma_available() {
+            eprintln!("AVX2 unavailable; skipping Q4 multi-tile benchmark");
+            return;
+        }
+        fn checksum(out: &[f32]) -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for v in out {
+                h ^= v.to_bits() as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
+        }
+        let max_batch = 32usize;
+        for (shape, rows, cols) in [("gate_up", 8960usize, 1536usize), ("down", 1536usize, 8960usize)] {
+            let nb = cols / QK_K;
+            let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ rows as u64 ^ ((cols as u64) << 32);
+            let mut data = Vec::new();
+            for _ in 0..rows {
+                data.extend_from_slice(&build_row(TensorType::Q4_K, cols, &mut rng).0);
+            }
+            let blocks: &[BlockQ4_K] = bytemuck::cast_slice(&data);
+            let mut q8_tokens = vec![BlockQ8_K::default(); max_batch * nb];
+            for t in 0..max_batch {
+                let x: Vec<f32> = (0..cols)
+                    .map(|i| rand_f32(&mut rng, 1.4) * (1.0 + 0.013 * t as f32) * (0.9 + 0.02 * (i % 7) as f32))
+                    .collect();
+                scalar::quantize_row_q8_k(&x, &mut q8_tokens[t * nb..(t + 1) * nb]);
+            }
+            for &batch in &[32usize, 16, 8] {
+                let mut tiles8: Vec<x86_tiles::Tile8> =
+                    vec![bytemuck::Zeroable::zeroed(); (batch / 8) * nb];
+                x86_tiles::pack8(&q8_tokens, nb, batch, &mut tiles8);
+                let mut out = vec![0.0f32; rows * batch];
+                unsafe {
+                    x86_tiles::q4_avx2(blocks, &tiles8, nb, rows, out.as_mut_ptr(), rows);
+                }
+                let mut times = Vec::new();
+                for _ in 0..5 {
+                    let t = Instant::now();
+                    unsafe {
+                        x86_tiles::q4_avx2(blocks, &tiles8, nb, rows, out.as_mut_ptr(), rows);
+                    }
+                    std::hint::black_box(&out);
+                    times.push(t.elapsed().as_secs_f64());
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                let ms = times[2] * 1e3;
+                let gflops = 2.0 * rows as f64 * cols as f64 * batch as f64 / (ms * 1e6);
+                eprintln!(
+                    "Q4BENCH kernel=avx2 shape={shape} rows={rows} cols={cols} batch={batch} ms={ms:.3} gflops={gflops:.1} checksum={:016x}",
+                    checksum(&out)
+                );
+            }
+            if raw_k_vnni_available() {
+                for &batch in &[32usize, 16] {
+                    let mut tiles: Vec<x86_tiles::Tile> =
+                        vec![bytemuck::Zeroable::zeroed(); (batch / 16) * nb];
+                    x86_tiles::pack(&q8_tokens, nb, &mut tiles);
+                    let mut out = vec![0.0f32; rows * batch];
+                    unsafe {
+                        x86_tiles::q4(blocks, &tiles, nb, rows, out.as_mut_ptr(), rows, &[]);
+                    }
+                    let mut times = Vec::new();
+                    for _ in 0..5 {
+                        let t = Instant::now();
+                        unsafe {
+                            x86_tiles::q4(blocks, &tiles, nb, rows, out.as_mut_ptr(), rows, &[]);
+                        }
+                        std::hint::black_box(&out);
+                        times.push(t.elapsed().as_secs_f64());
+                    }
+                    times.sort_by(|a, b| a.total_cmp(b));
+                    let ms = times[2] * 1e3;
+                    let gflops = 2.0 * rows as f64 * cols as f64 * batch as f64 / (ms * 1e6);
+                    eprintln!(
+                        "Q4BENCH kernel=vnni shape={shape} rows={rows} cols={cols} batch={batch} ms={ms:.3} gflops={gflops:.1} checksum={:016x}",
+                        checksum(&out)
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     #[ignore]
     fn benchmark_amx_kernels() {
         use std::time::Instant;
