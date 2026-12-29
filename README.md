@@ -959,6 +959,62 @@ winning; on EPYC 9V74 prefill also wins. See the results README for full
 methodology, disclosures (rustllm prefill includes the final LM-head logits;
 llama-bench uses separate synthetic workloads) and limitations.
 
+### Phase 12 — AMX prefill, compact x86 decode, tile L1 staging
+
+Phase 12 focuses on closing the remaining x86_64 gaps against llama.cpp:
+
+- **AMX prefill** (`x86_amx`): inline `asm!` `ldtilecfg`/`tileloadd`/`tilezero`/`tdpbssd`/
+  `tilestored` kernels gated on CPUID leaf-7 and Linux `arch_prctl` tile permission,
+  with pre-expanded int8 Q4_K/Q6_K tiles, signed-16 minima folded via `vpdpwssd`,
+  mixed Q4/Q6 staging, and TMUL groups pipelined against the AVX-512 scale pass.
+- **Compact contiguous decode layouts** (`x86_packed`): 1152-byte Q4_K blocks
+  (18×64 aligned) with BMI2 `pdep` scale/mins unpack; on AMD Zen 4/5 with
+  AVX-512VL+VNNI, Q6_K uses a 1696-byte 32-byte-aligned layout with eight
+  contiguous 192-byte chunks (qh/ql0/ql1) and reordered scale/d metadata so a single
+  `vpshufd` per half expands scales; AVX2-only hosts use a split-half 1152-byte Q4_K
+  layout and the compact Q6_K layout with a fused signed-16-bit bias table. General
+  AVX-512 VNNI hosts retain the aligned 1728-byte Q6_K layout.
+- **Prefill tiles** (`x86_tiles`): sixteen-token AVX-512 VNNI and eight-token AVX2
+  tiles decode each raw weight block into a small L1 byte buffer and process four
+  output rows per tile with memory-broadcast weights, halving activation loads.
+- **Scheduling and cache hints**: balanced task chunks across the thread pool for both
+  decode and packed tile prefill, early `madvise(MADV_HUGEPAGE)` before first touch of
+  packed weights, lock-free thread-pool hot path, cached RoPE tables, parallel
+  SwiGLU, and F16C KV dequant / fused attention heads.
+
+Results are preserved in
+[`bench/results/hosted_qwen_phase12/`](bench/results/hosted_qwen_phase12/README.md)
+with raw paired samples, metadata, hardware flags, tokenizer IDs, logits and smoke
+logs at commit `387727b`. Summary at four threads, six alternating pairs (median
+tokens/s; Δ is paired median rustllm − llama.cpp):
+
+| Model / hardware class | Prefill Δ [95% CI] | Decode Δ [95% CI] | Outcome |
+|---|---:|---:|---|
+| Qwen2.5-1.5B, AMD EPYC 9V74 (VNNI) | +25.98 [+25.17, +31.16] (6/6) | +1.28 [+0.66, +2.26] (6/6) | **rustllm wins both** |
+| Qwen2.5-1.5B, AMD EPYC 9V45 (VNNI) | +1.71 [−5.15, +5.13] (5/6) | +2.35 [+1.26, +5.72] (6/6) | wins both, prefill CI crosses 0 |
+| Qwen2.5-1.5B, Intel Xeon 6975P (AMX) | +11.54 [+6.59, +27.60] (6/6) | +12.22 [+11.49, +14.56] (6/6) | **rustllm wins both** |
+| Qwen2.5-1.5B, Intel Xeon 8370C (VNNI, no AMX) | +3.83 [+1.74, +8.78] (6/6) | +3.84 [+3.67, +5.01] (6/6) | **rustllm wins both** |
+| Qwen2.5-3B, AMD EPYC 9V74 (VNNI) | +13.76 [+12.83, +14.67] (6/6) | +1.30 [−0.13, +1.84] (5/6) | wins both |
+| Qwen2.5-3B, AMD EPYC 9V45 (VNNI) | +1.40 [+0.41, +7.32] (6/6) | +0.82 [−0.26, +2.82] (4/6) | wins both, decode CI crosses 0 |
+| Qwen2.5-3B, Intel Xeon 6975P (AMX) | +4.58 [+0.47, +7.70] (6/6) | +5.74 [+5.39, +6.15] (6/6) | **rustllm wins both** |
+| Qwen2.5-3B, Intel Xeon 8370C (VNNI, no AMX) | +2.11 [+0.83, +3.37] (6/6) | +1.67 [+1.23, +2.24] (6/6) | **rustllm wins both** |
+| Qwen2.5-7B, AMD EPYC 9V74 (VNNI) | +4.96 [+2.26, +5.07] (6/6) | +0.40 [+0.17, +1.04] (6/6) | **rustllm wins both** |
+| Qwen2.5-7B, AMD EPYC 9V45 (VNNI) | −0.16 [−3.20, +2.90] (3/6) | +0.50 [−0.18, +1.19] (5/6) | prefill tied; decode positive |
+| Qwen2.5-1.5B/3B/7B, AMD EPYC 7763 (AVX2 only) | −6.52 / −2.32 / −0.63 | −0.31 / +0.51 / +0.05 | decode near parity; AVX2 prefill still behind |
+
+The x86_64 release binary measured **954,408 bytes** in these runs (<1,000,000 and
+<960 KiB), local AArch64 Termux release is **758,272 bytes**, and default
+`cargo tree -p rustllm-cli` contains zero GPU crates. All 14 listed runs pass scalar
+logit parity (cosine 0.995–1.000, identical top token), byte-identical eight-token
+greedy text, tokenizer ID equality, and the non-ignored packed/prefill parity tests;
+`zero_alloc`, `moe_zero_alloc`, and `speculative_zero_alloc` remain zero-allocation.
+Honest scope: rustllm now beats llama.cpp in both phases on the measured EPYC 9V74,
+AMX Xeon 6975P, and non-AMX Xeon 8370C rows and on EPYC 9V45 1.5B/3B, with 7B EPYC
+9V45 prefill tied; the legacy AVX2-only EPYC 7763 decode path is near parity but its
+AVX2 prefill remains 5–12% behind. These are hosted hardware-specific measurements,
+not a universal leadership claim; full methodology, disclosures, byte/RSS data and
+residual gaps are in the results README.
+
 ### Phase 9 — Paired CPU benchmark matrix
 
 Build both Rust binaries and install `llama-bench` with JSON samples and
