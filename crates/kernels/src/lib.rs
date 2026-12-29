@@ -493,15 +493,18 @@ impl QuantScratch {
         #[cfg(target_arch = "x86_64")]
         {
             let nb = cols.div_ceil(256).max(1);
-            let amx_bytes = 2 * amx_stage_bytes(cols, batch);
+            let amx_bytes = if x86_amx::available() {
+                2 * amx_stage_bytes(cols, batch)
+            } else {
+                0
+            };
             if raw_k_vnni_available() {
                 return nb * (batch / 16) * core::mem::size_of::<x86_tiles::Tile>()
                     + amx_bytes;
             }
             if x86::avx2_fma_available() {
-                let mut bytes = nb * (batch / 8) * core::mem::size_of::<x86_tiles::Tile8>();
-                bytes += amx_bytes;
-                return bytes;
+                return nb * (batch / 8) * core::mem::size_of::<x86_tiles::Tile8>()
+                    + amx_bytes;
             }
             if x86_amx::available() {
                 return amx_bytes;
