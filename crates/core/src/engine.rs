@@ -564,10 +564,6 @@ fn forward_chunk<B: Backend>(
             return Err(CoreError::Format("logits buffer size mismatch".into()));
         }
     }
-    let prof = std::env::var_os("RUSTLLM_PROFILE").is_some();
-    let (mut p_emb, mut p_norm, mut p_qkv, mut p_rope, mut p_attn, mut p_o, mut p_gu, mut p_down) =
-        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    let mut pt = std::time::Instant::now();
 
     // ---- Token embeddings (dequantize one row per token into the arena) ----
     let emb_ty = w.token_embd.ty();
@@ -575,14 +571,12 @@ fn forward_chunk<B: Backend>(
         .row_bytes(ne)
         .ok_or_else(|| CoreError::Config(format!("unsupported token embedding type {}", emb_ty.name())))?;
     let emb_data = w.token_embd.data();
-    if prof { pt = std::time::Instant::now(); }
     for (t, &tok) in tokens.iter().enumerate() {
         let off = tok as usize * emb_row_bytes;
         let row = &emb_data[off..off + emb_row_bytes];
         kernels::dequantize_raw(emb_ty, row, &mut sc.x[t * ne..(t + 1) * ne])
             .map_err(CoreError::Kernel)?;
     }
-    if prof { p_emb += pt.elapsed().as_secs_f64() * 1e3; }
 
     // Cache RoPE tables for every token in this chunk once; all layers reuse
     // the same positions.
@@ -610,7 +604,6 @@ fn forward_chunk<B: Backend>(
         let lw = &w.layers[l];
 
         // ---- Pre-attention RMSNorm ----
-        if prof { pt = std::time::Instant::now(); }
         for t in 0..n {
             let (before, after) = sc.x.split_at(t * ne);
             let _ = before;
@@ -619,7 +612,6 @@ fn forward_chunk<B: Backend>(
             let _ = xb_before;
             backend.rmsnorm(x_t, lw.attn_norm, &mut xb_after[..ne], cfg.rms_eps);
         }
-        if prof { p_norm += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
 
         // ---- Fused QKV projections ----
         {
@@ -632,7 +624,6 @@ fn forward_chunk<B: Backend>(
             let ws = [lw.attn_q, lw.attn_k, lw.attn_v];
             backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
         }
-        if prof { p_qkv += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
 
         // ---- Optional Q/K RMSNorm before RoPE ----
         // Qwen3 stores per-head weights (`[head_dim]`); OLMoE stores
@@ -697,7 +688,6 @@ fn forward_chunk<B: Backend>(
             );
         }
 
-        if prof { p_rope += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
 
         // ---- Append the whole chunk to the KV cache before attention ----
         backend.copy_kv(
@@ -726,7 +716,6 @@ fn forward_chunk<B: Backend>(
             &mut sc.attn_out[..n * qd],
             prefix_exact_q8_k,
         )?;
-        if prof { p_attn += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
 
         // ---- Attention output projection + residual ----
         {
@@ -734,7 +723,6 @@ fn forward_chunk<B: Backend>(
             let ws = [lw.attn_output];
             backend.matmul_quant(&ws, &sc.attn_out[..n * qd], n, &mut ys, &mut sc.quant, exact_batch)?;
         }
-        if prof { p_o += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
         for t in 0..n {
             let (_, x_after) = sc.x.split_at_mut(t * ne);
             backend.add_residual(&mut x_after[..ne], &sc.proj[t * ne..(t + 1) * ne]);
@@ -747,7 +735,6 @@ fn forward_chunk<B: Backend>(
             backend.rmsnorm(x_t, lw.ffn_norm, &mut xb_after[..ne], cfg.rms_eps);
         }
 
-        if prof { p_norm += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
         // ---- Feed-forward block (dense SwiGLU or MoE) ----
         match &lw.ffn {
             FfnWeights::Dense { gate, up, down } => {
@@ -759,7 +746,6 @@ fn forward_chunk<B: Backend>(
                     let ws = [*gate, *up];
                     backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
                 }
-                if prof { p_gu += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
                 if n > 1 {
                     let gate_ptr = sc.gate.as_mut_ptr() as usize;
                     let up = &sc.up[..n * ffn];
@@ -778,7 +764,6 @@ fn forward_chunk<B: Backend>(
                     }
                 }
 
-                if prof { p_norm += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
                 // Down projection into `proj`.
                 {
                     let xs: &[f32] = &sc.gate[..n * ffn];
@@ -786,7 +771,6 @@ fn forward_chunk<B: Backend>(
                     let ws = [*down];
                     backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
                 }
-                if prof { p_down += pt.elapsed().as_secs_f64() * 1e3; pt = std::time::Instant::now(); }
             }
             FfnWeights::Moe(m) => {
                 forward_moe_into_proj(
@@ -799,10 +783,8 @@ fn forward_chunk<B: Backend>(
             let (_, x_after) = sc.x.split_at_mut(t * ne);
             backend.add_residual(&mut x_after[..ne], &sc.proj[t * ne..(t + 1) * ne]);
         }
-        if prof { p_norm += pt.elapsed().as_secs_f64() * 1e3; }
     }
 
-    if prof { pt = std::time::Instant::now(); }
     // ---- Final norm + LM head for the last token (or all tokens) ----
     if want_logits {
         if all_logits {
@@ -824,16 +806,6 @@ fn forward_chunk<B: Backend>(
             let mut ys: [&mut [f32]; 1] = [logits_out];
             let ws = [w.output];
             backend.matmul_quant(&ws, &sc.xb[..ne], 1, &mut ys, &mut sc.quant, exact_batch)?;
-        }
-    }
-    if prof {
-        let p_out = pt.elapsed().as_secs_f64() * 1e3;
-        let p_ffn = p_gu + p_down;
-        let total = p_emb + p_norm + p_qkv + p_rope + p_attn + p_o + p_ffn + p_out;
-        if n == 1 {
-            eprintln!("PROFILE decode ms total={total:.2} emb={p_emb:.2} norm={p_norm:.2} qkv={p_qkv:.2} rope={p_rope:.2} attn={p_attn:.2} o={p_o:.2} ffn={p_ffn:.2} gu={p_gu:.2} down={p_down:.2} out={p_out:.2}");
-        } else {
-            eprintln!("PROFILE prefill n={n} ms total={total:.2} emb={p_emb:.2} norm={p_norm:.2} qkv={p_qkv:.2} rope={p_rope:.2} attn={p_attn:.2} o={p_o:.2} ffn={p_ffn:.2} gu={p_gu:.2} down={p_down:.2} out={p_out:.2}");
         }
     }
 
