@@ -94,71 +94,65 @@ unsafe fn block4_quad(
     y: &Tile,
 ) -> (__m512, __m512, __m512, __m512) {
     let zero = _mm512_setzero_si512();
+    let m4 = _mm256_set1_epi8(0x0f);
+    let mut planes = [[0u32; 64]; 4];
+    let xs = [x0, x1, x2, x3];
+    for r in 0..4usize {
+        for c in 0..4usize {
+            let raw = _mm256_loadu_si256(xs[r].qs.as_ptr().add(c * 32).cast());
+            let lo = _mm256_and_si256(raw, m4);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m4);
+            let dst = planes[r].as_mut_ptr().add(c * 16);
+            _mm256_storeu_si256(dst.cast(), lo);
+            _mm256_storeu_si256(dst.add(8).cast(), hi);
+        }
+    }
     let (mut total0, mut total1, mut total2, mut total3) = (zero, zero, zero, zero);
     let (mut mins0, mut mins1, mut mins2, mut mins3) = (zero, zero, zero, zero);
-    for c in 0..4 {
-        let (mut lo0, mut lo1, mut lo2, mut lo3) = (zero, zero, zero, zero);
-        let (mut hi0, mut hi1, mut hi2, mut hi3) = (zero, zero, zero, zero);
-        for j in 0..8 {
-            let a = _mm512_load_si512(y.qs[c * 16 + j].as_ptr().cast());
-            let b = _mm512_load_si512(y.qs[c * 16 + 8 + j].as_ptr().cast());
-            let q0 = x0.qs.as_ptr().add(c * 32 + j * 4).cast::<i32>().read_unaligned();
-            let q1 = x1.qs.as_ptr().add(c * 32 + j * 4).cast::<i32>().read_unaligned();
-            let q2 = x2.qs.as_ptr().add(c * 32 + j * 4).cast::<i32>().read_unaligned();
-            let q3 = x3.qs.as_ptr().add(c * 32 + j * 4).cast::<i32>().read_unaligned();
-            lo0 = _mm512_dpbusd_epi32(lo0, _mm512_set1_epi32(q0 & 0x0f0f0f0f), a);
-            hi0 = _mm512_dpbusd_epi32(hi0, _mm512_set1_epi32((q0 >> 4) & 0x0f0f0f0f), b);
-            lo1 = _mm512_dpbusd_epi32(lo1, _mm512_set1_epi32(q1 & 0x0f0f0f0f), a);
-            hi1 = _mm512_dpbusd_epi32(hi1, _mm512_set1_epi32((q1 >> 4) & 0x0f0f0f0f), b);
-            lo2 = _mm512_dpbusd_epi32(lo2, _mm512_set1_epi32(q2 & 0x0f0f0f0f), a);
-            hi2 = _mm512_dpbusd_epi32(hi2, _mm512_set1_epi32((q2 >> 4) & 0x0f0f0f0f), b);
-            lo3 = _mm512_dpbusd_epi32(lo3, _mm512_set1_epi32(q3 & 0x0f0f0f0f), a);
-            hi3 = _mm512_dpbusd_epi32(hi3, _mm512_set1_epi32((q3 >> 4) & 0x0f0f0f0f), b);
+    for s in 0..8usize {
+        let sa = _mm256_load_si256(y.sums[2 * s].as_ptr().cast());
+        let sb = _mm256_load_si256(y.sums[2 * s + 1].as_ptr().cast());
+        let sum = _mm512_cvtepi16_epi32(_mm256_add_epi16(sa, sb));
+        let (mut d0, mut d1, mut d2, mut d3) = (zero, zero, zero, zero);
+        for jj in 0..8usize {
+            let idx = s * 8 + jj;
+            let a = _mm512_load_si512(y.qs[idx].as_ptr().cast());
+            d0 = _mm512_dpbusd_epi32(d0, _mm512_set1_epi32(planes[0][idx] as i32), a);
+            d1 = _mm512_dpbusd_epi32(d1, _mm512_set1_epi32(planes[1][idx] as i32), a);
+            d2 = _mm512_dpbusd_epi32(d2, _mm512_set1_epi32(planes[2][idx] as i32), a);
+            d3 = _mm512_dpbusd_epi32(d3, _mm512_set1_epi32(planes[3][idx] as i32), a);
         }
-        macro_rules! apply {
-            ($d0:expr, $d1:expr, $d2:expr, $d3:expr, $s:expr) => {{
-                let s: usize = $s;
-                let sa = _mm256_load_si256(y.sums[2 * s].as_ptr().cast());
-                let sb = _mm256_load_si256(y.sums[2 * s + 1].as_ptr().cast());
-                let sum = _mm512_cvtepi16_epi32(_mm256_add_epi16(sa, sb));
-                let (sc0, mn0) = get_scale_min_k4(s, &x0.scales);
-                let (sc1, mn1) = get_scale_min_k4(s, &x1.scales);
-                let (sc2, mn2) = get_scale_min_k4(s, &x2.scales);
-                let (sc3, mn3) = get_scale_min_k4(s, &x3.scales);
-                total0 = _mm512_add_epi32(total0, _mm512_mullo_epi32($d0, _mm512_set1_epi32(sc0 as i32)));
-                total1 = _mm512_add_epi32(total1, _mm512_mullo_epi32($d1, _mm512_set1_epi32(sc1 as i32)));
-                total2 = _mm512_add_epi32(total2, _mm512_mullo_epi32($d2, _mm512_set1_epi32(sc2 as i32)));
-                total3 = _mm512_add_epi32(total3, _mm512_mullo_epi32($d3, _mm512_set1_epi32(sc3 as i32)));
-                mins0 = _mm512_add_epi32(mins0, _mm512_mullo_epi32(sum, _mm512_set1_epi32(mn0 as i32)));
-                mins1 = _mm512_add_epi32(mins1, _mm512_mullo_epi32(sum, _mm512_set1_epi32(mn1 as i32)));
-                mins2 = _mm512_add_epi32(mins2, _mm512_mullo_epi32(sum, _mm512_set1_epi32(mn2 as i32)));
-                mins3 = _mm512_add_epi32(mins3, _mm512_mullo_epi32(sum, _mm512_set1_epi32(mn3 as i32)));
-            }};
-        }
-        apply!(lo0, lo1, lo2, lo3, 2 * c);
-        apply!(hi0, hi1, hi2, hi3, 2 * c + 1);
+        let (sc0, mn0) = get_scale_min_k4(s, &x0.scales);
+        let (sc1, mn1) = get_scale_min_k4(s, &x1.scales);
+        let (sc2, mn2) = get_scale_min_k4(s, &x2.scales);
+        let (sc3, mn3) = get_scale_min_k4(s, &x3.scales);
+        total0 = _mm512_add_epi32(total0, _mm512_mullo_epi32(d0, _mm512_set1_epi32(sc0 as i32)));
+        total1 = _mm512_add_epi32(total1, _mm512_mullo_epi32(d1, _mm512_set1_epi32(sc1 as i32)));
+        total2 = _mm512_add_epi32(total2, _mm512_mullo_epi32(d2, _mm512_set1_epi32(sc2 as i32)));
+        total3 = _mm512_add_epi32(total3, _mm512_mullo_epi32(d3, _mm512_set1_epi32(sc3 as i32)));
+        mins0 = _mm512_add_epi32(mins0, _mm512_mullo_epi32(sum, _mm512_set1_epi32(mn0 as i32)));
+        mins1 = _mm512_add_epi32(mins1, _mm512_mullo_epi32(sum, _mm512_set1_epi32(mn1 as i32)));
+        mins2 = _mm512_add_epi32(mins2, _mm512_mullo_epi32(sum, _mm512_set1_epi32(mn2 as i32)));
+        mins3 = _mm512_add_epi32(mins3, _mm512_mullo_epi32(sum, _mm512_set1_epi32(mn3 as i32)));
     }
     let d = _mm512_load_ps(y.d.as_ptr());
-    macro_rules! finish {
-        ($tot:expr, $min:expr, $x:expr) => {{
-            _mm512_sub_ps(
-                _mm512_mul_ps(
-                    _mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32($x.d))),
-                    _mm512_cvtepi32_ps($tot),
-                ),
-                _mm512_mul_ps(
-                    _mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32($x.dmin))),
-                    _mm512_cvtepi32_ps($min),
-                ),
-            )
-        }};
-    }
-    (
-        finish!(total0, mins0, x0),
-        finish!(total1, mins1, x1),
-        finish!(total2, mins2, x2),
-        finish!(total3, mins3, x3),
-    )
+    let out0 = _mm512_sub_ps(
+        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x0.d))), _mm512_cvtepi32_ps(total0)),
+        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x0.dmin))), _mm512_cvtepi32_ps(mins0)),
+    );
+    let out1 = _mm512_sub_ps(
+        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x1.d))), _mm512_cvtepi32_ps(total1)),
+        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x1.dmin))), _mm512_cvtepi32_ps(mins1)),
+    );
+    let out2 = _mm512_sub_ps(
+        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x2.d))), _mm512_cvtepi32_ps(total2)),
+        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x2.dmin))), _mm512_cvtepi32_ps(mins2)),
+    );
+    let out3 = _mm512_sub_ps(
+        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x3.d))), _mm512_cvtepi32_ps(total3)),
+        _mm512_mul_ps(_mm512_mul_ps(d, _mm512_set1_ps(f16_to_f32(x3.dmin))), _mm512_cvtepi32_ps(mins3)),
+    );
+    (out0, out1, out2, out3)
 }
 
 #[inline]
