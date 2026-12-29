@@ -13,7 +13,7 @@ jobs:
         run: lscpu | grep -E 'Model name|Flags' | cut -c1-260
       - name: AVX2 parity and paired tile timing
         run: |
-          cargo test --release --locked -p rustllm-kernels --lib
+          cargo test --release --locked -p rustllm-kernels --lib -- --nocapture
           cargo test --release --locked -p rustllm-kernels --lib benchmark_avx2_q4_prefill_tiles -- --ignored --nocapture
       - name: Isolated VNNI kernel timing
         run: cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_kernels -- --ignored --nocapture

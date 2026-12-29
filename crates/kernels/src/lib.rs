@@ -4980,6 +4980,107 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn x86_amx_multiblock_mixed_sign_exact_parity() {
+        if !x86_amx::available() {
+            eprintln!("AMX unavailable; skipping AMX exact multi-block parity test");
+            return;
+        }
+        const COLS: usize = 768;
+        const NB: usize = COLS / QK_K;
+        const ROWS: usize = 32;
+        const BATCH: usize = 21;
+        let mut rng = 0x4d31_9a72_c5e8_1f06u64;
+        let mut x = vec![0.0f32; BATCH * COLS];
+        for t in 0..BATCH {
+            for i in 0..COLS {
+                let magnitude = 0.25 + (i % 17) as f32 * 0.03125
+                    + if i % 61 == t % 61 { 5.0 } else { 0.0 };
+                let sign = if ((i / 7 + t) & 1) == 0 { 1.0 } else { -1.0 };
+                x[t * COLS + i] = sign * magnitude;
+            }
+        }
+        let mut q8 = vec![BlockQ8_K::default(); BATCH * NB];
+        for t in 0..BATCH {
+            scalar::quantize_row_q8_k(&x[t * COLS..(t + 1) * COLS], &mut q8[t * NB..(t + 1) * NB]);
+        }
+        assert!(q8.iter().any(|b| b.d != 0.0 && b.qs.iter().any(|&q| q < 0) && b.qs.iter().any(|&q| q > 0)));
+        let astage = x86_amx::staged_a_bytes(BATCH, COLS);
+        let mut abuf = zeroed_vec::<x86_amx::AmxBytes>(astage.div_ceil(64), "AMX exact test A").unwrap();
+        let abytes: &mut [u8] = bytemuck::cast_slice_mut(&mut abuf);
+        for (ty, name) in [(TensorType::Q4_K, "Q4_K"), (TensorType::Q6_K, "Q6_K")] {
+            let mut data = Vec::new();
+            for r in 0..ROWS {
+                for b in 0..NB {
+                    let mixed = if (r + b) & 1 == 0 { 1.0 } else { -1.0 };
+                    match ty {
+                        TensorType::Q4_K => {
+                            let mut blk = BlockQ4_K::default();
+                            let scales = [0.0068f32, 0.0283, 0.1133, 0.375];
+                            let mins = [0.0034f32, 0.0156, 0.0547];
+                            blk.d = f32_to_f16(mixed * scales[(r + 3 * b) % scales.len()]);
+                            blk.dmin = f32_to_f16(-mixed * mins[(r + b) % mins.len()]);
+                            for v in blk.scales.iter_mut() { *v = lcg(&mut rng) as u8; }
+                            for v in blk.qs.iter_mut() { *v = lcg(&mut rng) as u8; }
+                            data.extend_from_slice(bytemuck::bytes_of(&blk));
+                        }
+                        TensorType::Q6_K => {
+                            let mut blk = BlockQ6_K::default();
+                            let scales = [0.0034f32, 0.0137, 0.0547];
+                            let sub = [-63i8, -31, -17, -5, 3, 11, 29, 45];
+                            blk.d = f32_to_f16(mixed * scales[(r + b) % scales.len()]);
+                            for v in blk.ql.iter_mut() { *v = lcg(&mut rng) as u8; }
+                            for v in blk.qh.iter_mut() { *v = lcg(&mut rng) as u8; }
+                            for (j, v) in blk.scales.iter_mut().enumerate() {
+                                *v = sub[(j + r + b) % sub.len()];
+                            }
+                            data.extend_from_slice(bytemuck::bytes_of(&blk));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            let packed = if ty == TensorType::Q4_K {
+                x86_amx::pack_q4(&data, ROWS, COLS).unwrap()
+            } else {
+                x86_amx::pack_q6(&data, ROWS, COLS).unwrap()
+            };
+            unsafe { x86_amx::stage_a(ty, &q8, NB, BATCH, &mut abytes[..astage]) };
+            let mut out = vec![f32::NAN; BATCH * ROWS];
+            unsafe {
+                if ty == TensorType::Q4_K {
+                    x86_amx::gemm_q4(packed.as_bytes(), &abytes[..astage], &q8, NB, BATCH, ROWS, out.as_mut_ptr(), ROWS);
+                } else {
+                    x86_amx::gemm_q6(packed.as_bytes(), &abytes[..astage], &q8, NB, BATCH, ROWS, out.as_mut_ptr(), ROWS);
+                }
+            }
+            let rb = ty.row_bytes(COLS).unwrap();
+            let mut nonzero = false;
+            for t in 0..BATCH {
+                for r in 0..ROWS {
+                    let refv = if ty == TensorType::Q4_K {
+                        let blocks: &[BlockQ4_K] = bytemuck::cast_slice(&data[r * rb..(r + 1) * rb]);
+                        scalar::dot_q4_k_q8_k(blocks, &q8[t * NB..(t + 1) * NB])
+                    } else {
+                        let blocks: &[BlockQ6_K] = bytemuck::cast_slice(&data[r * rb..(r + 1) * rb]);
+                        scalar::dot_q6_k_q8_k(blocks, &q8[t * NB..(t + 1) * NB])
+                    };
+                    let got = out[t * ROWS + r];
+                    nonzero |= refv != 0.0;
+                    assert_eq!(
+                        got.to_bits(),
+                        refv.to_bits(),
+                        "AMX {name} exact mismatch t={t} r={r}: got {got:e} ({:#010x}) != scalar {refv:e} ({:#010x})",
+                        got.to_bits(),
+                        refv.to_bits()
+                    );
+                }
+            }
+            assert!(nonzero, "AMX {name} exact parity inputs produced only zero outputs");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn x86_amx_gemm_matches_scalar() {
         if !x86_amx::available() {
             eprintln!("AMX unavailable; skipping AMX parity test");
