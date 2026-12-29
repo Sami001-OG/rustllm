@@ -4,18 +4,30 @@ This directory archives several Phase 13 hosted revisions and workloads; section
 commit, model size (1.5B or 7B), prompt/decode scope (21/16, 128/64 or 512/64), and CPU class. They
 are not one uniform same-size or same-scope matrix.
 
+**Two comparison types are kept separate here:**
+1. **rustllm vs llama.cpp** paired model runs (`case-001.json`, `metadata.json`, hardware/tokenizer/
+   parity evidence; revision sections below).
+2. **Same-host rustllm-vs-rustllm binary A/B** (`f125eaf` vs `4d93be7`, no llama.cpp; `summary.json`
+   and per-pair JSON, later section below).
+
 Public `ubuntu-latest` runners, 4 threads, F16 KV, context 2048, 6 paired repetitions.
 Both engines use revision-pinned Qwen2.5 Instruct Q4_K_M GGUF files (model SHA-256 checked by the workflow):
 1.5B = `986,048,768` bytes (`1adf0b...f3370`); 7B = `4,683,074,240` bytes (`65b8fc...21423`).
 Runs through `bc7c4a7` in this directory used a **958,360-byte** x86_64 CPU binary (`<960,000`); the
-three `f125eaf` runs used a **958,424-byte** binary (`<960,000`). llama.cpp revision:
+three `f125eaf` llama.cpp runs used **958,424 bytes**, and the `4d93be7` llama.cpp run used
+**959,208 bytes**. The same-host A/B compared `rustllm-bench` binaries of **867,536 bytes**
+(`f125eaf`) and **868,336 bytes** (`4d93be7`). llama.cpp revision:
 `fd36a77cf9f29abaabf0ab43dbd0667110077e15`.
 
-Rates are tokens/s. Paired deltas are median within-pair differences (rustllm - llama.cpp) with the
-exact 95% sign interval, recomputed from each `case-001.json` `raw_samples` with `bench/paired_stats.py`.
-Peak RAM is rustllm VmHWM (median of raw `peak_rss_mb` samples); llama.cpp RSS (where available) is
-`os.wait4` `ru_maxrss`. Only raw case, metadata, hardware, tokenizer, parity and auto/scalar text
-evidence is stored here; no weights or build/kernel logs were copied.
+Rates are tokens/s. Paired deltas in the rustllm-vs-llama.cpp sections are median within-pair
+differences (rustllm - llama.cpp) with the exact 95% sign interval, recomputed from each
+`case-001.json` `raw_samples` with `bench/paired_stats.py`. In the same-host A/B section, deltas are
+`4d93be7 - f125eaf` with the same paired-statistics method. Peak RAM is rustllm VmHWM (median of raw
+`peak_rss_mb` samples); llama.cpp RSS (where available) is `os.wait4` `ru_maxrss`. Only raw case,
+metadata, hardware, tokenizer, parity and auto/scalar text evidence is stored in the
+rustllm-vs-llama.cpp directories; same-host A/B directories store only small raw JSON
+summary/pair/tokenizer/logit evidence and `hardware.txt`; no weights, logits binaries or build/kernel
+logs were copied.
 
 ## Revision `ff5083b` (tag `bench-phase13-memory-1`)
 
@@ -166,7 +178,56 @@ each run; do not draw conclusions across CPUs.
   ` 11, 13,` (21), ` The optimized results are the best results for` (128), and ` x86_64: ` (512).
   Decode counts were 16/64/64 measured (17/65/65 generated) with no EOS truncation.
 
+## Revision `4d93be7` (rustllm vs llama.cpp)
+
+One manual 1.5B 512-token prompt / 64-decode-token run on public `ubuntu-latest` with the pinned
+model (`986,048,768` bytes, SHA-256 `1adf0b...f3370`), 4 threads, ctx 2048, 6 paired repetitions,
+llama.cpp `fd36a77cf9f29abaabf0ab43dbd0667110077e15`, and the **959,208-byte** rustllm binary.
+
+- [52524499025](4d93be7_52524499025_1.5B_512p64d/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52524499025)),
+  AMD EPYC 9V45 96-Core; AVX2 + AVX-512F/BW/VNNI, no AMX (`amx_*` flags absent), non-AMX.
+- Peak RAM: rustllm VmHWM **1911.00 MiB**; llama.cpp prefill 1663.57 MiB, decode 1684.60 MiB,
+  pair max 1684.60 MiB (rustllm / llama.cpp pair max 1.13x).
+- Prefill: rustllm 195.49, llama.cpp 231.22, paired Δ **-35.61** [-47.67, -33.45], 0/6.
+- Decode: rustllm 34.24, llama.cpp 34.15, paired Δ **-0.03** [-1.53, +1.08], 3/6.
+- Parity: full selected-prompt tokenizer match true (`512/512` tokens both); 128-token parity-prefix
+  logits cosine `1.0`, max diff `0.0`, top token 576 both; auto/scalar greedy parity texts both
+  exactly ` The optimized results are the best results for`. CLI smoke on the full 512-token prompt
+  produced ` x86_64: `. Timing uses the full 512-token prompt / 64 measured decode tokens; parity
+  uses the capped 128-token prefix.
+
+## Same-host rustllm-vs-rustllm A/B (`f125eaf` vs `4d93be7`; separate type, no llama.cpp)
+
+Two manual public `ubuntu-latest` runs compared the two `rustllm-bench` binaries directly on the same
+host, pinned 1.5B model (`986,048,768` bytes, SHA-256 `1adf0b...f3370`), **512 prompt tokens / 64
+measured decode tokens** (`-n 65 --repeat 1`), 4 threads, ctx 2048, F16 KV, auto backend, 6 pairs in
+alternating order (`f125eaf` first on even pairs, `4d93be7` first on odd pairs). Both runs landed on
+AMD EPYC 7763 (AVX2/BMI2 only; no AVX-512F/BW/VNNI or AMX flags).
+
+Binaries (same hashes in both runs): `f125eaf` rustllm **958,424 B**, rustllm-bench **867,536 B**;
+`4d93be7` rustllm **959,208 B**, rustllm-bench **868,336 B**. Delta below is `4d93be7 - f125eaf`
+(median within-pair difference; exact 95% sign interval), computed from `summary.json` / per-pair
+JSON with `bench/paired_stats.py`.
+
+| Run / files | CPU | Prefill f125eaf / 4d93be7; paired Δ [95% CI], wins | Decode f125eaf / 4d93be7; paired Δ [95% CI], wins | Peak RSS medians (f125eaf / 4d93be7) |
+|---|---|---|---|---|
+| [52526411386](f125eaf_vs_4d93be7_52526411386_1.5B_512p64d_samehost/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52526411386)) | AMD EPYC 7763; AVX2-only | 53.794 / 61.387; **+7.561** [+2.104, +10.718], 6/6 | 23.916 / 26.963; **+3.048** [+1.950, +7.736], 6/6 | 1911.20 / 1911.16 MiB |
+| [52527834136](f125eaf_vs_4d93be7_52527834136_1.5B_512p64d_samehost/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52527834136)) | AMD EPYC 7763; AVX2-only | 53.576 / 60.467; **+6.888** [+3.239, +7.483], 6/6 | 22.597 / 25.879; **+3.419** [+0.927, +8.597], 6/6 | 1911.20 / 1911.20 MiB |
+
+- Token validation: both binaries tokenized the prompt to **512/512 tokens** with identical IDs in
+  both runs (`tokenizer-match.json`).
+- Exact auto-logit validation: both binaries produced 151,936 logits with **byte-identical** files
+  (SHA-256 `04781b...ee6a`), max abs diff `0.0`, top token 856 both, in both runs (`logit-match.json`).
+- Archived per-run evidence: `summary.json`, `binary-sizes.json`, `metadata.json`, `hardware.txt`,
+  `tokenizer-match.json`, `logit-match.json`, and all 12 raw `pair-*.json` invocations. No llama.cpp
+  comparison is involved in this A/B section.
+
 ## Caveats
+
+- **Same-host A/B is not the llama.cpp table above:** it compares two rustllm revisions directly on
+  one host and has no llama.cpp numbers. Both A/B runs were AVX2-only EPYC 7763; the `4d93be7`
+  llama.cpp run above was VNNI non-AMX EPYC 9V45, and the earlier `f125eaf` llama.cpp runs landed on
+  several other CPUs. Do not merge or compare deltas across these comparison types/CPU classes.
 
 - **512 timing vs 128 parity:** paired timing in the 512p/64d runs measures the full 512-token
   prompt and 64 decode passes, while the scalar/logit/greedy parity gate uses the capped 128-token
@@ -178,10 +239,11 @@ each run; do not draw conclusions across CPUs.
   differ even within one CPU name. This directory is not all the same model size, workload or
   revision: seven `ff5083b` short runs use 21 prompt / 16 decode tokens (six 1.5B plus one 7B),
   `ac34676` adds a 1.5B 128p/64d success and a 1.5B 512p/64d failure, `bc7c4a7` adds a 1.5B
-  512p/64d success plus a 1.5B 512p/64d failed diagnostic replay, and `f125eaf` adds three 1.5B
+  512p/64d success plus a 1.5B 512p/64d failed diagnostic replay, `f125eaf` adds three 1.5B
   successes at 21/16, 128/64 and 512/64 on three different CPU classes (two AVX2-only, one
-  AVX-512 VNNI non-AMX). Compare paired samples only within a row/run and hardware class; do not
-  draw cross-CPU conclusions.
+  AVX-512 VNNI non-AMX), and `4d93be7` adds one 512p/64d rustllm-vs-llama.cpp run plus the two
+  same-host rustllm-vs-rustllm A/B runs. Compare paired samples only within a row/run and hardware
+  class; do not draw cross-CPU conclusions.
 - `n=6` sign intervals are very wide (as shown) and are descriptive, not proof of significance.
 - rustllm peak RSS is process VmHWM; llama.cpp RSS is per-invocation `ru_maxrss` (prefill/decode separate
   processes), and warmup/repacking/page-fault scopes differ.

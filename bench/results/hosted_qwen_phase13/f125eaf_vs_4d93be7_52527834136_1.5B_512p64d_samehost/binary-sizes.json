@@ -1,0 +1,14 @@
+{
+  "f125eaf": {
+    "rustllm_bench_bytes": 867536,
+    "rustllm_bench_sha256": "f2f3571c96f0aa462f44310973123ddcf327ae9876cbcce2c6ab59f9fbcda171",
+    "rustllm_cli_bytes": 958424,
+    "rustllm_cli_sha256": "a1cb1028821b2e55ed1b1cbe2412262c865224e9e50dce0cf4eba907533bb8c7"
+  },
+  "4d93be7": {
+    "rustllm_bench_bytes": 868336,
+    "rustllm_bench_sha256": "c6aea85bdb2d7039310bba40468759728959104202d6895406ca543fa076c29d",
+    "rustllm_cli_bytes": 959208,
+    "rustllm_cli_sha256": "ff53f46f7753818bddb95bfbf4b8c4118fb7436ee366dc595ecdce0a000d53d0"
+  }
+}
