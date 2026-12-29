@@ -58,34 +58,251 @@ impl Default for EngineConfig {
 /// efficiency cores adds synchronization overhead without throughput. When
 /// capacity information is unavailable we fall back to a conservative core
 /// count heuristic. The CLI/benchmark flags can always override this.
-pub fn default_threads() -> usize {
-    if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
-        let mut caps: Vec<usize> = Vec::new();
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            if !name.starts_with("cpu") || !name[3..].chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            if let Ok(s) = std::fs::read_to_string(e.path().join("cpu_capacity")) {
-                if let Ok(v) = s.trim().parse::<usize>() {
-                    caps.push(v);
-                }
-            }
-        }
-        if !caps.is_empty() {
-            let max = *caps.iter().max().unwrap();
-            let big = caps.iter().filter(|&&c| c == max).count();
-            return big.clamp(1, 4);
-        }
-    }
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+fn thread_count_heuristic(cores: usize) -> usize {
     match cores {
         0 | 1 => 1,
         2..=4 => cores - 1,
         _ => 6.min(cores - 1),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sysfs_big_core_count() -> Option<usize> {
+    use std::ffi::CStr;
+    // Use the C directory API directly: libc is already a core dependency and
+    // this avoids linking std's generic read_dir/DirEntry/PathBuf iterator just
+    // for one Linux sysfs scan.
+    let dir = unsafe { libc::opendir(c"/sys/devices/system/cpu".as_ptr()) };
+    if dir.is_null() {
+        return None;
+    }
+    let mut caps: Vec<usize> = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dir) };
+        if ent.is_null() {
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let Ok(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix("cpu") else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = format!("/sys/devices/system/cpu/{name}/cpu_capacity");
+        if let Ok(s) = std::fs::read_to_string(path) {
+            if let Ok(v) = s.trim().parse::<usize>() {
+                caps.push(v);
+            }
+        }
+    }
+    unsafe { libc::closedir(dir) };
+    if caps.is_empty() {
+        return None;
+    }
+    let max = *caps.iter().max().unwrap();
+    let big = caps.iter().filter(|&&c| c == max).count();
+    Some(big.clamp(1, 4))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn cgroup_quota_v1_at(mount: &str, group: &str) -> Option<usize> {
+    let mut path = if group.is_empty() {
+        mount.to_string()
+    } else {
+        format!("{mount}/{group}")
+    };
+    if std::fs::metadata(&path).is_err() {
+        return None;
+    }
+    let mut quota = usize::MAX;
+    loop {
+        let limit = std::fs::read_to_string(format!("{path}/cpu.cfs_quota_us"))
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let period = std::fs::read_to_string(format!("{path}/cpu.cfs_period_us"))
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        if let (Some(limit), Some(period)) = (limit, period) {
+            if period > 0 {
+                quota = quota.min(limit / period);
+            }
+        }
+        if path == mount {
+            break;
+        }
+        let Some(idx) = path.rfind('/') else { break };
+        if idx < mount.len() {
+            break;
+        }
+        path.truncate(idx);
+    }
+    Some(quota)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn cgroup_cpu_quota() -> usize {
+    let Ok(text) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return usize::MAX;
+    };
+    let mut v1: Option<&str> = None;
+    let mut v2: Option<&str> = None;
+    for line in text.lines() {
+        let mut fields = line.splitn(3, ':');
+        if fields.next().is_none() {
+            continue;
+        }
+        let Some(controllers) = fields.next() else { continue };
+        let Some(path) = fields.next() else { continue };
+        let path = path.strip_prefix('/').unwrap_or(path);
+        if controllers.is_empty() {
+            if v2.is_none() {
+                v2 = Some(path);
+            }
+        } else if controllers.split(',').any(|c| c == "cpu") {
+            v1 = Some(path);
+        }
+    }
+    if let Some(group) = v1 {
+        for mount in ["/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"] {
+            if let Some(q) = cgroup_quota_v1_at(mount, group) {
+                return q;
+            }
+        }
+        let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+            return usize::MAX;
+        };
+        for line in mountinfo.lines() {
+            let mut items = line.split(' ');
+            let Some(root) = items.nth(3) else { continue };
+            let Some(mount) = items.next() else { continue };
+            let Some(super_opts) = items.next_back() else { continue };
+            let Some(fs_type) = items.nth_back(1) else { continue };
+            if fs_type != "cgroup" || !super_opts.split(',').any(|o| o == "cpu") {
+                continue;
+            }
+            let Some(sub) = root.strip_prefix('/') else { continue };
+            let Some(trimmed) = group.strip_prefix(sub) else { continue };
+            return cgroup_quota_v1_at(mount, trimmed).unwrap_or(usize::MAX);
+        }
+        return usize::MAX;
+    }
+    let Some(group) = v2 else {
+        return usize::MAX;
+    };
+    let mut path = if group.is_empty() {
+        "/sys/fs/cgroup".to_string()
+    } else {
+        format!("/sys/fs/cgroup/{group}")
+    };
+    if std::fs::metadata(format!("{path}/cgroup.controllers")).is_err() {
+        return usize::MAX;
+    }
+    let mut quota = usize::MAX;
+    loop {
+        if let Ok(s) = std::fs::read_to_string(format!("{path}/cpu.max")) {
+            if let Some(line) = s.lines().next() {
+                let mut parts = line.split(' ');
+                if let (Some(limit), Some(period)) = (parts.next(), parts.next()) {
+                    if let (Ok(limit), Ok(period)) =
+                        (limit.parse::<usize>(), period.parse::<usize>())
+                    {
+                        if period > 0 {
+                            quota = quota.min(limit / period);
+                        }
+                    }
+                }
+            }
+        }
+        if path == "/sys/fs/cgroup" {
+            break;
+        }
+        let Some(idx) = path.rfind('/') else { break };
+        if idx < "/sys/fs/cgroup".len() {
+            break;
+        }
+        path.truncate(idx);
+    }
+    quota
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn available_parallelism_linux() -> usize {
+    let quota = cgroup_cpu_quota().max(1);
+    let mut count = 0usize;
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+            count = libc::CPU_COUNT(&set) as usize;
+        }
+        if count == 0 {
+            let cpus = libc::sysconf(libc::_SC_NPROCESSORS_ONLN);
+            if cpus > 0 {
+                count = cpus as usize;
+            }
+        }
+    }
+    if count == 0 { 1 } else { count.min(quota) }
+}
+
+pub fn default_threads() -> usize {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if let Some(big) = sysfs_big_core_count() {
+            return big;
+        }
+        thread_count_heuristic(available_parallelism_linux())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+            let mut caps: Vec<usize> = Vec::new();
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if !name.starts_with("cpu") || !name[3..].chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(s) = std::fs::read_to_string(e.path().join("cpu_capacity")) {
+                    if let Ok(v) = s.trim().parse::<usize>() {
+                        caps.push(v);
+                    }
+                }
+            }
+            if !caps.is_empty() {
+                let max = *caps.iter().max().unwrap();
+                let big = caps.iter().filter(|&&c| c == max).count();
+                return big.clamp(1, 4);
+            }
+        }
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        thread_count_heuristic(cores)
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod default_threads_tests {
+    use super::*;
+
+    #[test]
+    fn linux_parallelism_matches_std_affinity_and_cgroup_quota() {
+        let std_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        assert_eq!(available_parallelism_linux(), std_count);
+    }
+
+    #[test]
+    fn thread_count_heuristic_preserves_legacy_mapping() {
+        assert_eq!(thread_count_heuristic(0), 1);
+        assert_eq!(thread_count_heuristic(1), 1);
+        assert_eq!(thread_count_heuristic(2), 1);
+        assert_eq!(thread_count_heuristic(4), 3);
+        assert_eq!(thread_count_heuristic(8), 6);
+        assert_eq!(thread_count_heuristic(64), 6);
     }
 }
 
