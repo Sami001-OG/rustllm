@@ -307,10 +307,6 @@ impl Backend for CpuBackend {
             let scores_per_head = scores.len() / cfg.n_head.max(1);
             debug_assert!(scores_per_head >= max_tokens);
             let q_ref: &[f32] = q;
-            let out_base = out.as_mut_ptr() as usize;
-            let scores_base = scores.as_mut_ptr() as usize;
-            let k_base = attn_k.as_ptr() as usize;
-            let v_base = attn_v.as_ptr() as usize;
             let threads = self.ctx.threads();
             let mut h0 = 0usize;
             while h0 < n_kv {
@@ -326,23 +322,19 @@ impl Backend for CpuBackend {
                         &mut attn_v[base..base + total_len * hd],
                     )?;
                 }
+                // Borrow the materialized head slices only after the mutable
+                // dequantization above has completed.
+                let k_used = &attn_k[..hcnt * head_stride];
+                let v_used = &attn_v[..hcnt * head_stride];
+                let out_base = out.as_mut_ptr() as usize;
+                let scores_base = scores.as_mut_ptr() as usize;
                 let tasks = hcnt * group;
                 self.ctx.parallel_for_limited(tasks, threads, |_, task| {
                     let slot = task / group;
                     let g = task % group;
                     let qh = (h0 + slot) * group + g;
-                    let k_ref = unsafe {
-                        core::slice::from_raw_parts(
-                            (k_base as *const f32).add(slot * head_stride),
-                            total_len * hd,
-                        )
-                    };
-                    let v_ref = unsafe {
-                        core::slice::from_raw_parts(
-                            (v_base as *const f32).add(slot * head_stride),
-                            total_len * hd,
-                        )
-                    };
+                    let k_ref = &k_used[slot * head_stride..slot * head_stride + total_len * hd];
+                    let v_ref = &v_used[slot * head_stride..slot * head_stride + total_len * hd];
                     for t in 0..n_tokens {
                         let valid = start_pos + t + 1;
                         let q_off = t * qd + qh * hd;
