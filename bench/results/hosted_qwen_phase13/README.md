@@ -14,8 +14,9 @@ Public `ubuntu-latest` runners, 4 threads, F16 KV, context 2048, 6 paired repeti
 Both engines use revision-pinned Qwen2.5 Instruct Q4_K_M GGUF files (model SHA-256 checked by the workflow):
 1.5B = `986,048,768` bytes (`1adf0b...f3370`); 7B = `4,683,074,240` bytes (`65b8fc...21423`).
 Runs through `bc7c4a7` in this directory used a **958,360-byte** x86_64 CPU binary (`<960,000`); the
-three `f125eaf` llama.cpp runs used **958,424 bytes**, and the `4d93be7` llama.cpp run used
-**959,208 bytes**. The same-host A/B compared `rustllm-bench` binaries of **867,536 bytes**
+`f125eaf` and `650aff7` llama.cpp runs used **958,424 bytes**, the `4d93be7` llama.cpp run used
+**959,208 bytes**, and the three `7991882` runs used **959,224 bytes**; the three `9af37fa` runs used
+**954,000 bytes**. The same-host A/B compared `rustllm-bench` binaries of **867,536 bytes**
 (`f125eaf`) and **868,336 bytes** (`4d93be7`). llama.cpp revision:
 `fd36a77cf9f29abaabf0ab43dbd0667110077e15`.
 
@@ -178,6 +179,63 @@ each run; do not draw conclusions across CPUs.
   ` 11, 13,` (21), ` The optimized results are the best results for` (128), and ` x86_64: ` (512).
   Decode counts were 16/64/64 measured (17/65/65 generated) with no EOS truncation.
 
+## Revision `650aff7` (isolated full-prompt check, pre-AMX-fix)
+
+Workflow-only branch on `f125eaf` that compared the **full 512-token prompt** against scalar instead
+of the capped 128-token parity prefix. Two manual 1.5B runs at 512p/64d, 4 threads, ctx 2048, 6
+repeats, **958,424-byte** binary; both succeeded. Logits and greedy parity are on all 512 tokens
+(`parity_prompt_tokens=512`); tokenizer IDs matched `512/512` in both runs.
+
+| Run / files | CPU / actual flags (`hardware.txt`) | VmHWM / llama pair-max RSS (MiB) | Prefill rustllm / llama.cpp; paired Δ [95% CI], wins | Decode rustllm / llama.cpp; paired Δ [95% CI], wins |
+|---|---|---:|---|---|
+| [52523461339](650aff7_52523461339_1.5B_512p64d/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52523461339)) | AMD EPYC 7763; **AVX2 only** (no AVX-512/VNNI/AMX flags) | 1911.20 / 1684.52 | 53.63 / 73.30; **-19.67** [-22.71, -19.26], 0/6 | 23.44 / 28.20; **-4.98** [-5.70, -3.36], 0/6 |
+| [52527177279](650aff7_52527177279_1.5B_512p64d/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52527177279)) | Intel Xeon 6975P-C; **AMX** (`amx_tile`, `amx_int8`, `amx_bf16`) + `avx512_vnni` flags | 3265.79 / 2037.59 | 166.91 / 265.93; **-98.62** [-101.29, -96.16], 0/6 | 26.41 / 20.30; **+6.11** [+5.75, +6.35], 6/6 |
+
+- Parity details: EPYC 7763 logits cosine `1.0`, max_abs `0.0`, top token 856 both; Xeon 6975P-C
+  AMX-flagged run logits cosine `0.9984447292951328`, max_abs `0.823936939239502`, top token 856 both.
+  Auto/scalar greedy parity outputs matched byte-for-byte in both runs (` x86_64: `, same as full
+  512-prompt CLI smoke); the pre-AMX-fix AMX run was not logit-exact.
+
+## Revision `7991882` (full-prompt parity default)
+
+Three manual 1.5B runs at 512p/64d, 4 threads, ctx 2048, 6 repeats, **959,224-byte** binary; all
+succeeded. This revision makes full **512-token** parity the default through 512 tokens (the
+2048-token option retains an explicit 128-token parity prefix). All three landed on non-AMX AMD hosts;
+no AMX-flagged run is included in this set. Logits and greedy parity use all 512 tokens
+(`parity_prompt_tokens=512`); tokenizer IDs matched `512/512` in all three.
+
+| Run / files | CPU / actual flags (`hardware.txt`) | VmHWM / llama pair-max RSS (MiB) | Prefill rustllm / llama.cpp; paired Δ [95% CI], wins | Decode rustllm / llama.cpp; paired Δ [95% CI], wins |
+|---|---|---:|---|---|
+| [52536038352](7991882_52536038352_1.5B_512p64d/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52536038352)) | AMD EPYC 7763; **AVX2 only** (no AVX-512/VNNI/AMX flags) | 1911.23 / 1684.50 | 60.80 / 73.59; **-12.70** [-13.14, -11.98], 0/6 | 27.83 / 29.39; **-1.55** [-2.81, +9.95], 1/6 |
+| [52539763756](7991882_52539763756_1.5B_512p64d/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52539763756)) | AMD EPYC 9V45; AVX2 + AVX-512F/BW/VNNI/bf16, no `amx_*` flags | 1911.00 / 1684.52 | 197.59 / 234.99; **-37.33** [-40.23, -29.25], 0/6 | 37.62 / 37.04; **+0.21** [-1.94, +4.52], 4/6 |
+| [52542127693](7991882_52542127693_1.5B_512p64d/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52542127693)) | AMD EPYC 9V74; AVX2 + AVX-512F/BW/VNNI/bf16, no `amx_*` flags | 1911.01 / 1684.61 | 136.29 / 122.30; **+14.48** [+11.88, +15.66], 6/6 | 29.92 / 31.43; **-1.65** [-2.99, -0.82], 0/6 |
+
+- Parity details: all three runs had exact logits (cosine `1.0`, max_abs `0.0`, top token 856 both)
+  and byte-identical auto/scalar greedy texts ` x86_64: ` on the full 512-token prompt; full-prompt
+  scalar prefill completed in 227.6s (7763), 139.7s (9V45), and 177.7s (9V74), within the workflow
+  timeout.
+
+## Revision `9af37fa` (latest)
+
+Three manual 1.5B runs at **21/16, 128/64 and 512/64** prompt/decode tokens succeeded on public
+`ubuntu-latest` runners (4 threads, ctx 2048, 6 repeats), using the 1.5B Q4_K_M model
+(986,048,768 bytes) and a **954,000-byte** x86_64 CPU binary. Full selected-prompt tokenizer parity
+matched `21/21`, `128/128`, `512/512`; scalar/logit/greedy parity used the full selected prompt in
+all three runs (`parity_prompt_tokens = 21, 128, 512`), including the full 512-token prompt.
+
+| Run / files | Prompt / decode | CPU / actual flags (`hardware.txt`) | VmHWM / llama pair-max RSS (MiB) | Prefill rustllm / llama.cpp; paired Δ [95% CI], wins | Decode rustllm / llama.cpp; paired Δ [95% CI], wins |
+|---|---:|---|---:|---|---|
+| [52545251708](9af37fa_52545251708_1.5B_21p16d/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52545251708)) | 21 / 16 | AMD EPYC 7763; **AVX2 only** (no AVX-512/VNNI/AMX flags) | 1899.13 / 1609.86 | 58.07 / 60.08; **-2.89** [-3.32, +28.07], 1/6 | 32.12 / 34.17; **-1.49** [-3.01, +0.11], 1/6 |
+| [52545258119](9af37fa_52545258119_1.5B_128p64d/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52545258119)) | 128 / 64 | AMD EPYC 7763; **AVX2 only** (no AVX-512/VNNI/AMX flags) | 1900.00 / 1622.83 | 65.82 / 74.20; **-8.08** [-23.77, -7.58], 0/6 | 28.80 / 31.26; **-2.32** [-11.23, -0.32], 0/6 |
+| [52545264248](9af37fa_52545264248_1.5B_512p64d/) ([run](https://github.com/Sami001-OG/rustllm/actions/runs/52545264248)) | 512 / 64 | AMD EPYC 9V74; AVX2 + AVX-512F/BW/VNNI/bf16, no `amx_*` flags | 1911.01 / 1684.47 | 140.78 / 121.59; **+18.99** [+16.49, +22.93], 6/6 | 28.39 / 29.73; **-1.21** [-2.31, -0.20], 0/6 |
+
+- Parity details: exact logits in all three runs (cosine `1.0`, max_abs `0.0`; top token 220 for 21,
+  576 for 128, 856 for 512); auto/scalar greedy parity text byte-identical: 21 ` 11, 13,`; 128
+  ` The optimized results are the best results for`; 512 ` x86_64: ` (also CLI smoke on full prompt).
+- Decode counts were 16/64/64 measured (17/65/65 generated), no EOS truncation. On 512p/64d EPYC
+  9V74 rustllm won prefill (6/6) but lost decode (0/6); on AVX2-only EPYC 7763 it lost median
+  prefill and decode at both 21/16 and 128/64.
+
 ## Revision `4d93be7` (rustllm vs llama.cpp)
 
 One manual 1.5B 512-token prompt / 64-decode-token run on public `ubuntu-latest` with the pinned
@@ -229,25 +287,31 @@ JSON with `bench/paired_stats.py`.
   llama.cpp run above was VNNI non-AMX EPYC 9V45, and the earlier `f125eaf` llama.cpp runs landed on
   several other CPUs. Do not merge or compare deltas across these comparison types/CPU classes.
 
-- **512 timing vs 128 parity:** paired timing in the 512p/64d runs measures the full 512-token
-  prompt and 64 decode passes, while the scalar/logit/greedy parity gate uses the capped 128-token
-  prefix (`parity_prompt_tokens: 128`) and 8 greedy decode tokens. The 128p/64d runs match their
-  timing and parity prompt at 128 tokens, and the 21p/16d run matches at 21 tokens. CLI smoke runs
-  the full selected prompt with `-n 8`. Do not conflate 512-token timing with the 128-token parity
-  workload.
+- **512 timing vs parity scope:** paired timing in the 512p/64d runs measures the full 512-token
+  prompt and 64 decode passes. `650aff7` (isolated branch), `7991882` (mainline default) and `9af37fa`
+  (latest) run the scalar/logit/greedy parity gate on all **512 tokens** (`parity_prompt_tokens:
+  512`); the earlier 512p runs (`ac34676`, `bc7c4a7`, `f125eaf`, `4d93be7`) used the capped
+  **128-token** parity prefix (`parity_prompt_tokens: 128`) and 8 greedy decode tokens. The 128p/64d
+  runs match their timing and parity prompt at 128 tokens, and the 21p/16d runs match at 21 tokens.
+  CLI smoke runs the full selected prompt with `-n 8`. Do not conflate 512-token timing with the
+  128-token parity workload.
 - Shared, heterogeneous public runners; CPU model/flags vary between runs and AMX exposure can
   differ even within one CPU name. This directory is not all the same model size, workload or
   revision: seven `ff5083b` short runs use 21 prompt / 16 decode tokens (six 1.5B plus one 7B),
   `ac34676` adds a 1.5B 128p/64d success and a 1.5B 512p/64d failure, `bc7c4a7` adds a 1.5B
   512p/64d success plus a 1.5B 512p/64d failed diagnostic replay, `f125eaf` adds three 1.5B
   successes at 21/16, 128/64 and 512/64 on three different CPU classes (two AVX2-only, one
-  AVX-512 VNNI non-AMX), and `4d93be7` adds one 512p/64d rustllm-vs-llama.cpp run plus the two
-  same-host rustllm-vs-rustllm A/B runs. Compare paired samples only within a row/run and hardware
-  class; do not draw cross-CPU conclusions.
+  AVX-512 VNNI non-AMX), `650aff7` adds two full-prompt 512p/64d runs (one AVX2-only, one AMX-flagged
+  pre-AMX-fix), `4d93be7` adds one 512p/64d rustllm-vs-llama.cpp run plus the two same-host
+  rustllm-vs-rustllm A/B runs, `7991882` adds three full-prompt 512p/64d runs on non-AMX AMD
+  hosts, and `9af37fa` adds three 1.5B runs at 21/16, 128/64 and 512/64 (two AVX2-only EPYC 7763
+  runs and one non-AMX VNNI EPYC 9V74 run). Compare paired samples only within a row/run and
+  hardware class; do not draw cross-CPU conclusions.
 - `n=6` sign intervals are very wide (as shown) and are descriptive, not proof of significance.
 - rustllm peak RSS is process VmHWM; llama.cpp RSS is per-invocation `ru_maxrss` (prefill/decode separate
   processes), and warmup/repacking/page-fault scopes differ.
-- The 512p parity gates (`ac34676`, `bc7c4a7` and `f125eaf`) use a 128-token capped parity prompt
-  per workflow metadata; strict gate failures are preserved as evidence and were not retried or
-  hidden. The `bc7c4a7` failure was reproduced by the diagnostic-only incremental replay, not by
-  weakening gates.
+- The earlier 512p parity gates (`ac34676`, `bc7c4a7`, `f125eaf`, `4d93be7`) use a 128-token capped
+  parity prompt per workflow metadata; `650aff7`, `7991882` and `9af37fa` verify the full 512-token
+  prompt. Strict gate failures are preserved as evidence and were not retried or hidden. The
+  `bc7c4a7` failure was reproduced by the diagnostic-only incremental replay, not by weakening
+  gates.
