@@ -106,8 +106,10 @@ jobs:
           rustc --version | tee logs/rustc-version.txt
           cargo --version | tee logs/cargo-version.txt
           cargo build --release --locked --bin rustllm --bin rustllm-bench 2>&1 | tee logs/build-rustllm.log
+          cargo build --release --locked -p rustllm-cli --example parity_diag 2>&1 | tee logs/build-parity-diag.log
           test -x target/release/rustllm
           test -x target/release/rustllm-bench
+          test -x target/release/examples/parity_diag
           stat -c%s target/release/rustllm | tee logs/cpu-binary-bytes.txt
           test "$(cat logs/cpu-binary-bytes.txt)" -lt 1000000
 
@@ -189,46 +191,6 @@ jobs:
           grep -q "ctx=${CTX_SIZE}" logs/cli-smoke.log
           grep -q 'generated 8 ' logs/cli-smoke.log
 
-      - name: Compare real-model logits and greedy text with scalar CPU
-        shell: bash
-        env:
-          THREADS: ${{ inputs.threads }}
-        run: |
-          set -euo pipefail
-          args=(-m models/test.gguf --prompt-file "$PARITY_PROMPT_FILE" -t "$THREADS" -c "$CTX_SIZE" --kv-cache f16)
-          for backend in auto scalar; do
-            ./target/release/rustllm logits "${args[@]}" --backend "$backend" -o "$RUNNER_TEMP/$backend.bin"
-          done
-          python3 - <<'PY' | tee logs/logit-parity.json
-          import json, math, os, struct
-          from pathlib import Path
-          def load(name):
-              data = (Path(os.environ["RUNNER_TEMP"]) / (name + ".bin")).read_bytes()
-              return [v for v, in struct.iter_unpack("<f", data)]
-          x, y = load("auto"), load("scalar")
-          assert len(x) == len(y) > 0 and all(map(math.isfinite, x + y))
-          def dot(a, b):
-              return math.fsum(u*v for u, v in zip(a, b))
-          cosine = dot(x, y) / math.sqrt(dot(x, x) * dot(y, y))
-          print(json.dumps(dict(logits=len(x), cosine=cosine,
-                                max_abs=max(abs(a-b) for a, b in zip(x, y)),
-                                auto_top=x.index(max(x)), scalar_top=y.index(max(y)),
-                                parity_prompt_tokens=int(os.environ.get("PARITY_PROMPT_TOKENS", "0")))))
-          assert cosine >= 0.99 and x.index(max(x)) == y.index(max(y))
-          PY
-          ./target/release/rustllm run "${args[@]}" --backend auto -n 8 --temp 0 --stats \
-            > logs/parity-auto-text.txt 2> logs/parity-auto-smoke.log
-          grep -q "prompt_tokens=${PARITY_PROMPT_TOKENS} |" logs/parity-auto-smoke.log
-          grep -q 'generated 8 ' logs/parity-auto-smoke.log
-          ./target/release/rustllm run "${args[@]}" --backend scalar -n 8 --temp 0 --stats \
-            > logs/scalar-text.txt 2> logs/scalar-smoke.log
-          grep -q "prompt_tokens=${PARITY_PROMPT_TOKENS} |" logs/scalar-smoke.log
-          grep -q 'generated 8 ' logs/scalar-smoke.log
-          cmp logs/parity-auto-text.txt logs/scalar-text.txt
-          if [ "$PARITY_PROMPT_TOKENS" = "$PROMPT_TOKENS" ]; then
-            cmp logs/cli-text.txt logs/parity-auto-text.txt
-          fi
-
       - name: Compare tokenizer IDs with llama-tokenize
         shell: bash
         run: |
@@ -268,6 +230,61 @@ jobs:
           if len(ours) != expected or len(theirs) != expected or not result["match"]:
               raise SystemExit("Tokenizer parity or verified prompt length failed; see logs/tokenizer.json")
           PY
+
+      - name: Compare real-model logits and greedy text with scalar CPU
+        shell: bash
+        env:
+          THREADS: ${{ inputs.threads }}
+        run: |
+          set -euo pipefail
+          args=(-m models/test.gguf --prompt-file "$PARITY_PROMPT_FILE" -t "$THREADS" -c "$CTX_SIZE" --kv-cache f16)
+          for backend in auto scalar; do
+            ./target/release/rustllm logits "${args[@]}" --backend "$backend" -o "$RUNNER_TEMP/$backend.bin"
+          done
+          python3 - <<'PY' | tee logs/logit-parity.json
+          import json, math, os, struct
+          from pathlib import Path
+          def load(name):
+              data = (Path(os.environ["RUNNER_TEMP"]) / (name + ".bin")).read_bytes()
+              return [v for v, in struct.iter_unpack("<f", data)]
+          x, y = load("auto"), load("scalar")
+          assert len(x) == len(y) > 0 and all(map(math.isfinite, x + y))
+          def dot(a, b):
+              return math.fsum(u*v for u, v in zip(a, b))
+          cosine = dot(x, y) / math.sqrt(dot(x, x) * dot(y, y))
+          print(json.dumps(dict(logits=len(x), cosine=cosine,
+                                max_abs=max(abs(a-b) for a, b in zip(x, y)),
+                                auto_top=x.index(max(x)), scalar_top=y.index(max(y)),
+                                parity_prompt_tokens=int(os.environ.get("PARITY_PROMPT_TOKENS", "0")))))
+          assert cosine >= 0.99 and x.index(max(x)) == y.index(max(y))
+          PY
+          ./target/release/rustllm run "${args[@]}" --backend auto -n 8 --temp 0 --stats \
+            > logs/parity-auto-text.txt 2> logs/parity-auto-smoke.log
+          grep -q "prompt_tokens=${PARITY_PROMPT_TOKENS} |" logs/parity-auto-smoke.log
+          grep -q 'generated 8 ' logs/parity-auto-smoke.log
+          ./target/release/rustllm run "${args[@]}" --backend scalar -n 8 --temp 0 --stats \
+            > logs/scalar-text.txt 2> logs/scalar-smoke.log
+          grep -q "prompt_tokens=${PARITY_PROMPT_TOKENS} |" logs/scalar-smoke.log
+          grep -q 'generated 8 ' logs/scalar-smoke.log
+          if ! cmp -s logs/parity-auto-text.txt logs/scalar-text.txt; then
+            echo "Auto vs scalar greedy text mismatch; running diagnostic-only replay (strict gate remains failed)" >&2
+            python3 bench/diagnose_parity.py \
+              --diag-bin target/release/examples/parity_diag \
+              --model models/test.gguf \
+              --prompt-file "$PARITY_PROMPT_FILE" \
+              --auto-text logs/parity-auto-text.txt \
+              --scalar-text logs/scalar-text.txt \
+              --threads "$THREADS" \
+              --ctx-size "$CTX_SIZE" \
+              --steps 8 \
+              --timeout 1800 \
+              --output logs/parity-mismatch.json \
+              --log logs/parity-mismatch.log || echo "parity mismatch diagnostic failed (strict mismatch failure preserved)" >&2
+            exit 1
+          fi
+          if [ "$PARITY_PROMPT_TOKENS" = "$PROMPT_TOKENS" ]; then
+            cmp logs/cli-text.txt logs/parity-auto-text.txt
+          fi
 
       - name: Run paired CPU matrix
         shell: bash
@@ -466,6 +483,7 @@ jobs:
               if parity_prompt_tokens and parity_prompt_tokens != prompt_tokens
               else ""
           )
+          mismatch_diag = "see `logs/parity-mismatch.log` / `logs/parity-mismatch.json`" if Path("logs/parity-mismatch.json").is_file() else "not triggered"
           lines = [
               "# Large-model CPU comparison",
               "",
@@ -477,6 +495,7 @@ jobs:
               f"- Hardware: {cpu_count} {cpu_line} ({metadata['hardware']['machine']})",
               f"- CPU binary bytes: {metadata['cpu_binary_bytes'] or 'unavailable'}; AVX-512 VNNI K tests passed: {metadata['vnni_k_tested']}",
               f"- Auto vs scalar logits: `{read('logs/logit-parity.json') or 'unavailable'}`",
+              f"- Auto vs scalar greedy mismatch diagnostic: {mismatch_diag}",
               f"- Model: `models/test.gguf` — {model_info.get('bytes', 'missing')} bytes, SHA-256 `{model_info.get('sha256', 'n/a')}`",
               f"- rustllm revision: `{metadata['revisions']['rustllm_commit']}`; {metadata['revisions']['rustc']}",
               f"- llama.cpp revision: `{llama_commit}`; {metadata['revisions']['llama_bench_version'] or 'version see logs/llama-bench-version.txt'}",
