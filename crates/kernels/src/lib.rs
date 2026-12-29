@@ -4751,74 +4751,221 @@ mod tests {
             eprintln!("x86 ops: AVX2 unavailable; skipping accuracy test");
             return;
         }
+        fn same_bits(label: &str, got: &[f32], want: &[f32]) {
+            assert_eq!(got.len(), want.len(), "{label} length");
+            for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "{label}[{i}]: {g:?} ({:#x}) vs {w:?} ({:#x})",
+                    g.to_bits(),
+                    w.to_bits()
+                );
+            }
+        }
         let mut rng = 0x1357_9bdf_2468_ace0u64;
-        let n = 1000usize;
-        let ctx = ComputeContext::new(KernelBackend::Neon, 1).unwrap();
         let scalar = ComputeContext::new(KernelBackend::Scalar, 1).unwrap();
-        // exp accuracy over silu/softmax range
-        let xs: Vec<f32> = (0..4096).map(|i| -(i as f32) * 0.02).collect();
-        let mut max_rel = 0.0f32;
-        if x86::avx512f_bw_available() {
-            for c in xs.chunks_exact(16) {
-                let v = unsafe { x86_ops::exp512(core::arch::x86_64::_mm512_loadu_ps(c.as_ptr())) };
-                let mut got = [0.0f32; 16];
-                unsafe { core::arch::x86_64::_mm512_storeu_ps(got.as_mut_ptr(), v) };
-                for (g, &x) in got.iter().zip(c) {
-                    let e = x.exp();
-                    if e > 1e-30 { max_rel = max_rel.max(((g - e) / e).abs()); }
+        let simd = ComputeContext::new(KernelBackend::Neon, 1).unwrap();
+        let avx512 = x86::avx512f_bw_available();
+        let lens = [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65];
+        for &n in &lens {
+            let a: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng, 1.5)).collect();
+            let b: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng, 1.5)).collect();
+            let want = scalar::dot_f32(&a, &b);
+            assert_eq!(dot_f32(&simd, &a, &b).to_bits(), want.to_bits(), "dot {n}");
+            if avx512 {
+                let g = unsafe { x86_ops::dot_f32_avx2(&a, &b) };
+                assert_eq!(g.to_bits(), want.to_bits(), "dot avx2 {n}");
+            }
+            let mut ds = a.clone();
+            let mut dg = a.clone();
+            vec_add_inplace(&scalar, &mut ds, &b);
+            vec_add_inplace(&simd, &mut dg, &b);
+            same_bits("vec_add", &dg, &ds);
+            if avx512 {
+                let mut da = a.clone();
+                unsafe { x86_ops::vec_add_inplace_avx2(&mut da, &b) };
+                same_bits("vec_add avx2", &da, &ds);
+            }
+            if n > 0 {
+                let w: Vec<f32> = (0..n).map(|_| 0.5 + rand_f32(&mut rng, 0.5).abs()).collect();
+                let mut os = vec![0.0f32; n];
+                let mut og = vec![0.0f32; n];
+                rmsnorm(&scalar, &a, &w, &mut os, 1e-5);
+                rmsnorm(&simd, &a, &w, &mut og, 1e-5);
+                same_bits("rmsnorm", &og, &os);
+                if avx512 {
+                    let mut oa = vec![0.0f32; n];
+                    unsafe { x86_ops::rmsnorm_avx2(&a, &w, &mut oa, 1e-5) };
+                    same_bits("rmsnorm avx2", &oa, &os);
+                }
+                let mut ss: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng, 12.0)).collect();
+                let mut sg = ss.clone();
+                softmax(&scalar, &mut ss);
+                softmax(&simd, &mut sg);
+                same_bits("softmax", &sg, &ss);
+                if avx512 {
+                    let mut av: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng, 12.0)).collect();
+                    let mut a2 = av.clone();
+                    scalar::softmax(&mut a2);
+                    unsafe { x86_ops::softmax_avx2(&mut av) };
+                    same_bits("softmax avx2", &av, &a2);
                 }
             }
-        } else {
-            for c in xs.chunks_exact(8) {
-                let v = unsafe { x86_ops::exp256_bench(c) };
-                for (g, &x) in v.iter().zip(c) {
-                    let e = x.exp();
-                    if e > 1e-30 { max_rel = max_rel.max(((g - e) / e).abs()); }
+            let up: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng, 2.0)).collect();
+            let mut gs = a.clone();
+            let mut gg = a.clone();
+            silu_mul(&scalar, &mut gs, &up);
+            silu_mul(&simd, &mut gg, &up);
+            same_bits("silu_mul", &gg, &gs);
+            if avx512 {
+                let mut ga = a.clone();
+                unsafe { x86_ops::silu_mul_avx2(&mut ga, &up, false) };
+                same_bits("silu_mul avx2", &ga, &gs);
+            }
+        }
+        // Adversarial values around exp/stability and signed-zero/NaN edges.
+        let adv = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            1e38,
+            -1e38,
+            88.0,
+            -88.0,
+            100.0,
+            -100.0,
+            1.0,
+            -1.0,
+            1e-30,
+            -1e-30,
+            f32::from_bits(0x7fa0_1234),
+        ];
+        for start in [0usize, 1, 2, 3] {
+            let gate = &adv[start..];
+            let up: Vec<f32> = (0..gate.len())
+                .map(|i| rand_f32(&mut rng, 1.25) + i as f32 * 0.03)
+                .collect();
+            let mut gs = gate.to_vec();
+            let mut gg = gate.to_vec();
+            silu_mul(&scalar, &mut gs, &up);
+            silu_mul(&simd, &mut gg, &up);
+            same_bits("silu adversarial", &gg, &gs);
+            if avx512 {
+                let mut ga = gate.to_vec();
+                unsafe { x86_ops::silu_mul_avx2(&mut ga, &up, false) };
+                same_bits("silu adversarial avx2", &ga, &gs);
+            }
+            let mut ss = gate.to_vec();
+            let mut sg = gate.to_vec();
+            softmax(&scalar, &mut ss);
+            softmax(&simd, &mut sg);
+            same_bits("softmax adversarial", &sg, &ss);
+            if avx512 {
+                let mut sa = gate.to_vec();
+                unsafe { x86_ops::softmax_avx2(&mut sa) };
+                same_bits("softmax adversarial avx2", &sa, &ss);
+            }
+        }
+        for &dim in &[1usize, 3, 7, 8, 9, 15, 16, 17, 32, 33] {
+            let n_vec = 9usize;
+            let ws: Vec<f32> = (0..n_vec).map(|_| rand_f32(&mut rng, 1.0)).collect();
+            let v: Vec<f32> = (0..n_vec * dim).map(|_| rand_f32(&mut rng, 1.0)).collect();
+            let mut os = vec![0.0f32; dim];
+            let mut og = vec![0.0f32; dim];
+            weighted_sum(&scalar, &ws, &v, &mut os, n_vec, dim);
+            weighted_sum(&simd, &ws, &v, &mut og, n_vec, dim);
+            same_bits("weighted_sum", &og, &os);
+            if avx512 {
+                let mut oa = vec![0.0f32; dim];
+                unsafe { x86_ops::weighted_sum_avx2(&ws, &v, &mut oa, n_vec, dim) };
+                same_bits("weighted_sum avx2", &oa, &os);
+            }
+        }
+        // F16C conversion must match scalar f16_to_f32 for every bit pattern.
+        let all_u16: Vec<u16> = (0..=u16::MAX).collect();
+        let mut f16_ref = vec![0.0f32; all_u16.len()];
+        dequantize_f16(&all_u16, &mut f16_ref);
+        let mut f16_got = vec![0.0f32; all_u16.len()];
+        unsafe { x86_ops::dequantize_f16(&all_u16, &mut f16_got) };
+        same_bits("dequantize_f16", &f16_got, &f16_ref);
+        for &n in &[1usize, 7, 8, 9, 15, 16, 17, 19] {
+            let src = &all_u16[..n];
+            let mut want = vec![0.0f32; n];
+            dequantize_f16(src, &mut want);
+            let mut got = vec![0.0f32; n];
+            unsafe { x86_ops::dequantize_f16(src, &mut got) };
+            same_bits("dequantize_f16 tail", &got, &want);
+        }
+        // RoPE both layouts including partial SIMD tails.
+        for layout in [RopeLayout::Adjacent, RopeLayout::NeoX] {
+            for rope_dim in [12usize, 16, 32] {
+                let hd = 48usize;
+                let n_heads = 2usize;
+                let base: Vec<f32> = (0..n_heads * hd).map(|_| rand_f32(&mut rng, 1.5)).collect();
+                let cos: Vec<f32> = (0..rope_dim / 2).map(|i| (i as f32 * 0.1).cos()).collect();
+                let sin: Vec<f32> = (0..rope_dim / 2).map(|i| (i as f32 * 0.1).sin()).collect();
+                let mut want = base.clone();
+                let mut got = base.clone();
+                rope(&scalar, layout, &mut want, n_heads, hd, rope_dim, &cos, &sin);
+                rope(&simd, layout, &mut got, n_heads, hd, rope_dim, &cos, &sin);
+                same_bits("rope", &got, &want);
+                if avx512 {
+                    let mut g = base.clone();
+                    unsafe { x86_ops::rope_avx2(layout, &mut g, n_heads, hd, rope_dim, &cos, &sin) };
+                    same_bits("rope avx2", &g, &want);
                 }
             }
         }
-        eprintln!("x86_ops exp max_rel={max_rel:e}");
-        assert!(max_rel < 1e-5, "exp rel err {max_rel}");
-        // dot_f32
-        let a: Vec<f32> = (0..128).map(|_| rand_f32(&mut rng, 1.5)).collect();
-        let b: Vec<f32> = (0..128).map(|_| rand_f32(&mut rng, 1.5)).collect();
-        let ds = scalar::dot_f32(&a, &b);
-        let dg = dot_f32(&ctx, &a, &b);
-        eprintln!("x86_ops dot scalar={ds} auto={dg} diff={:e}", dg - ds);
-        assert!((dg - ds).abs() < 1e-3);
-        // silu_mul
-        let gate: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng, 8.0)).collect();
-        let up: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng, 2.0)).collect();
-        let mut gs = gate.clone(); let mut ga = gate.clone();
-        silu_mul(&scalar, &mut gs, &up);
-        silu_mul(&ctx, &mut ga, &up);
-        let err = gs.iter().zip(&ga).map(|(a,b)| (a-b).abs()).fold(0.0f32, f32::max);
-        eprintln!("x86_ops silu max_abs={err:e}");
-        assert!(err < 1e-4);
-        // softmax
-        let mut ss: Vec<f32> = (0..777).map(|_| rand_f32(&mut rng, 12.0)).collect();
-        let mut sa = ss.clone();
-        softmax(&scalar, &mut ss); softmax(&ctx, &mut sa);
-        let err = ss.iter().zip(&sa).map(|(a,b)| (a-b).abs()).fold(0.0f32, f32::max);
-        eprintln!("x86_ops softmax max_abs={err:e}");
-        assert!(err < 1e-5);
-        // rmsnorm
-        let x: Vec<f32> = (0..896).map(|_| rand_f32(&mut rng, 2.0)).collect();
-        let w: Vec<f32> = (0..896).map(|_| 0.5 + rand_f32(&mut rng, 0.5).abs()).collect();
-        let mut os=vec![0.0f32;896]; let mut oa=vec![0.0f32;896];
-        rmsnorm(&scalar,&x,&w,&mut os,1e-5); rmsnorm(&ctx,&x,&w,&mut oa,1e-5);
-        let err=os.iter().zip(&oa).map(|(a,b)|(a-b).abs()).fold(0.0f32,f32::max);
-        eprintln!("x86_ops rmsnorm max_abs={err:e}");
-        assert!(err < 1e-4);
-        // weighted_sum
-        let n_vec=37; let dim=64;
-        let ws: Vec<f32>=(0..n_vec).map(|_| rand_f32(&mut rng,1.0)).collect();
-        let v: Vec<f32>=(0..n_vec*dim).map(|_| rand_f32(&mut rng,1.0)).collect();
-        let mut os=vec![0.0f32;dim]; let mut oa=vec![0.0f32;dim];
-        weighted_sum(&scalar,&ws,&v,&mut os,n_vec,dim); weighted_sum(&ctx,&ws,&v,&mut oa,n_vec,dim);
-        let err=os.iter().zip(&oa).map(|(a,b)|(a-b).abs()).fold(0.0f32,f32::max);
-        eprintln!("x86_ops weighted max_abs={err:e}");
-        assert!(err < 1e-4);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_attention_bitwise_matches_scalar() {
+        if !x86::avx2_fma_available() {
+            return;
+        }
+        fn same_bits(label: &str, got: &[f32], want: &[f32]) {
+            for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "{label}[{i}]: {g:?} vs {w:?}");
+            }
+        }
+        let mut rng = 0x2468_ace0_1357_9bdfu64;
+        let scalar = ComputeContext::new(KernelBackend::Scalar, 1).unwrap();
+        let simd = ComputeContext::new(KernelBackend::Neon, 1).unwrap();
+        let avx512 = x86::avx512f_bw_available();
+        for &hd in &[7usize, 8, 9, 15, 16, 17, 33, 64] {
+            for &len in &[1usize, 2, 5, 8, 17] {
+                let q: Vec<f32> = (0..hd).map(|_| rand_f32(&mut rng, 1.5)).collect();
+                let k: Vec<f32> = (0..len * hd).map(|_| rand_f32(&mut rng, 1.5)).collect();
+                let v: Vec<f32> = (0..len * hd).map(|_| rand_f32(&mut rng, 1.5)).collect();
+                let scale = 0.77f32;
+                let mut s_ref = vec![f32::NAN; len + 2];
+                let mut s_got = s_ref.clone();
+                let mut o_ref = vec![0.0f32; hd];
+                let mut o_got = vec![0.0f32; hd];
+                attention_head(&scalar, &q, &k, &v, len, scale, &mut s_ref, &mut o_ref);
+                attention_head(&simd, &q, &k, &v, len, scale, &mut s_got, &mut o_got);
+                same_bits("attention scores", &s_got[..len], &s_ref[..len]);
+                same_bits("attention out", &o_got, &o_ref);
+                assert_eq!(s_got[len].to_bits(), f32::NAN.to_bits());
+                if avx512 {
+                    let mut s_a = vec![0.0f32; len];
+                    let mut o_a = vec![0.0f32; hd];
+                    unsafe {
+                        x86_ops::attention_head_avx2(
+                            &q, &k, &v, len, scale, &mut s_a, &mut o_a,
+                        );
+                    }
+                    same_bits("attention avx2 scores", &s_a, &s_ref[..len]);
+                    same_bits("attention avx2 out", &o_a, &o_ref);
+                }
+            }
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
