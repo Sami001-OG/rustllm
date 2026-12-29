@@ -1358,7 +1358,10 @@ pub unsafe fn gemv_q6_avx2_compact(data: &[u8], nb: usize, y: &[BlockQ8_K], out:
     let ones = _mm256_set1_epi16(1);
     let zero = _mm256_setzero_si256();
     let fold_idx = fold4_idx();
-    let mut bias_buf = core::mem::MaybeUninit::<[i16; 128 * 16 * 16]>::uninit();
+    #[allow(dead_code)]
+    #[repr(align(32))]
+    struct BiasVec([i16; 16]);
+    let mut bias_buf = core::mem::MaybeUninit::<[BiasVec; 128 * 16]>::uninit();
     let bias_ptr = bias_buf.as_mut_ptr() as *mut i16;
     for (cb, yb) in y.iter().enumerate().take(nb) {
         for s in 0..16usize {

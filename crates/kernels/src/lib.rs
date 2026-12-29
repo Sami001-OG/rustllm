@@ -1807,7 +1807,11 @@ unsafe fn x86_raw_gemm(
                     if let Some(xp) = x86_rows {
                         for t in done..batch {
                             let dst = core::slice::from_raw_parts_mut(out.add(t * out_stride), count);
-                            x86_packed::gemv_q6_avx2(xp, nbk, &y[t * nbk..(t + 1) * nbk], dst);
+                            if x86_packed::q6_uses_compact_layout(nbk * QK_K) {
+                                x86_packed::gemv_q6_avx2_compact(xp, nbk, &y[t * nbk..(t + 1) * nbk], dst);
+                            } else {
+                                x86_packed::gemv_q6_avx2(xp, nbk, &y[t * nbk..(t + 1) * nbk], dst);
+                            }
                         }
                     } else if done < batch {
                         x86::gemm_q6_k_q8_k_avx2(
