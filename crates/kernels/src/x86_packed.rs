@@ -92,7 +92,7 @@ pub fn packed_bytes_x86(ty: TensorType, nrows: usize, ncols: usize) -> Option<us
     match ty {
         TensorType::Q4_K => blocks.checked_mul(core::mem::size_of::<Q4Block>()),
         TensorType::Q6_K => {
-            let size = if q6_uses_compact_vnni256(ncols) {
+            let size = if q6_uses_compact_layout(ncols) {
                 core::mem::size_of::<Q6BlockAmd>()
             } else {
                 core::mem::size_of::<Q6Block>()
@@ -103,9 +103,16 @@ pub fn packed_bytes_x86(ty: TensorType, nrows: usize, ncols: usize) -> Option<us
     }
 }
 
-/// Whether Q6_K tensors of this width use the compact AMD VNNI-256 layout.
-pub fn q6_uses_compact_vnni256(ncols: usize) -> bool {
-    ncols.is_multiple_of(QK_K) && ncols / QK_K <= 128 && crate::x86::prefer_vnni256_q6()
+/// Whether Q6_K tensors of this width use the compact contiguous layout
+/// (AMD VNNI-256 or the AVX2-only fallback path).
+pub fn q6_uses_compact_layout(ncols: usize) -> bool {
+    if !(ncols.is_multiple_of(QK_K) && ncols / QK_K <= 128) {
+        return false;
+    }
+    if crate::x86::prefer_vnni256_q6() {
+        return true;
+    }
+    !crate::raw_k_vnni_available() && crate::x86::avx2_fma_available()
 }
 /// Ask Linux to back large packed weight buffers with transparent huge pages
 /// to cut TLB pressure during long decode sweeps. Best-effort only. Call this
@@ -1307,6 +1314,171 @@ pub unsafe fn gemv_q6_vnni256_compact(data: &[u8], nb: usize, y: &[BlockQ8_K], o
                     let folded = _mm256_add_epi32(
                         total,
                         _mm256_permutevar8x32_epi32(total, swap_idx),
+                    );
+                    let dy = _mm256_set1_ps(yb.d);
+                    let d8 = _mm256_cvtph_ps(_mm_loadu_si128(blk.d.as_ptr().cast::<__m128i>()));
+                    let d = _mm256_shuffle_ps::<$imm>(d8, d8);
+                    let scale = _mm256_mul_ps(d, dy);
+                    $fsum = _mm256_add_ps(
+                        $fsum,
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(folded), scale),
+                    );
+                }};
+            }
+            do_half!(0, 0x50, fsum0);
+            do_half!(32, 0xFA, fsum1);
+        }
+        let v0: [f32; 8] = core::mem::transmute(fsum0);
+        let v1: [f32; 8] = core::mem::transmute(fsum1);
+        let base = g * 8;
+        let valid = (out.len() - base).min(8);
+        for r in 0..valid {
+            *out.get_unchecked_mut(base + r) = if r < 4 { v0[2 * r] } else { v1[2 * (r - 4)] };
+        }
+    }
+}
+
+/// Compact-layout Q6_K decode kernel for AVX2-only hosts (no VNNI).
+/// Uses precomputed signed 16-bit bias vectors so scale application needs no
+/// separate correction pass.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn gemv_q6_avx2_compact(data: &[u8], nb: usize, y: &[BlockQ8_K], out: &mut [f32]) {
+    let groups = out.len().div_ceil(8);
+    if groups == 0 || nb == 0 {
+        return;
+    }
+    if nb > 128 {
+        return;
+    }
+    let blocks: &[Q6BlockAmd] = bytemuck::cast_slice(data);
+    debug_assert!(blocks.len() >= groups * nb && y.len() >= nb);
+    let m4 = _mm256_set1_epi8(0x0f);
+    let m3 = _mm256_set1_epi8(0x03);
+    let c30 = _mm256_set1_epi8(0x30);
+    let ones = _mm256_set1_epi16(1);
+    let zero = _mm256_setzero_si256();
+    let fold_idx = fold4_idx();
+    let mut bias_buf = core::mem::MaybeUninit::<[i16; 128 * 16 * 16]>::uninit();
+    let bias_ptr = bias_buf.as_mut_ptr() as *mut i16;
+    for (cb, yb) in y.iter().enumerate().take(nb) {
+        for s in 0..16usize {
+            let yp = yb.qs.as_ptr().add(s * 16);
+            let mut lane = [0i16; 4];
+            for l in 0..4usize {
+                let sum = *yp.add(2 * l) as i32
+                    + *yp.add(2 * l + 1) as i32
+                    + *yp.add(8 + 2 * l) as i32
+                    + *yp.add(8 + 2 * l + 1) as i32;
+                lane[l] = (32 * sum) as i16;
+            }
+            let dst = bias_ptr.add((cb * 16 + s) * 16);
+            for r in 0..4usize {
+                for l in 0..4usize {
+                    *dst.add(r * 4 + l) = lane[l];
+                }
+            }
+        }
+    }
+    for g in 0..groups {
+        let mut fsum0 = _mm256_setzero_ps();
+        let mut fsum1 = _mm256_setzero_ps();
+        for b in 0..nb {
+            let blk = blocks.get_unchecked(g * nb + b);
+            let yb = y.get_unchecked(b);
+            macro_rules! do_half {
+                ($rowoff:expr, $imm:expr, $fsum:ident) => {{
+                    let rowoff: usize = $rowoff;
+                    let mut total = zero;
+                    for h in 0..2usize {
+                        for jp in 0..2usize {
+                            let mut p0 = zero;
+                            let mut p1 = zero;
+                            let mut p2 = zero;
+                            let mut p3 = zero;
+                            for hh in 0..2usize {
+                                let j = jp * 2 + hh;
+                                let base = (h * 4 + j) * 192 + rowoff;
+                                let qh = _mm256_loadu_si256(
+                                    blk.data.as_ptr().add(base).cast(),
+                                );
+                                let ql0 = _mm256_loadu_si256(
+                                    blk.data.as_ptr().add(base + 64).cast(),
+                                );
+                                let ql1 = _mm256_loadu_si256(
+                                    blk.data.as_ptr().add(base + 128).cast(),
+                                );
+                                let b0 = _mm256_slli_epi16(_mm256_and_si256(qh, m3), 4);
+                                let b2 = _mm256_and_si256(_mm256_slli_epi16(qh, 2), c30);
+                                let b4 = _mm256_and_si256(qh, c30);
+                                let b6 = _mm256_and_si256(_mm256_srli_epi16(qh, 2), c30);
+                                let q1 = _mm256_or_si256(_mm256_and_si256(ql0, m4), b0);
+                                let q3 = _mm256_or_si256(
+                                    _mm256_and_si256(_mm256_srli_epi16(ql0, 4), m4),
+                                    b4,
+                                );
+                                let q2 = _mm256_or_si256(_mm256_and_si256(ql1, m4), b2);
+                                let q4 = _mm256_or_si256(
+                                    _mm256_and_si256(_mm256_srli_epi16(ql1, 4), m4),
+                                    b6,
+                                );
+                                let yp = yb.qs.as_ptr().add(h * 128 + j * 8);
+                                p0 = _mm256_add_epi16(
+                                    p0,
+                                    _mm256_maddubs_epi16(
+                                        q1,
+                                        _mm256_set1_epi64x(yp.cast::<i64>().read_unaligned()),
+                                    ),
+                                );
+                                p1 = _mm256_add_epi16(
+                                    p1,
+                                    _mm256_maddubs_epi16(
+                                        q2,
+                                        _mm256_set1_epi64x(yp.add(32).cast::<i64>().read_unaligned()),
+                                    ),
+                                );
+                                p2 = _mm256_add_epi16(
+                                    p2,
+                                    _mm256_maddubs_epi16(
+                                        q3,
+                                        _mm256_set1_epi64x(yp.add(64).cast::<i64>().read_unaligned()),
+                                    ),
+                                );
+                                p3 = _mm256_add_epi16(
+                                    p3,
+                                    _mm256_maddubs_epi16(
+                                        q4,
+                                        _mm256_set1_epi64x(yp.add(96).cast::<i64>().read_unaligned()),
+                                    ),
+                                );
+                            }
+                            macro_rules! apply {
+                                ($p:expr, $s:expr) => {{
+                                    let s: usize = $s;
+                                    let bias = _mm256_load_si256(
+                                        bias_ptr.add((b * 16 + s) * 16).cast(),
+                                    );
+                                    let corr = _mm256_sub_epi16($p, bias);
+                                    let d = _mm256_madd_epi16(corr, ones);
+                                    let sc = _mm256_shuffle_epi32::<$imm>(
+                                        _mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                                            blk.scales.as_ptr().add(s * 8).cast(),
+                                        )),
+                                    );
+                                    total = _mm256_add_epi32(
+                                        total,
+                                        _mm256_mullo_epi32(d, sc),
+                                    );
+                                }};
+                            }
+                            apply!(p0, h * 8 + jp);
+                            apply!(p1, h * 8 + 2 + jp);
+                            apply!(p2, h * 8 + 4 + jp);
+                            apply!(p3, h * 8 + 6 + jp);
+                        }
+                    }
+                    let folded = _mm256_permutevar8x32_epi32(
+                        _mm256_hadd_epi32(total, total),
+                        fold_idx,
                     );
                     let dy = _mm256_set1_ps(yb.d);
                     let d8 = _mm256_cvtph_ps(_mm_loadu_si128(blk.d.as_ptr().cast::<__m128i>()));

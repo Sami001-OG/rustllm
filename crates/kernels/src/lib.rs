@@ -72,7 +72,7 @@ pub fn pack_tensor_x86(
         match ty {
             TensorType::Q4_K => return x86_packed::pack_q4(data, nrows, ncols).map(Some),
             TensorType::Q6_K => {
-                let packed = if x86_packed::q6_uses_compact_vnni256(ncols) {
+                let packed = if x86_packed::q6_uses_compact_layout(ncols) {
                     x86_packed::pack_q6_amd(data, nrows, ncols)?
                 } else {
                     x86_packed::pack_q6(data, nrows, ncols)?
@@ -2296,7 +2296,7 @@ fn matmul_multi_impl(
             let block_size = match ty {
                 TensorType::Q4_K => core::mem::size_of::<x86_packed::Q4Block>(),
                 TensorType::Q6_K => {
-                    if x86_packed::q6_uses_compact_vnni256(ncols) {
+                    if x86_packed::q6_uses_compact_layout(ncols) {
                         core::mem::size_of::<x86_packed::Q6BlockAmd>()
                     } else {
                         core::mem::size_of::<x86_packed::Q6Block>()
@@ -2385,7 +2385,7 @@ fn matmul_multi_impl(
                 let block_size = match ty {
                     TensorType::Q4_K => core::mem::size_of::<x86_packed::Q4Block>(),
                     TensorType::Q6_K => {
-                    if x86_packed::q6_uses_compact_vnni256(ncols) {
+                    if x86_packed::q6_uses_compact_layout(ncols) {
                         core::mem::size_of::<x86_packed::Q6BlockAmd>()
                     } else {
                         core::mem::size_of::<x86_packed::Q6Block>()
@@ -2423,7 +2423,7 @@ fn matmul_multi_impl(
                                         true
                                     }
                                     TensorType::Q6_K if raw_k_vnni_available() => {
-                                        if x86_packed::q6_uses_compact_vnni256(nbk * QK_K) {
+                                        if x86_packed::q6_uses_compact_layout(nbk * QK_K) {
                                             x86_packed::gemv_q6_vnni256_compact(slice, nbk, y, dst);
                                         } else {
                                             x86_packed::gemv_q6(slice, nbk, y, dst);
@@ -2431,7 +2431,11 @@ fn matmul_multi_impl(
                                         true
                                     }
                                     TensorType::Q6_K if x86::avx2_fma_available() => {
-                                        x86_packed::gemv_q6_avx2(slice, nbk, y, dst);
+                                        if x86_packed::q6_uses_compact_layout(nbk * QK_K) {
+                                            x86_packed::gemv_q6_avx2_compact(slice, nbk, y, dst);
+                                        } else {
+                                            x86_packed::gemv_q6_avx2(slice, nbk, y, dst);
+                                        }
                                         true
                                     }
                                     _ => false,
@@ -4738,6 +4742,13 @@ mod tests {
                 let tc4 = t.elapsed().as_secs_f64() / 3.0;
                 let dca = out.iter().zip(&outa2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                 eprintln!("Q6_K VNNI256AMD STREAM: 1t {:.1} GB/s, 4t {:.1} GB/s, maxdiff {dca:e}", bytes as f64 / tc1 / 1e9, bytes as f64 / tc4 / 1e9);
+                if x86::avx2_fma_available() {
+                    let mut out_avx2 = vec![0.0f32; big_rows];
+                    unsafe { x86_packed::gemv_q6_avx2_compact(&packed_amd, nb, &q8[..nb], &mut out_avx2); }
+                    let davx2 = out.iter().zip(&out_avx2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    eprintln!("Q6_K AVX2COMPACT maxdiff {davx2:e}");
+                    assert!(davx2 < 1e-3, "AVX2 compact maxdiff {davx2:e}");
+                }
                 let mut out5 = vec![0.0f32; big_rows];
                 let t = Instant::now();
                 for _ in 0..3 {
