@@ -7,6 +7,7 @@ use crate::model::{FfnWeights, Model, ModelWeights, MoeWeights};
 use crate::moe;
 use crate::moe_cache::{CacheAccess, MoeCacheStats, MoeHotCache};
 use crate::prefetch::MmapPrefetcher;
+use crate::profile;
 use crate::scratch::{Scratch, MOE_WORKERS};
 use rustllm_kernels::{self as kernels, KernelBackend, MatWeight, QuantScratch, Resolved};
 
@@ -543,6 +544,9 @@ fn forward_chunk<B: Backend>(
 ) -> Result<(), CoreError> {
     let n = tokens.len();
     debug_assert!(n >= 1 && n <= sc.max_batch);
+    let is_prefill = n > 1;
+    let chunk_t = std::time::Instant::now();
+    profile::add_tokens(is_prefill, n);
     let ne = cfg.n_embd;
     let qd = cfg.q_dim;
     let kvd = cfg.kv_dim;
@@ -571,16 +575,19 @@ fn forward_chunk<B: Backend>(
         .row_bytes(ne)
         .ok_or_else(|| CoreError::Config(format!("unsupported token embedding type {}", emb_ty.name())))?;
     let emb_data = w.token_embd.data();
+    let prof_t = std::time::Instant::now();
     for (t, &tok) in tokens.iter().enumerate() {
         let off = tok as usize * emb_row_bytes;
         let row = &emb_data[off..off + emb_row_bytes];
         kernels::dequantize_raw(emb_ty, row, &mut sc.x[t * ne..(t + 1) * ne])
             .map_err(CoreError::Kernel)?;
     }
+    profile::add(profile::S_EMBED, is_prefill, prof_t.elapsed());
 
     // Cache RoPE tables for every token in this chunk once; all layers reuse
     // the same positions.
     let rope_half = sc.rope_inv_freq.len();
+    let prof_t = std::time::Instant::now();
     for t in 0..n {
         let (cos_t, sin_t) = {
             let base = t * rope_half;
@@ -598,12 +605,14 @@ fn forward_chunk<B: Backend>(
             cfg.rope_attn_factor,
         );
     }
+    profile::add(profile::S_ROPE, is_prefill, prof_t.elapsed());
 
     for l in 0..cfg.n_layers {
         backend.begin_layer(l);
         let lw = &w.layers[l];
 
         // ---- Pre-attention RMSNorm ----
+        let prof_t = std::time::Instant::now();
         for t in 0..n {
             let (before, after) = sc.x.split_at(t * ne);
             let _ = before;
@@ -612,9 +621,11 @@ fn forward_chunk<B: Backend>(
             let _ = xb_before;
             backend.rmsnorm(x_t, lw.attn_norm, &mut xb_after[..ne], cfg.rms_eps);
         }
+        profile::add(profile::S_ATTN_NORM, is_prefill, prof_t.elapsed());
 
         // ---- Fused QKV projections ----
         {
+            let prof_t = std::time::Instant::now();
             let xs: &[f32] = &sc.xb[..n * ne];
             let mut ys: [&mut [f32]; 3] = [
                 &mut sc.q[..n * qd],
@@ -623,12 +634,14 @@ fn forward_chunk<B: Backend>(
             ];
             let ws = [lw.attn_q, lw.attn_k, lw.attn_v];
             backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
+            profile::add(profile::S_QKV, is_prefill, prof_t.elapsed());
         }
 
         // ---- Optional Q/K RMSNorm before RoPE ----
         // Qwen3 stores per-head weights (`[head_dim]`); OLMoE stores
         // full-projection weights (`[q_dim]` / `[kv_dim]`).
         if let (Some(qn), Some(kn)) = (lw.q_norm, lw.k_norm) {
+            let prof_t = std::time::Instant::now();
             let q_whole = qn.len() == qd;
             let k_whole = kn.len() == kvd;
             for t in 0..n {
@@ -659,9 +672,11 @@ fn forward_chunk<B: Backend>(
                     }
                 }
             }
+            profile::add(profile::S_QK_NORM, is_prefill, prof_t.elapsed());
         }
 
         // ---- RoPE for Q and K at each token's absolute position ----
+        let prof_t = std::time::Instant::now();
         for t in 0..n {
             let base = t * rope_half;
             let cos_t = &sc.rope_cos[base..base + rope_half];
@@ -687,8 +702,10 @@ fn forward_chunk<B: Backend>(
                 sin_t,
             );
         }
+        profile::add(profile::S_ROPE, is_prefill, prof_t.elapsed());
 
         // ---- Append the whole chunk to the KV cache before attention ----
+        let prof_t = std::time::Instant::now();
         backend.copy_kv(
             cfg,
             kv,
@@ -698,6 +715,7 @@ fn forward_chunk<B: Backend>(
             &sc.v[..n * kvd],
             n,
         )?;
+        profile::add(profile::S_KV_COPY, is_prefill, prof_t.elapsed());
 
         // ---- GQA causal attention ----
         // Each KV head is dequantized once per layer/chunk into F32 scratch
@@ -718,33 +736,42 @@ fn forward_chunk<B: Backend>(
 
         // ---- Attention output projection + residual ----
         {
+            let prof_t = std::time::Instant::now();
             let mut ys: [&mut [f32]; 1] = [&mut sc.proj[..n * ne]];
             let ws = [lw.attn_output];
             backend.matmul_quant(&ws, &sc.attn_out[..n * qd], n, &mut ys, &mut sc.quant, exact_batch)?;
+            profile::add(profile::S_ATTN_OUT, is_prefill, prof_t.elapsed());
         }
+        let prof_t = std::time::Instant::now();
         for t in 0..n {
             let (_, x_after) = sc.x.split_at_mut(t * ne);
             backend.add_residual(&mut x_after[..ne], &sc.proj[t * ne..(t + 1) * ne]);
         }
+        profile::add(profile::S_RESIDUAL, is_prefill, prof_t.elapsed());
 
         // ---- Pre-FFN RMSNorm ----
+        let prof_t = std::time::Instant::now();
         for t in 0..n {
             let x_t = &sc.x[t * ne..(t + 1) * ne];
             let (_, xb_after) = sc.xb.split_at_mut(t * ne);
             backend.rmsnorm(x_t, lw.ffn_norm, &mut xb_after[..ne], cfg.rms_eps);
         }
+        profile::add(profile::S_FFN_NORM, is_prefill, prof_t.elapsed());
 
         // ---- Feed-forward block (dense SwiGLU or MoE) ----
         match &lw.ffn {
             FfnWeights::Dense { gate, up, down } => {
                 // Fused SwiGLU gate + up projections.
                 {
+                    let prof_t = std::time::Instant::now();
                     let xs: &[f32] = &sc.xb[..n * ne];
                     let mut ys: [&mut [f32]; 2] =
                         [&mut sc.gate[..n * ffn], &mut sc.up[..n * ffn]];
                     let ws = [*gate, *up];
                     backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
+                    profile::add(profile::S_FFN_UP, is_prefill, prof_t.elapsed());
                 }
+                let prof_t = std::time::Instant::now();
                 if n > 1 {
                     let gate_ptr = sc.gate.as_mut_ptr() as usize;
                     let up = &sc.up[..n * ffn];
@@ -762,13 +789,16 @@ fn forward_chunk<B: Backend>(
                         backend.swiglu(&mut gate_after[..ffn], &sc.up[t * ffn..(t + 1) * ffn]);
                     }
                 }
+                profile::add(profile::S_SWIGLU, is_prefill, prof_t.elapsed());
 
                 // Down projection into `proj`.
                 {
+                    let prof_t = std::time::Instant::now();
                     let xs: &[f32] = &sc.gate[..n * ffn];
                     let mut ys: [&mut [f32]; 1] = [&mut sc.proj[..n * ne]];
                     let ws = [*down];
                     backend.matmul_quant(&ws, xs, n, &mut ys, &mut sc.quant, exact_batch)?;
+                    profile::add(profile::S_FFN_DOWN, is_prefill, prof_t.elapsed());
                 }
             }
             FfnWeights::Moe(m) => {
@@ -778,14 +808,17 @@ fn forward_chunk<B: Backend>(
                 )?;
             }
         }
+        let prof_t = std::time::Instant::now();
         for t in 0..n {
             let (_, x_after) = sc.x.split_at_mut(t * ne);
             backend.add_residual(&mut x_after[..ne], &sc.proj[t * ne..(t + 1) * ne]);
         }
+        profile::add(profile::S_RESIDUAL, is_prefill, prof_t.elapsed());
     }
 
     // ---- Final norm + LM head for the last token (or all tokens) ----
     if want_logits {
+        let prof_t = std::time::Instant::now();
         if all_logits {
             debug_assert_eq!(logits_out.len(), n * cfg.n_vocab);
             for t in 0..n {
@@ -793,21 +826,28 @@ fn forward_chunk<B: Backend>(
                 let (_, xb_after) = sc.xb.split_at_mut(ne * t);
                 backend.rmsnorm(x_t, w.output_norm, &mut xb_after[..ne], cfg.rms_eps);
             }
+            profile::add(profile::S_OUT_NORM, is_prefill, prof_t.elapsed());
+            let prof_t = std::time::Instant::now();
             let mut ys: [&mut [f32]; 1] = [logits_out];
             let ws = [w.output];
             backend.matmul_quant(&ws, &sc.xb[..ne * n], n, &mut ys, &mut sc.quant, exact_batch)?;
+            profile::add(profile::S_HEAD, is_prefill, prof_t.elapsed());
         } else {
             let last = n - 1;
             {
                 let x_last = &sc.x[last * ne..(last + 1) * ne];
                 backend.rmsnorm(x_last, w.output_norm, &mut sc.xb[..ne], cfg.rms_eps);
             }
+            profile::add(profile::S_OUT_NORM, is_prefill, prof_t.elapsed());
+            let prof_t = std::time::Instant::now();
             let mut ys: [&mut [f32]; 1] = [logits_out];
             let ws = [w.output];
             backend.matmul_quant(&ws, &sc.xb[..ne], 1, &mut ys, &mut sc.quant, exact_batch)?;
+            profile::add(profile::S_HEAD, is_prefill, prof_t.elapsed());
         }
     }
 
+    profile::add(profile::S_TOTAL, is_prefill, chunk_t.elapsed());
     Ok(())
 }
 

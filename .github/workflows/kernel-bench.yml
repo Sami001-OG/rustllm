@@ -1,19 +1,35 @@
-name: x86 VNNI kernel bench
+name: phase13 profile
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  bench:
+  profile:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: CPU
-        run: lscpu | grep -E 'Model name|Flags' | cut -c1-260
-      - name: AVX2 parity and paired tile timing
         run: |
-          cargo test --release --locked -p rustllm-kernels --lib
-          cargo test --release --locked -p rustllm-kernels --lib benchmark_avx2_q4_prefill_tiles -- --ignored --nocapture
-      - name: Isolated VNNI kernel timing
-        run: cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_kernels -- --ignored --nocapture
+          lscpu | grep -E 'Model name|Flags' | cut -c1-400
+          nproc
+      - name: Build release bench
+        run: |
+          cargo build --release --locked --bin rustllm-bench
+          stat -c%s target/release/rustllm-bench
+      - name: Fetch pinned 1.5B GGUF
+        run: |
+          python3 scripts/cloud_model.py --size 1.5B --output models/test.gguf
+          ls -l models/test.gguf
+      - name: Generate 512-token prompt
+        run: |
+          mkdir -p logs
+          python3 bench/prompts.py --tokens 512 --decode-tokens 64 \
+            --output logs/prompt.txt --parity-output logs/parity-prompt.txt --env | tee -a "$GITHUB_ENV"
+          wc -c logs/prompt.txt
+      - name: Stage profile
+        run: |
+          ./target/release/rustllm-bench -m models/test.gguf \
+            -p "$(cat logs/prompt.txt)" -n 65 -t 4 -c 2048 \
+            --repeat 2 --warmup 8 2>&1 | tee logs/profile.log

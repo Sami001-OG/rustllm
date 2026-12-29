@@ -29,6 +29,7 @@
 pub mod backend;
 pub mod budget;
 pub mod config;
+pub mod profile;
 pub mod engine;
 pub mod error;
 pub mod gguf;

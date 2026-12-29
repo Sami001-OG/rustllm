@@ -313,8 +313,10 @@ impl Backend for CpuBackend {
             let v_base = attn_v.as_ptr() as usize;
             let threads = self.ctx.threads();
             let mut h0 = 0usize;
+            let is_prefill = n_tokens > 1;
             while h0 < n_kv {
                 let hcnt = (n_kv - h0).min(2);
+                let prof_t = std::time::Instant::now();
                 for slot in 0..hcnt {
                     let base = slot * head_stride;
                     kv.dequantize_head(
@@ -326,6 +328,8 @@ impl Backend for CpuBackend {
                         &mut attn_v[base..base + total_len * hd],
                     )?;
                 }
+                crate::profile::add(crate::profile::S_ATTN_KV, is_prefill, prof_t.elapsed());
+                let prof_t = std::time::Instant::now();
                 let tasks = hcnt * group;
                 self.ctx.parallel_for_limited(tasks, threads, |_, task| {
                     let slot = task / group;
@@ -369,6 +373,7 @@ impl Backend for CpuBackend {
                         }
                     }
                 });
+                crate::profile::add(crate::profile::S_ATTN_CORE, is_prefill, prof_t.elapsed());
                 h0 += hcnt;
             }
         }

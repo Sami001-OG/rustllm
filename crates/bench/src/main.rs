@@ -582,5 +582,6 @@ fn run(args: Args) -> Result<(), String> {
         }
     }
     let _ = &mut stop_tokens;
+    rustllm_core::profile::dump();
     Ok(())
 }
