@@ -4295,6 +4295,40 @@ mod tests {
                     );
                 }
             }
+            // Exercise the AVX2 tile-8 kernels directly on every x86 host,
+            // including VNNI machines that normally select the 512-bit tiles.
+            let nb = cols / QK_K;
+            let mut q8_tokens = vec![BlockQ8_K::default(); 8 * nb];
+            for t in 0..8 {
+                scalar::quantize_row_q8_k(
+                    &all[t * cols..(t + 1) * cols],
+                    &mut q8_tokens[t * nb..(t + 1) * nb],
+                );
+            }
+            let mut tiles8: Vec<x86_tiles::Tile8> = vec![bytemuck::Zeroable::zeroed(); nb];
+            x86_tiles::pack8(&q8_tokens, nb, 8, &mut tiles8);
+            let mut out8 = vec![0.0f32; rows * 8];
+            match ty {
+                TensorType::Q4_K => unsafe {
+                    let blocks: &[BlockQ4_K] = bytemuck::cast_slice(&bytes);
+                    x86_tiles::q4_avx2(blocks, &tiles8, nb, rows, out8.as_mut_ptr(), rows);
+                },
+                TensorType::Q6_K => unsafe {
+                    let blocks: &[BlockQ6_K] = bytemuck::cast_slice(&bytes);
+                    x86_tiles::q6_avx2(blocks, &tiles8, nb, rows, out8.as_mut_ptr(), rows);
+                },
+                _ => unreachable!(),
+            }
+            for t in 0..8 {
+                for r in 0..rows {
+                    let v = out8[t * rows + r];
+                    let want = reference[t * rows + r];
+                    assert!(
+                        (v - want).abs() < 1e-4,
+                        "{ty:?} avx2 tile t={t} r={r}: {v} vs {want}"
+                    );
+                }
+            }
         }
     }
 

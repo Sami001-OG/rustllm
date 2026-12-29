@@ -1118,5 +1118,3 @@ pub unsafe fn gemv_q6_avx2_compact(data: &[u8], nb: usize, y: &[BlockQ8_K], out:
         }
     }
 }
-
-

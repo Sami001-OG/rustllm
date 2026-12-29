@@ -855,6 +855,79 @@ pub unsafe fn q4_avx2(
 }
 
 
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn block6_quad_avx2(
+    x0: &BlockQ6_K,
+    x1: &BlockQ6_K,
+    x2: &BlockQ6_K,
+    x3: &BlockQ6_K,
+    y: &Tile8,
+) -> (__m256, __m256, __m256, __m256) {
+    let zero = _mm256_setzero_si256();
+    let ones = _mm256_set1_epi16(1);
+    let m4 = _mm_set1_epi8(0x0f);
+    let m3 = _mm_set1_epi8(0x03);
+    let (mut total0, mut total1, mut total2, mut total3) = (zero, zero, zero, zero);
+    macro_rules! decode_row {
+        ($x:expr, $s:expr) => {{
+            let x: &BlockQ6_K = $x;
+            let s: usize = $s;
+            let ql0 = _mm_loadu_si128(x.ql.as_ptr().add(s / 8 * 64 + s % 4 * 16).cast());
+            let qh0 = _mm_loadu_si128(x.qh.as_ptr().add(s / 8 * 32 + s % 2 * 16).cast());
+            let ql = if (s & 4) != 0 {
+                _mm_and_si128(_mm_srli_epi16(ql0, 4), m4)
+            } else {
+                _mm_and_si128(ql0, m4)
+            };
+            let shift = (s & 6) as i32;
+            let qh = if shift == 0 {
+                qh0
+            } else {
+                _mm_srl_epi16(qh0, _mm_cvtsi32_si128(shift))
+            };
+            _mm_or_si128(ql, _mm_slli_epi16(_mm_and_si128(qh, m3), 4))
+        }};
+    }
+    macro_rules! jj {
+        ($s:expr, $jj:expr, $d0:ident, $d1:ident, $d2:ident, $d3:ident, $q0:ident, $q1:ident, $q2:ident, $q3:ident) => {{
+            let a = _mm256_load_si256(y.qs[$s * 4 + $jj].as_ptr().cast());
+            let w0 = _mm256_set1_epi32(_mm_extract_epi32::<$jj>($q0) as i32);
+            let w1 = _mm256_set1_epi32(_mm_extract_epi32::<$jj>($q1) as i32);
+            let w2 = _mm256_set1_epi32(_mm_extract_epi32::<$jj>($q2) as i32);
+            let w3 = _mm256_set1_epi32(_mm_extract_epi32::<$jj>($q3) as i32);
+            $d0 = _mm256_add_epi32($d0, _mm256_madd_epi16(_mm256_maddubs_epi16(w0, a), ones));
+            $d1 = _mm256_add_epi32($d1, _mm256_madd_epi16(_mm256_maddubs_epi16(w1, a), ones));
+            $d2 = _mm256_add_epi32($d2, _mm256_madd_epi16(_mm256_maddubs_epi16(w2, a), ones));
+            $d3 = _mm256_add_epi32($d3, _mm256_madd_epi16(_mm256_maddubs_epi16(w3, a), ones));
+        }};
+    }
+    for s in 0..16usize {
+        let sum = _mm256_cvtepi16_epi32(_mm_loadu_si128(y.sums[s].as_ptr().cast()));
+        let neg = _mm256_sub_epi32(zero, _mm256_slli_epi32(sum, 5));
+        let (mut d0, mut d1, mut d2, mut d3) = (neg, neg, neg, neg);
+        let q0 = decode_row!(x0, s);
+        let q1 = decode_row!(x1, s);
+        let q2 = decode_row!(x2, s);
+        let q3 = decode_row!(x3, s);
+        jj!(s, 0, d0, d1, d2, d3, q0, q1, q2, q3);
+        jj!(s, 1, d0, d1, d2, d3, q0, q1, q2, q3);
+        jj!(s, 2, d0, d1, d2, d3, q0, q1, q2, q3);
+        jj!(s, 3, d0, d1, d2, d3, q0, q1, q2, q3);
+        total0 = _mm256_add_epi32(total0, _mm256_mullo_epi32(d0, _mm256_set1_epi32(x0.scales[s] as i32)));
+        total1 = _mm256_add_epi32(total1, _mm256_mullo_epi32(d1, _mm256_set1_epi32(x1.scales[s] as i32)));
+        total2 = _mm256_add_epi32(total2, _mm256_mullo_epi32(d2, _mm256_set1_epi32(x2.scales[s] as i32)));
+        total3 = _mm256_add_epi32(total3, _mm256_mullo_epi32(d3, _mm256_set1_epi32(x3.scales[s] as i32)));
+    }
+    let d = _mm256_load_ps(y.d.as_ptr());
+    let out0 = _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(f16_to_f32(x0.d))), _mm256_cvtepi32_ps(total0));
+    let out1 = _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(f16_to_f32(x1.d))), _mm256_cvtepi32_ps(total1));
+    let out2 = _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(f16_to_f32(x2.d))), _mm256_cvtepi32_ps(total2));
+    let out3 = _mm256_mul_ps(_mm256_mul_ps(d, _mm256_set1_ps(f16_to_f32(x3.d))), _mm256_cvtepi32_ps(total3));
+    (out0, out1, out2, out3)
+}
+
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn block6_avx2(x: &BlockQ6_K, y: &Tile8) -> __m256 {
@@ -955,6 +1028,37 @@ pub unsafe fn q6_avx2(
 ) -> usize {
     for (g, tile) in tiles.chunks_exact(nb).enumerate() {
         let mut r = 0usize;
+        while r + 4 <= rows {
+            let mut s0 = _mm256_setzero_ps();
+            let mut s1 = _mm256_setzero_ps();
+            let mut s2 = _mm256_setzero_ps();
+            let mut s3 = _mm256_setzero_ps();
+            for b in 0..nb {
+                let (a, c, e, f) = block6_quad_avx2(
+                    x.get_unchecked(r * nb + b),
+                    x.get_unchecked((r + 1) * nb + b),
+                    x.get_unchecked((r + 2) * nb + b),
+                    x.get_unchecked((r + 3) * nb + b),
+                    tile.get_unchecked(b),
+                );
+                s0 = _mm256_add_ps(s0, a);
+                s1 = _mm256_add_ps(s1, c);
+                s2 = _mm256_add_ps(s2, e);
+                s3 = _mm256_add_ps(s3, f);
+            }
+            let v0: [f32; 8] = core::mem::transmute(s0);
+            let v1: [f32; 8] = core::mem::transmute(s1);
+            let v2: [f32; 8] = core::mem::transmute(s2);
+            let v3: [f32; 8] = core::mem::transmute(s3);
+            for t in 0..8 {
+                let o = out.add((g * 8 + t) * stride + r);
+                *o = v0[t];
+                *o.add(1) = v1[t];
+                *o.add(2) = v2[t];
+                *o.add(3) = v3[t];
+            }
+            r += 4;
+        }
         while r + 2 <= rows {
             let mut s0 = _mm256_setzero_ps();
             let mut s1 = _mm256_setzero_ps();
@@ -990,4 +1094,3 @@ pub unsafe fn q6_avx2(
     }
     tiles.len() / nb * 8
 }
-

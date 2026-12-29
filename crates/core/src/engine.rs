@@ -688,7 +688,6 @@ fn forward_chunk<B: Backend>(
             );
         }
 
-
         // ---- Append the whole chunk to the KV cache before attention ----
         backend.copy_kv(
             cfg,
