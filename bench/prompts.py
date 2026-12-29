@@ -7,7 +7,9 @@ default case.  Longer prompts are fixed prefixes of a realistic technical
 prose corpus (with a short natural-language ending for 512 tokens) whose
 tokenizer lengths have been verified with both rustllm and llama-tokenize.
 The workflow re-verifies the selected prompt's token count and token IDs with
-the downloaded model before benchmarking.
+the downloaded model before benchmarking.  Scalar/logit/greedy parity uses the
+full selected prompt for 21, 32, 128 and 512 tokens; only the 2048-token choice
+keeps an explicit 128-token parity prefix to bound hosted scalar runtime.
 """
 from __future__ import annotations
 
@@ -19,7 +21,8 @@ PROMPT_TOKENS_CHOICES = (21, 32, 128, 512, 2048)
 DECODE_TOKENS_CHOICES = (16, 64, 128, 256)
 DEFAULT_PROMPT_TOKENS = 21
 DEFAULT_DECODE_TOKENS = 16
-PARITY_PROMPT_MAX_TOKENS = 128
+# Explicit limited-parity-only exceptions; all other choices use the full prompt.
+PARITY_PROMPT_LIMITS = {2048: 128}
 DEFAULT_CTX_SIZE = 2048
 CTX_QUANTUM = 256
 
@@ -52,16 +55,20 @@ def prompt_for_tokens(tokens: int) -> str:
 
 
 def parity_prompt_tokens(tokens: int) -> int:
-    """Prompt length used for scalar/logit parity checks (capped for runtime)."""
+    """Prompt length used for scalar/logit parity checks.
+
+    Full selected prompt for every supported size except 2048, which explicitly
+    uses a 128-token prefix to keep hosted scalar verification bounded.
+    """
     if tokens not in PROMPT_TOKENS_CHOICES:
         raise ValueError(
             f"unsupported prompt token count {tokens}; expected one of {PROMPT_TOKENS_CHOICES}"
         )
-    return min(tokens, PARITY_PROMPT_MAX_TOKENS)
+    return PARITY_PROMPT_LIMITS.get(tokens, tokens)
 
 
 def parity_prompt_for_tokens(tokens: int) -> str:
-    """Exact-token prefix of the selected prompt used for scalar/logit parity."""
+    """Exact-token prompt (or explicit 2048 parity prefix) used for parity."""
     return prompt_for_tokens(parity_prompt_tokens(tokens))
 
 
@@ -87,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True, help="write the selected prompt here")
     parser.add_argument(
         "--parity-output", type=Path, default=None,
-        help="also write the exact-token prompt prefix used for parity checks",
+        help="also write the parity prompt (full selected prompt except explicit 128-token 2048 prefix)",
     )
     parser.add_argument(
         "--env", action="store_true",

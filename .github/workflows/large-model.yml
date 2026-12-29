@@ -231,6 +231,8 @@ jobs:
               raise SystemExit("Tokenizer parity or verified prompt length failed; see logs/tokenizer.json")
           PY
 
+      # Scalar/logit/greedy parity uses the full selected prompt for 21/32/128/512 tokens;
+      # only the 2048-token option uses an explicit 128-token parity prefix (bench/prompts.py).
       - name: Compare real-model logits and greedy text with scalar CPU
         shell: bash
         env:
@@ -277,7 +279,7 @@ jobs:
               --threads "$THREADS" \
               --ctx-size "$CTX_SIZE" \
               --steps 8 \
-              --timeout 1800 \
+              --timeout 3600 \
               --output logs/parity-mismatch.json \
               --log logs/parity-mismatch.log || echo "parity mismatch diagnostic failed (strict mismatch failure preserved)" >&2
             exit 1
@@ -479,7 +481,7 @@ jobs:
           else:
               prompt_display = f"`{preview}` (full text in `logs/prompt.txt`)"
           parity_note = (
-              " (capped exact-token prefix of selected prompt for feasible hosted parity runtime)"
+              " (explicit 128-token parity prefix for the 2048-token option)"
               if parity_prompt_tokens and parity_prompt_tokens != prompt_tokens
               else ""
           )

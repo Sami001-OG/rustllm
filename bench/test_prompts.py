@@ -13,6 +13,7 @@ from prompts import (
     DEFAULT_DECODE_TOKENS,
     DEFAULT_PROMPT_TOKENS,
     ORIGINAL_PROMPT,
+    PROMPT_CORPUS,
     PROMPT_TOKENS_CHOICES,
     context_size,
     main,
@@ -43,12 +44,26 @@ class PromptSuiteTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             prompt_for_tokens(True)
 
-    def test_parity_prompt_is_exact_prefix_and_capped(self):
-        for tokens in PROMPT_TOKENS_CHOICES:
-            self.assertEqual(parity_prompt_tokens(tokens), min(tokens, 128))
+    def test_parity_prompt_full_512_and_limited_only_2048(self):
+        expected = {21: 21, 32: 32, 128: 128, 512: 512, 2048: 128}
+        for tokens, parity_tokens in expected.items():
+            self.assertEqual(parity_prompt_tokens(tokens), parity_tokens)
             parity = parity_prompt_for_tokens(tokens)
             self.assertTrue(prompt_for_tokens(tokens).startswith(parity))
         self.assertEqual(parity_prompt_for_tokens(21), ORIGINAL_PROMPT)
+        self.assertEqual(parity_prompt_for_tokens(512), prompt_for_tokens(512))
+
+    def test_128_prefix_parity_regression_and_2048_limit(self):
+        # prompt_tokens=128 keeps the exact historical 128-token prefix prompt.
+        prefix_128 = PROMPT_CORPUS[:415]
+        self.assertEqual(parity_prompt_tokens(128), 128)
+        self.assertEqual(parity_prompt_for_tokens(128), prefix_128)
+        self.assertEqual(parity_prompt_for_tokens(128), prompt_for_tokens(128))
+        self.assertEqual(len(prefix_128), 415)
+        # 2048 is the only explicit limited-parity choice and keeps that same prefix.
+        self.assertEqual(parity_prompt_tokens(2048), 128)
+        self.assertEqual(parity_prompt_for_tokens(2048), prefix_128)
+        self.assertTrue(prompt_for_tokens(2048).startswith(prefix_128))
 
     def test_context_size_covers_decode_and_cli_smoke(self):
         self.assertEqual(context_size(21, 16), 2048)
@@ -79,11 +94,29 @@ class PromptSuiteTest(unittest.TestCase):
                 ])
             self.assertEqual(rc, 0)
             self.assertEqual(out.read_text(encoding="utf-8"), prompt_for_tokens(512))
-            self.assertEqual(parity.read_text(encoding="utf-8"), parity_prompt_for_tokens(512))
+            self.assertEqual(parity.read_text(encoding="utf-8"), prompt_for_tokens(512))
+            self.assertEqual(parity.read_text(encoding="utf-8"), out.read_text(encoding="utf-8"))
             self.assertIn("CTX_SIZE=2048", buf.getvalue().splitlines())
-            self.assertIn("PARITY_PROMPT_TOKENS=128", buf.getvalue().splitlines())
+            self.assertIn("PARITY_PROMPT_TOKENS=512", buf.getvalue().splitlines())
             # main prints env lines only for the workflow; make sure the defaults are valid.
             self.assertEqual(DEFAULT_DECODE_TOKENS, 16)
+
+    def test_cli_env_reports_explicit_2048_parity_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            out = base / "prompt.txt"
+            parity = base / "parity.txt"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = main([
+                    "--tokens", "2048", "--decode-tokens", "64",
+                    "--output", str(out), "--parity-output", str(parity), "--env",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.read_text(encoding="utf-8"), prompt_for_tokens(2048))
+            self.assertEqual(parity.read_text(encoding="utf-8"), parity_prompt_for_tokens(2048))
+            self.assertIn("CTX_SIZE=2304", buf.getvalue().splitlines())
+            self.assertIn("PARITY_PROMPT_TOKENS=128", buf.getvalue().splitlines())
 
     @unittest.skipUnless(
         MODEL.is_file() and RUSTLLM.is_file() and shutil.which("llama-tokenize"),
