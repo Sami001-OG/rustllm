@@ -1,5 +1,5 @@
 name: Large model CPU comparison
-run-name: Qwen2.5-${{ inputs.model }} · ${{ inputs.threads }} threads · ${{ inputs.repeats }} pairs
+run-name: Qwen2.5-${{ inputs.model }} · ${{ inputs.threads }} threads · ${{ inputs.prompt_tokens }}p/${{ inputs.decode_tokens }}d · ${{ inputs.repeats }} pairs
 
 on:
   workflow_dispatch:
@@ -30,6 +30,27 @@ on:
           - "2"
           - "6"
           - "10"
+      prompt_tokens:
+        description: "Verified prompt length in Qwen2.5 tokens (21 = original prompt)"
+        type: choice
+        required: true
+        default: "21"
+        options:
+          - "21"
+          - "32"
+          - "128"
+          - "512"
+          - "2048"
+      decode_tokens:
+        description: "Measured decode forward passes per engine"
+        type: choice
+        required: true
+        default: "16"
+        options:
+          - "16"
+          - "64"
+          - "128"
+          - "256"
 
 permissions:
   contents: read
@@ -40,11 +61,10 @@ env:
   # Verified upstream commit: llama-bench supports -d/--n-depth and -o json
   # with samples_ts/samples_ns as required by bench/paired_cpu.py.
   LLAMA_CPP_COMMIT: fd36a77cf9f29abaabf0ab43dbd0667110077e15
-  PROMPT: "The first 100 prime numbers are 2, 3, 5, 7,"
 
 jobs:
   compare:
-    name: CPU compare (${{ inputs.model }}, ${{ inputs.threads }} threads, ${{ inputs.repeats }} repeats)
+    name: CPU compare (${{ inputs.model }}, ${{ inputs.threads }} threads, ${{ inputs.prompt_tokens }}p/${{ inputs.decode_tokens }}d, ${{ inputs.repeats }} repeats)
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -55,6 +75,26 @@ jobs:
       - name: Prepare logs directory
         shell: bash
         run: mkdir -p logs
+
+      - name: Prepare selected prompt and context
+        shell: bash
+        env:
+          PROMPT_TOKENS: ${{ inputs.prompt_tokens }}
+          DECODE_TOKENS: ${{ inputs.decode_tokens }}
+        run: |
+          set -euo pipefail
+          python3 bench/prompts.py \
+            --tokens "$PROMPT_TOKENS" \
+            --decode-tokens "$DECODE_TOKENS" \
+            --output logs/prompt.txt \
+            --parity-output logs/parity-prompt.txt \
+            --env | tee logs/prompt-context.env | tee -a "$GITHUB_ENV"
+          {
+            echo "PROMPT_FILE=logs/prompt.txt"
+            echo "PARITY_PROMPT_FILE=logs/parity-prompt.txt"
+          } >> "$GITHUB_ENV"
+          wc -c logs/prompt.txt logs/parity-prompt.txt
+          sha256sum logs/prompt.txt logs/parity-prompt.txt | tee logs/prompt-sha256.txt
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -130,11 +170,23 @@ jobs:
           set -euo pipefail
           ./target/release/rustllm inspect -m models/test.gguf > logs/rustllm-inspect.log 2>&1
           head -20 logs/rustllm-inspect.log
-          ./target/release/rustllm tokenize -m models/test.gguf -p "$PROMPT" --ids-only | tee logs/rustllm-tokenize.txt
-          ./target/release/rustllm run -m models/test.gguf -p "$PROMPT" \
-            -n 8 -t "$THREADS" --temp 0 --stats > logs/cli-text.txt 2> logs/cli-smoke.log
+          ./target/release/rustllm tokenize -m models/test.gguf --prompt-file "$PROMPT_FILE" --ids-only | tee logs/rustllm-tokenize.txt
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          ids = json.loads(Path("logs/rustllm-tokenize.txt").read_text(encoding="utf-8").strip().splitlines()[-1])
+          expected = int(os.environ["PROMPT_TOKENS"])
+          chars = len(Path(os.environ["PROMPT_FILE"]).read_text(encoding="utf-8"))
+          print(json.dumps({"expected_tokens": expected, "actual_tokens": len(ids), "prompt_chars": chars}))
+          if len(ids) != expected:
+              raise SystemExit(f"rustllm tokenized selected prompt to {len(ids)} tokens, expected {expected}")
+          PY
+          ./target/release/rustllm run -m models/test.gguf --prompt-file "$PROMPT_FILE" \
+            -n 8 -t "$THREADS" -c "$CTX_SIZE" --temp 0 --stats > logs/cli-text.txt 2> logs/cli-smoke.log
           tail -20 logs/cli-smoke.log
           test -s logs/cli-text.txt
+          grep -q "prompt_tokens=${PROMPT_TOKENS} |" logs/cli-smoke.log
+          grep -q "ctx=${CTX_SIZE}" logs/cli-smoke.log
           grep -q 'generated 8 ' logs/cli-smoke.log
 
       - name: Compare real-model logits and greedy text with scalar CPU
@@ -143,7 +195,7 @@ jobs:
           THREADS: ${{ inputs.threads }}
         run: |
           set -euo pipefail
-          args=(-m models/test.gguf -p "$PROMPT" -t "$THREADS" --kv-cache f16)
+          args=(-m models/test.gguf --prompt-file "$PARITY_PROMPT_FILE" -t "$THREADS" -c "$CTX_SIZE" --kv-cache f16)
           for backend in auto scalar; do
             ./target/release/rustllm logits "${args[@]}" --backend "$backend" -o "$RUNNER_TEMP/$backend.bin"
           done
@@ -160,23 +212,32 @@ jobs:
           cosine = dot(x, y) / math.sqrt(dot(x, x) * dot(y, y))
           print(json.dumps(dict(logits=len(x), cosine=cosine,
                                 max_abs=max(abs(a-b) for a, b in zip(x, y)),
-                                auto_top=x.index(max(x)), scalar_top=y.index(max(y)))))
+                                auto_top=x.index(max(x)), scalar_top=y.index(max(y)),
+                                parity_prompt_tokens=int(os.environ.get("PARITY_PROMPT_TOKENS", "0")))))
           assert cosine >= 0.99 and x.index(max(x)) == y.index(max(y))
           PY
+          ./target/release/rustllm run "${args[@]}" --backend auto -n 8 --temp 0 --stats \
+            > logs/parity-auto-text.txt 2> logs/parity-auto-smoke.log
+          grep -q "prompt_tokens=${PARITY_PROMPT_TOKENS} |" logs/parity-auto-smoke.log
+          grep -q 'generated 8 ' logs/parity-auto-smoke.log
           ./target/release/rustllm run "${args[@]}" --backend scalar -n 8 --temp 0 --stats \
             > logs/scalar-text.txt 2> logs/scalar-smoke.log
+          grep -q "prompt_tokens=${PARITY_PROMPT_TOKENS} |" logs/scalar-smoke.log
           grep -q 'generated 8 ' logs/scalar-smoke.log
-          cmp logs/cli-text.txt logs/scalar-text.txt
+          cmp logs/parity-auto-text.txt logs/scalar-text.txt
+          if [ "$PARITY_PROMPT_TOKENS" = "$PROMPT_TOKENS" ]; then
+            cmp logs/cli-text.txt logs/parity-auto-text.txt
+          fi
 
       - name: Compare tokenizer IDs with llama-tokenize
         shell: bash
         run: |
           set -euo pipefail
-          "$LLAMA_TOKENIZE" -m models/test.gguf -p "$PROMPT" \
+          "$LLAMA_TOKENIZE" -m models/test.gguf -f "$PROMPT_FILE" \
             --ids --no-escape --log-disable > logs/llama-tokenize.txt 2> logs/llama-tokenize.stderr
           cat logs/llama-tokenize.txt
           python3 - <<'PY'
-          import json, os, re
+          import hashlib, json, os, re
           from pathlib import Path
 
           def parse_ids(path):
@@ -186,18 +247,26 @@ jobs:
                   raise SystemExit(f"no token ID list found in {path}")
               return json.loads(match.group(0))
 
+          prompt_path = Path(os.environ["PROMPT_FILE"])
+          prompt_text = prompt_path.read_text(encoding="utf-8")
+          expected = int(os.environ["PROMPT_TOKENS"])
           ours = parse_ids("logs/rustllm-tokenize.txt")
           theirs = parse_ids("logs/llama-tokenize.txt")
           result = {
-              "prompt": os.environ["PROMPT"],
+              "prompt": prompt_text,
+              "prompt_chars": len(prompt_text),
+              "prompt_sha256": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
+              "expected_tokens": expected,
+              "rustllm_tokens": len(ours),
+              "llama_cpp_tokens": len(theirs),
               "rustllm": ours,
               "llama_cpp": theirs,
               "match": ours == theirs,
           }
           Path("logs/tokenizer.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-          print(json.dumps(result))
-          if not ours or not result["match"]:
-              raise SystemExit("Tokenizer parity failed; see logs/tokenizer.json")
+          print(json.dumps({k: v for k, v in result.items() if k not in ("prompt", "rustllm", "llama_cpp")}))
+          if len(ours) != expected or len(theirs) != expected or not result["match"]:
+              raise SystemExit("Tokenizer parity or verified prompt length failed; see logs/tokenizer.json")
           PY
 
       - name: Run paired CPU matrix
@@ -205,15 +274,19 @@ jobs:
         env:
           THREADS: ${{ inputs.threads }}
           REPEATS: ${{ inputs.repeats }}
+          PROMPT_TOKENS: ${{ inputs.prompt_tokens }}
+          DECODE_TOKENS: ${{ inputs.decode_tokens }}
         run: |
           set -euo pipefail
           python3 bench/matrix.py \
             -m models/test.gguf \
             --threads "$THREADS" \
             --repeat "$REPEATS" \
-            --decode-tokens 16 \
-            --prompt "$PROMPT" \
-            --timeout 900 \
+            --decode-tokens "$DECODE_TOKENS" \
+            --prompt-file "$PROMPT_FILE" \
+            --expected-prompt-tokens "$PROMPT_TOKENS" \
+            --ctx-size "$CTX_SIZE" \
+            --timeout 1800 \
             --llama-bench "$LLAMA_BENCH" \
             -o results 2>&1 | tee logs/matrix.log
 
@@ -224,6 +297,8 @@ jobs:
           SIZE: ${{ inputs.model }}
           THREADS: ${{ inputs.threads }}
           REPEATS: ${{ inputs.repeats }}
+          PROMPT_TOKENS: ${{ inputs.prompt_tokens }}
+          DECODE_TOKENS: ${{ inputs.decode_tokens }}
         run: |
           set -euo pipefail
           mkdir -p logs results
@@ -273,6 +348,35 @@ jobs:
               ))
           ]
           llama_commit = read("logs/llama-commit.txt") or os.environ.get("LLAMA_CPP_COMMIT", "")
+          def env_int(name, default=0):
+              try:
+                  return int(os.environ.get(name, "") or default)
+              except ValueError:
+                  return default
+
+          prompt_path = Path("logs/prompt.txt")
+          prompt_text = prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else ""
+          prompt_tokens = env_int("PROMPT_TOKENS")
+          decode_tokens = env_int("DECODE_TOKENS")
+          ctx_size = env_int("CTX_SIZE")
+          parity_prompt_tokens = env_int("PARITY_PROMPT_TOKENS")
+          tokenizer = None
+          tok_path = Path("logs/tokenizer.json")
+          if tok_path.is_file():
+              try:
+                  tokenizer = json.loads(tok_path.read_text(encoding="utf-8"))
+              except Exception:
+                  tokenizer = None
+          tokenizer_info = None
+          if tokenizer is not None:
+              tokenizer_info = {
+                  "match": tokenizer.get("match"),
+                  "expected_tokens": tokenizer.get("expected_tokens"),
+                  "rustllm_tokens": tokenizer.get("rustllm_tokens", len(tokenizer.get("rustllm") or [])),
+                  "llama_cpp_tokens": tokenizer.get("llama_cpp_tokens", len(tokenizer.get("llama_cpp") or [])),
+                  "prompt_sha256": tokenizer.get("prompt_sha256"),
+                  "token_ids_file": "logs/tokenizer.json",
+              }
           metadata = {
               "schema": 1,
               "cpu_binary_bytes": int(read("logs/cpu-binary-bytes.txt") or 0),
@@ -293,10 +397,16 @@ jobs:
               },
               "inputs": {
                   "model": os.environ.get("SIZE"),
-                  "threads": int(os.environ["THREADS"]),
-                  "repeats": int(os.environ["REPEATS"]),
-                  "decode_tokens": 16,
-                  "prompt": os.environ.get("PROMPT"),
+                  "threads": env_int("THREADS"),
+                  "repeats": env_int("REPEATS"),
+                  "prompt_tokens": prompt_tokens,
+                  "decode_tokens": decode_tokens,
+                  "ctx_size": ctx_size,
+                  "parity_prompt_tokens": parity_prompt_tokens,
+                  "prompt": prompt_text,
+                  "prompt_file": "logs/prompt.txt",
+                  "prompt_chars": len(prompt_text),
+                  "prompt_sha256": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
               },
               "hardware": {
                   "platform": platform.platform(),
@@ -307,6 +417,7 @@ jobs:
                   "memory": cmd(["free", "-h"]),
               },
               "model": model_info,
+              "tokenizer": tokenizer_info,
               "revisions": {
                   "rustllm_commit": cmd(["git", "rev-parse", "HEAD"]),
                   "rustc": read("logs/rustc-version.txt") or cmd(["rustc", "--version"]),
@@ -317,13 +428,22 @@ jobs:
                   "python": platform.python_version(),
               },
               "commands": {
+                  "prompt": [
+                      "python3", "bench/prompts.py",
+                      "--tokens", os.environ["PROMPT_TOKENS"],
+                      "--decode-tokens", os.environ["DECODE_TOKENS"],
+                      "--output", "logs/prompt.txt",
+                      "--parity-output", "logs/parity-prompt.txt",
+                  ],
                   "matrix": [
                       "python3", "bench/matrix.py", "-m", "models/test.gguf",
                       "--threads", os.environ["THREADS"],
                       "--repeat", os.environ["REPEATS"],
-                      "--decode-tokens", "16",
-                      "--prompt", os.environ["PROMPT"],
-                      "--timeout", "900",
+                      "--decode-tokens", os.environ["DECODE_TOKENS"],
+                      "--prompt-file", "logs/prompt.txt",
+                      "--expected-prompt-tokens", os.environ["PROMPT_TOKENS"],
+                      "--ctx-size", os.environ.get("CTX_SIZE", ""),
+                      "--timeout", "1800",
                       "--llama-bench", os.environ.get("LLAMA_BENCH", "llama-bench"),
                       "-o", "results",
                   ],
@@ -333,22 +453,26 @@ jobs:
               json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
           )
 
-          tokenizer = None
-          tok_path = Path("logs/tokenizer.json")
-          if tok_path.is_file():
-              try:
-                  tokenizer = json.loads(tok_path.read_text(encoding="utf-8"))
-              except Exception:
-                  tokenizer = None
-
           cpu_line = next((line for line in lscpu_lines if line.startswith("Model name:")), "")
           cpu_count = next((line for line in lscpu_lines if line.startswith("CPU(s):")), "")
+          preview = prompt_text if len(prompt_text) <= 160 else prompt_text[:120].rstrip() + "..."
+          preview = preview.replace("`", "'").replace("\n", " ")
+          if len(prompt_text) <= 160:
+              prompt_display = f"`{preview}`"
+          else:
+              prompt_display = f"`{preview}` (full text in `logs/prompt.txt`)"
+          parity_note = (
+              " (capped exact-token prefix of selected prompt for feasible hosted parity runtime)"
+              if parity_prompt_tokens and parity_prompt_tokens != prompt_tokens
+              else ""
+          )
           lines = [
               "# Large-model CPU comparison",
               "",
               f"- Repository/commit: `{metadata['workflow']['repository']}` `{metadata['workflow']['commit']}` (run {metadata['workflow']['run_id']}, #{metadata['workflow']['run_number']})",
-              f"- Inputs: model `{metadata['inputs']['model']}`, threads `{metadata['inputs']['threads']}`, repeats `{metadata['inputs']['repeats']}`, decode tokens `16`",
-              f"- Prompt: `{metadata['inputs']['prompt']}`",
+              f"- Inputs: model `{metadata['inputs']['model']}`, threads `{metadata['inputs']['threads']}`, repeats `{metadata['inputs']['repeats']}`, prompt tokens `{metadata['inputs']['prompt_tokens']}`, decode tokens `{metadata['inputs']['decode_tokens']}`, ctx `{metadata['inputs']['ctx_size']}`",
+              f"- Prompt: {metadata['inputs']['prompt_tokens']} tokens, {metadata['inputs']['prompt_chars']} chars, SHA-256 `{metadata['inputs']['prompt_sha256']}` — {prompt_display}",
+              f"- Scalar/logit parity prompt: `{metadata['inputs']['parity_prompt_tokens']}` tokens{parity_note}",
               f"- Runner: `{metadata['workflow']['runner_name']}` / `{metadata['workflow']['image_os']} {metadata['workflow']['image_version'] or ''}`".rstrip(),
               f"- Hardware: {cpu_count} {cpu_line} ({metadata['hardware']['machine']})",
               f"- CPU binary bytes: {metadata['cpu_binary_bytes'] or 'unavailable'}; AVX-512 VNNI K tests passed: {metadata['vnni_k_tested']}",
@@ -361,11 +485,19 @@ jobs:
               "",
           ]
           if tokenizer is not None:
+              ours = tokenizer.get("rustllm") or []
+              theirs = tokenizer.get("llama_cpp") or []
               lines.extend([
                   f"- Match: **{tokenizer.get('match')}**",
-                  f"- rustllm: `{tokenizer.get('rustllm')}`",
-                  f"- llama.cpp: `{tokenizer.get('llama_cpp')}`",
+                  f"- Expected tokens: `{tokenizer.get('expected_tokens', metadata['inputs']['prompt_tokens'])}`; rustllm: `{tokenizer.get('rustllm_tokens', len(ours))}`; llama.cpp: `{tokenizer.get('llama_cpp_tokens', len(theirs))}`",
               ])
+              if len(ours) <= 32 and len(theirs) <= 32:
+                  lines.extend([
+                      f"- rustllm: `{ours}`",
+                      f"- llama.cpp: `{theirs}`",
+                  ])
+              else:
+                  lines.append("- Full token ID arrays are in `logs/tokenizer.json`.")
           else:
               lines.append("- Tokenizer comparison not available; see `logs/`.")
           lines.extend(["", "## Paired CPU throughput", ""])
@@ -375,7 +507,7 @@ jobs:
           else:
               lines.append("Matrix report not available; see `logs/matrix.log`.")
           lines.extend([
-              "", "Artifacts: `results/` (manifest, cases, report, metadata) and `logs/` (builds, smoke, tokenizer, hardware). Models are not uploaded.", "",
+              "", "Artifacts: `results/` (manifest, cases, report, metadata) and `logs/` (builds, smoke, prompt, tokenizer, hardware). Models are not uploaded.", "",
           ])
           summary = "\n".join(lines)
           Path("results/summary.md").write_text(summary, encoding="utf-8")
@@ -390,7 +522,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: large-model-cpu-${{ inputs.model }}-t${{ inputs.threads }}-r${{ inputs.repeats }}-${{ github.run_number }}
+          name: large-model-cpu-${{ inputs.model }}-t${{ inputs.threads }}-r${{ inputs.repeats }}-p${{ inputs.prompt_tokens }}-d${{ inputs.decode_tokens }}-${{ github.run_number }}
           path: |
             results/
             logs/
