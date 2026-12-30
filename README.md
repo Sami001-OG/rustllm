@@ -1070,6 +1070,15 @@ decoded **2.4 tok/s** versus 1.728 tok/s. Its prefill/TTFT was slower
 cache, and llama.cpp process VmHWM was not captured. This is one cold run on
 one shared host, not a universal throughput claim.
 
+In a [separate paired 2 GiB OLMoE run on Xeon 8573C](bench/results/phase15_olmoe/52745854114/README.md),
+unbudgeted streaming still decoded fastest (1.4 tok/s, 3.073 GiB reads,
+13.277 s) versus matched llama.cpp (1.032 tok/s, 6.985 GiB reads, 30.227 s).
+Adding `--stream-weights --max-ram 2048` extended whole-layer adaptive file
+cache to MoE and lowered total cgroup peak to **1,039 MiB** with zero
+`memory.high` reclaim events, but increased reads to 4.996 GiB, wall time to
+21.618 s, and reduced decode to 0.5 tok/s. The explicit budget trades speed
+for a lower actual memory footprint; it is optional.
+
 `bench/memory_limit.py --profile olmoe` also runs a fourth cold capped CLI
 comparison with `--stream-weights --max-ram 2048 --moe-cache-mb 0` alongside
 the no-repack baseline, unbudgeted stream, bench, logits and matched llama.cpp
