@@ -1045,8 +1045,19 @@ In a [second cold trial on a Xeon 6975P-C](bench/results/phase14_memory/52720748
 from 3,969 to 3,636 MiB versus `--no-repack` on the same host. Storage reads
 fell from 34.46 to 14.48 GiB and wall time from 76.84 to 32.72 seconds for
 the same 16 generated tokens. First-token latency increased from 7.63 to
-8.97 seconds. This was one run per mode; llama-bench timed out, so there
-is no paired llama.cpp speed result.
+8.97 seconds. This was one run per mode; llama-bench timed out, so that
+trial has no llama.cpp result.
+
+In the [cold 2 GiB OLMoE-1B-7B trial](bench/results/phase14_olmoe/52740895420/README.md)
+on EPYC 9V74, `--stream-weights --moe-cache-mb 0` and the matched pinned
+llama.cpp helper both ran the same five prompt token IDs and eight greedy
+tokens to completion without OOM or swap. Rustllm produced the same token IDs
+and text as llama.cpp, used **142.9 MiB** process VmHWM, read **3.062 GiB**
+from storage versus 6.979 GiB, finished in **7.735 s** versus 18.077 s, and
+decoded **2.4 tok/s** versus 1.728 tok/s. Its prefill/TTFT was slower
+(4.724 s versus 3.767 s). Both cgroups peaked near 1,921 MiB including file
+cache, and llama.cpp process VmHWM was not captured. This is one cold run on
+one shared host, not a universal throughput claim.
 
 The `memory-limit` workflow job now uses a matched real-prompt CPU llama.cpp
 case in place of synthetic `llama-bench`: it builds pinned llama.cpp shared
