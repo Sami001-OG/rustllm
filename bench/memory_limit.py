@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Opt-in cold 4 GiB cgroup v2 memory benchmark for Qwen2.5-7B.
+"""Opt-in cold cgroup v2 memory benchmark for Qwen2.5-7B and the OLMoE 2 GiB gate.
 
-Every engine invocation (`rustllm run/logits/bench` and `llama-bench`) runs in
-its own freshly created cgroup v2 with a hard 4 GiB `memory.max` and
-`memory.swap.max=0`.  The model file is explicitly evicted with
+The default `--profile qwen` runs every engine invocation (`rustllm
+run/logits/bench` and `llama-bench`) in its own freshly created cgroup v2 with
+a hard 4 GiB `memory.max`, `memory.high` 128 MiB below it, and
+`memory.swap.max=0`.  `--profile olmoe` applies the same enforcement with a
+hard 2 GiB cap and defaults to the verified 5-token prompt / 8 decode tokens /
+context 256 / 4 threads workload.  The model file is explicitly evicted with
 POSIX_FADV_DONTNEED and verified non-resident via mincore immediately before
 each run, so peak memory, OOM events, swap and block-device read bytes are
 unambiguous.  The kernel's file-cache and OOM enforcement are probed in small
@@ -41,8 +44,36 @@ ROOT = Path(__file__).resolve().parent.parent
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 MEMORY_LIMIT_BYTES = 4 * 1024 ** 3
 BUDGET_MAX_RAM_MB = 4096
+MEMORY_HIGH_HEADROOM_BYTES = 128 * 1024 ** 2
 LOGIT_COSINE_MIN = 0.99
 DEFAULT_TIMEOUT = 1800
+
+# Profiles keep the historical Qwen defaults intact and add the pinned OLMoE
+# hosted 2 GiB gate without changing the existing command line.
+PROFILES = {
+    "qwen": {
+        "label": "Qwen2.5-7B",
+        "memory_limit_bytes": MEMORY_LIMIT_BYTES,
+        "budget_max_ram_mb": BUDGET_MAX_RAM_MB,
+        "default_prompt_tokens": 21,
+        "default_decode_tokens": 16,
+        "default_ctx_size": 2048,
+        "default_threads": 4,
+        "include_max_ram_run": True,
+        "expected_prompt_ids": None,
+    },
+    "olmoe": {
+        "label": "OLMoE-1B-7B gate",
+        "memory_limit_bytes": 2 * 1024 ** 3,
+        "budget_max_ram_mb": None,
+        "default_prompt_tokens": 5,
+        "default_decode_tokens": 8,
+        "default_ctx_size": 256,
+        "default_threads": 4,
+        "include_max_ram_run": False,
+        "expected_prompt_ids": (510, 5347, 273, 6181, 310),
+    },
+}
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 CGROUP2_SUPER_MAGIC = 0x63677270
 
@@ -335,6 +366,20 @@ def parse_rustllm_run_stats(stderr: str) -> dict:
             "ctx": int(loaded.group(5)),
             "loaded_line": [line for line in text.splitlines() if "prompt_tokens=" in line][-1],
         })
+    moe = re.search(
+        r"moe cache:\s+capacity\s+(\d+)\s+experts\s+\(([0-9.]+)\s+MiB\)\s*\|\s*"
+        r"hits\s+(\d+)\s+misses\s+(\d+)\s+evictions\s+(\d+)\s+prefetches\s+(\d+)",
+        text,
+    )
+    if moe:
+        stats.update({
+            "moe_cache_capacity": int(moe.group(1)),
+            "moe_cache_bytes_mib": float(moe.group(2)),
+            "moe_cache_hits": int(moe.group(3)),
+            "moe_cache_misses": int(moe.group(4)),
+            "moe_cache_evictions": int(moe.group(5)),
+            "moe_cache_prefetches": int(moe.group(6)),
+        })
     return stats
 
 
@@ -580,14 +625,16 @@ class CgroupManager:
         try:
             privileged_write(path / "memory.swap.max", "0\n")
             privileged_write(path / "memory.max", f"{limit}\n")
-            if limit == MEMORY_LIMIT_BYTES:
-                # Start reclaim before the hard cap to leave headroom for
-                # transient page faults. Apply identically to both engines.
-                high = limit - 128 * 1024**2
+            high = limit - MEMORY_HIGH_HEADROOM_BYTES
+            if limit == self.limit_bytes and high > 0:
+                # Start reclaim 128 MiB before the profile's hard cap to leave
+                # headroom for transient page faults. Apply to both engines.
                 privileged_write(path / "memory.high", f"{high}\n")
                 if read_required_int(path / "memory.high", "memory.high") != high:
                     raise UnsupportedError("memory.high readback mismatch")
             enforcement = read_enforcement(path, limit)
+            if limit == self.limit_bytes and high > 0:
+                enforcement["memory_high_bytes"] = high
         except Exception:
             try:
                 privileged_rmdir(path)
@@ -719,6 +766,28 @@ def run_quiet(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise UnsupportedError(f"failed to run {' '.join(cmd)}: {exc}") from exc
+
+
+def tokenize_prompt_ids(rustllm: Path, model: Path, prompt_file: Path) -> list[int]:
+    """Confirm the prompt token IDs with the real CLI tokenizer."""
+    cp = run_quiet(
+        [str(rustllm), "tokenize", "-m", str(model), "--prompt-file", str(prompt_file), "--ids-only"],
+        timeout=120,
+    )
+    if cp.returncode != 0:
+        raise MemoryBenchError(
+            f"rustllm tokenize failed (rc={cp.returncode}): {tail(cp.stderr)}"
+        )
+    lines = [line.strip() for line in (cp.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        raise MemoryBenchError("rustllm tokenize produced no token ID list")
+    try:
+        ids = json.loads(lines[-1])
+    except json.JSONDecodeError as exc:
+        raise MemoryBenchError(f"rustllm tokenize output is not a token ID list: {tail(lines[-1])}") from exc
+    if not isinstance(ids, list) or not all(type(i) is int and i >= 0 for i in ids):
+        raise MemoryBenchError(f"invalid rustllm tokenize IDs: {tail(lines[-1])}")
+    return ids
 
 
 def probe_cli_stream_weights(
@@ -877,12 +946,16 @@ def build_run_cmd(
 
 def build_logits_cmd(
     rustllm: Path, model: Path, prompt_file: Path, threads: int, ctx_size: int,
-    output: Path, *, stream: bool,
+    output: Path, *, stream: bool, token_ids: list[int] | None = None,
 ) -> list[str]:
     cmd = [
-        str(rustllm), "logits", "-m", str(model), "--prompt-file", str(prompt_file),
+        str(rustllm), "logits", "-m", str(model),
         "-t", str(threads), "-c", str(ctx_size), "--kv-cache", "f16", "-o", str(output),
     ]
+    if token_ids is None:
+        cmd.extend(["--prompt-file", str(prompt_file)])
+    else:
+        cmd.extend(["--tokens", ",".join(str(i) for i in token_ids)])
     cmd.append("--stream-weights" if stream else "--no-repack")
     return cmd
 
@@ -948,6 +1021,7 @@ def parse_llama_bench(stdout: str) -> dict:
 
 def validate_run_stats(
     stats: dict, *, expected_prompt_tokens: int, decode_tokens: int, threads: int,
+    require_zero_moe_cache: bool = False,
 ) -> None:
     checks = [
         ("prompt_tokens", stats.get("prompt_tokens"), expected_prompt_tokens),
@@ -959,6 +1033,15 @@ def validate_run_stats(
         f"{name}={actual!r} (expected {expected!r})"
         for name, actual, expected in checks if actual != expected
     ]
+    if require_zero_moe_cache:
+        if stats.get("moe_cache_capacity") != 0:
+            mismatches.append(
+                f"moe_cache_capacity={stats.get('moe_cache_capacity')!r} (expected 0)"
+            )
+        if stats.get("moe_cache_bytes_mib") != 0.0:
+            mismatches.append(
+                f"moe_cache_bytes_mib={stats.get('moe_cache_bytes_mib')!r} (expected 0.0)"
+            )
     if mismatches:
         raise MemoryBenchError("rustllm run stats mismatch: " + ", ".join(mismatches))
 
@@ -978,7 +1061,7 @@ def parse_bench_json_required(stdout: str) -> dict:
 
 def validate_bench_json(
     parsed: dict, *, expected_prompt_tokens: int, decode_tokens: int,
-    threads: int, ctx_size: int,
+    threads: int, ctx_size: int, require_zero_moe_cache: bool = False,
 ) -> None:
     checks = [
         ("prompt_tokens", parsed.get("prompt_tokens"), expected_prompt_tokens),
@@ -994,6 +1077,15 @@ def validate_bench_json(
     ]
     if parsed.get("stream_weights") is not True:
         mismatches.append(f"stream_weights={parsed.get('stream_weights')!r} (expected True)")
+    if require_zero_moe_cache:
+        if parsed.get("moe_cache_capacity") != 0:
+            mismatches.append(
+                f"moe_cache_capacity={parsed.get('moe_cache_capacity')!r} (expected 0)"
+            )
+        if parsed.get("moe_cache_bytes") != 0:
+            mismatches.append(
+                f"moe_cache_bytes={parsed.get('moe_cache_bytes')!r} (expected 0)"
+            )
     if mismatches:
         raise MemoryBenchError("rustllm-bench JSON mismatch: " + ", ".join(mismatches))
 
@@ -1009,16 +1101,27 @@ def save_json(path: Path, value) -> None:
 def write_report(out: Path, summary: dict) -> None:
     manifest = summary.get("manifest", {})
     kernel = summary.get("kernel_probe", {})
+    profile_name = manifest.get("profile", "qwen")
+    profile = PROFILES.get(profile_name, PROFILES["qwen"])
+    limit_bytes = manifest.get("memory_limit_bytes", profile["memory_limit_bytes"])
+    high_bytes = manifest.get(
+        "memory_high_bytes", max(0, limit_bytes - MEMORY_HIGH_HEADROOM_BYTES)
+    )
+    cap_gib = limit_bytes / (1024.0 ** 3)
+    high_mib = high_bytes // (1024 ** 2)
+    budget_max_ram_mb = (manifest.get("workload") or {}).get(
+        "budget_run_max_ram_mb", profile["budget_max_ram_mb"]
+    )
     lines = [
-        "# 4 GiB cgroup v2 memory benchmark (Qwen2.5-7B)",
+        f"# {cap_gib:g} GiB cgroup v2 memory benchmark ({profile['label']})",
         "",
         f"- Status: **{summary.get('status')}** (exit {summary.get('exit_code')})",
         f"- Model: `{manifest.get('model', {}).get('path')}` — "
         f"{manifest.get('model', {}).get('bytes')} bytes",
         f"- Kernel: `{manifest.get('kernel', {}).get('kernel_release')}`; "
         f"cgroup v2 mount `{manifest.get('kernel', {}).get('mount')}`",
-        f"- Enforcement: configured `memory.max={MEMORY_LIMIT_BYTES}` bytes (4 GiB), "
-        f"`memory.high=3968 MiB`, `memory.swap.max=0`; parent subtree_control reused read-only; "
+        f"- Enforcement: configured `memory.max={limit_bytes}` bytes ({cap_gib:g} GiB), "
+        f"`memory.high={high_mib} MiB`, `memory.swap.max=0`; parent subtree_control reused read-only; "
         f"fresh cgroup per run; targeted fadvise+mincore cold check before each run",
         "- Peak accounting: `memory.peak` is reported exactly. `Peak<=cap` is a strict "
         "byte comparison against configured `memory.max`; any transient overshoot is "
@@ -1036,7 +1139,7 @@ def write_report(out: Path, summary: dict) -> None:
         "| Run | Exit | OOM | VmHWM MiB | Peak MiB | Cap MiB | Peak<=cap | Over cap B | Swap B | Read MiB | Read GiB | Read device | Read source | Wall s | Prefill tok/s | TTFT ms | Decode tok/s | Generated |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|",
     ]
-    cap_mib = MEMORY_LIMIT_BYTES / (1024.0 * 1024.0)
+    cap_mib = limit_bytes / (1024.0 * 1024.0)
     for case in summary.get("cases", []):
         stats = case.get("run_stats") or {}
         vm_hwm = stats.get("vm_hwm_mib")
@@ -1055,25 +1158,46 @@ def write_report(out: Path, summary: dict) -> None:
     text_parity = parity.get("text") or {}
     text_budget = parity.get("text_budget") or {}
     logits_parity = parity.get("logits") or {}
-    lines.extend([
+    parity_lines = [
         "",
         "## Parity vs --no-repack baseline",
         "",
         f"- Greedy text exact match: **{text_parity.get('exact_match')}** "
         f"(baseline {text_parity.get('baseline_bytes')} B, stream {text_parity.get('stream_bytes')} B)",
-        f"- Greedy text exact match (baseline vs --stream-weights --max-ram {BUDGET_MAX_RAM_MB}): "
-        f"**{text_budget.get('exact_match')}** "
-        f"(baseline {text_budget.get('baseline_bytes')} B, budget {text_budget.get('stream_bytes')} B)",
+    ]
+    if budget_max_ram_mb is not None:
+        parity_lines.extend([
+            f"- Greedy text exact match (baseline vs --stream-weights --max-ram {budget_max_ram_mb}): "
+            f"**{text_budget.get('exact_match')}** "
+            f"(baseline {text_budget.get('baseline_bytes')} B, budget {text_budget.get('stream_bytes')} B)",
+        ])
+    else:
+        parity_lines.append(
+            "- Greedy text exact match (baseline vs --stream-weights --max-ram): "
+            "omitted for this profile (redundant MoE gate run)"
+        )
+    parity_lines.extend([
         f"- Logits: cosine **{logits_parity.get('cosine')}**, max_abs "
         f"**{logits_parity.get('max_abs')}**, top token "
         f"{logits_parity.get('baseline_top')} vs {logits_parity.get('stream_top')}, "
         f"passed **{logits_parity.get('passed')}**",
-        f"- Generated counts: baseline `{parity.get('generated', {}).get('baseline')}`, "
-        f"stream `{parity.get('generated', {}).get('stream')}`, "
-        f"budget `{parity.get('generated', {}).get('budget')}`, requested "
-        f"`{parity.get('generated', {}).get('requested')}`",
+    ])
+    if budget_max_ram_mb is not None:
+        parity_lines.append(
+            f"- Generated counts: baseline `{parity.get('generated', {}).get('baseline')}`, "
+            f"stream `{parity.get('generated', {}).get('stream')}`, "
+            f"budget `{parity.get('generated', {}).get('budget')}`, requested "
+            f"`{parity.get('generated', {}).get('requested')}`"
+        )
+    else:
+        parity_lines.append(
+            f"- Generated counts: baseline `{parity.get('generated', {}).get('baseline')}`, "
+            f"stream `{parity.get('generated', {}).get('stream')}`, requested "
+            f"`{parity.get('generated', {}).get('requested')}`"
+        )
+    lines.extend(parity_lines + [
         "",
-        "## llama.cpp CPU (same 4 GiB cap, cold file)",
+        f"## llama.cpp CPU (same {cap_gib:g} GiB cap, cold file)",
         "",
     ])
     llama = summary.get("llama_bench") or {}
@@ -1110,6 +1234,13 @@ def write_report(out: Path, summary: dict) -> None:
 
 
 def run_benchmark(args) -> int:
+    profile_name = getattr(args, "profile", "qwen")
+    profile = PROFILES[profile_name]
+    limit_bytes = profile["memory_limit_bytes"]
+    expected_high_bytes = limit_bytes - MEMORY_HIGH_HEADROOM_BYTES
+    budget_max_ram_mb = profile["budget_max_ram_mb"]
+    include_budget_run = profile["include_max_ram_run"]
+    require_zero_moe_cache = profile_name == "olmoe"
     rustllm = Path(args.rustllm).expanduser().resolve()
     if not rustllm.is_file() or not os.access(rustllm, os.X_OK):
         raise UnsupportedError(f"rustllm executable not found or not executable: {rustllm}")
@@ -1136,6 +1267,7 @@ def run_benchmark(args) -> int:
         "schema": 1,
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "platform": platform.platform(),
+        "profile": profile_name,
         "model": {
             "path": str(model), "bytes": model.stat().st_size,
             "backing_device_candidates": model_backing_devices,
@@ -1151,10 +1283,11 @@ def run_benchmark(args) -> int:
             "decode_tokens": args.decode_tokens,
             "ctx_size": args.ctx_size,
             "prompt_tokens_for_llama_bench": args.prompt_tokens,
-            "budget_run_max_ram_mb": BUDGET_MAX_RAM_MB,
+            "budget_run_max_ram_mb": budget_max_ram_mb,
             "timeout_s": args.timeout,
         },
-        "memory_limit_bytes": MEMORY_LIMIT_BYTES,
+        "memory_limit_bytes": limit_bytes,
+        "memory_high_bytes": expected_high_bytes,
         "memory_swap_max_bytes": 0,
         "tools": {
             "rustllm": str(rustllm),
@@ -1163,7 +1296,7 @@ def run_benchmark(args) -> int:
         },
     }
     help_texts = {}
-    manager = CgroupManager()
+    manager = CgroupManager(limit_bytes=limit_bytes)
     cases: list[dict] = []
     errors: list[str] = []
     warnings: list[str] = []
@@ -1178,6 +1311,23 @@ def run_benchmark(args) -> int:
         help_texts["bench"] = probe_cli_stream_weights(
             rustllm_bench, "rustllm-bench", None, ("--stream-weights", "--json"),
         )
+        logit_token_ids = None
+        expected_prompt_ids = profile["expected_prompt_ids"]
+        if expected_prompt_ids is not None:
+            actual_prompt_ids = tokenize_prompt_ids(rustllm, model, prompt_file)
+            manifest["prompts"]["prompt_token_ids"] = actual_prompt_ids
+            manifest["prompts"]["expected_prompt_token_ids"] = list(expected_prompt_ids)
+            if actual_prompt_ids != list(expected_prompt_ids):
+                save_json(out / "manifest.json", manifest)
+                raise MemoryBenchError(
+                    f"OLMoE prompt token IDs mismatch: CLI tokenize returned "
+                    f"{actual_prompt_ids}, expected {list(expected_prompt_ids)}"
+                )
+            if parity_prompt == prompt_file:
+                logit_token_ids = actual_prompt_ids
+            else:
+                logit_token_ids = tokenize_prompt_ids(rustllm, model, parity_prompt)
+            manifest["prompts"]["logit_token_ids"] = logit_token_ids
         root_info = manager.prepare_root()
         manifest["kernel"] = root_info
         save_json(out / "manifest.json", manifest)
@@ -1246,14 +1396,16 @@ def run_benchmark(args) -> int:
                 args.threads, args.ctx_size, stream=True,
             ),
         ))
-        budget_run = store(execute(
-            f"stream-weights-max-ram-{BUDGET_MAX_RAM_MB}-run",
-            build_run_cmd(
-                rustllm, model, prompt_file, args.decode_tokens,
-                args.threads, args.ctx_size, stream=True,
-                max_ram_mb=BUDGET_MAX_RAM_MB,
-            ),
-        ))
+        budget_run = None
+        if include_budget_run:
+            budget_run = store(execute(
+                f"stream-weights-max-ram-{budget_max_ram_mb}-run",
+                build_run_cmd(
+                    rustllm, model, prompt_file, args.decode_tokens,
+                    args.threads, args.ctx_size, stream=True,
+                    max_ram_mb=budget_max_ram_mb,
+                ),
+            ))
         bench_case = store(execute(
             "stream-weights-bench",
             build_bench_cmd(
@@ -1269,6 +1421,7 @@ def run_benchmark(args) -> int:
                     bench_json, expected_prompt_tokens=expected_prompt_tokens,
                     decode_tokens=args.decode_tokens, threads=args.threads,
                     ctx_size=args.ctx_size,
+                    require_zero_moe_cache=require_zero_moe_cache,
                 )
                 bench_case["parsed"] = bench_json
                 bench_case["bench_stats"] = {
@@ -1277,6 +1430,7 @@ def run_benchmark(args) -> int:
                         "prompt_tokens", "generated_tokens", "decode_tokens_measured",
                         "decode_tokens_requested", "ttft_ms", "prefill_ms", "prefill_tok_s",
                         "decode_tok_s", "peak_rss_mb", "stream_weights", "repack",
+                        "moe_cache_capacity", "moe_cache_bytes",
                     )
                 }
             except MemoryBenchError as exc:
@@ -1291,18 +1445,19 @@ def run_benchmark(args) -> int:
             "baseline-logits-no-repack",
             build_logits_cmd(
                 rustllm, model, parity_prompt, args.threads, args.ctx_size,
-                baseline_logits_path, stream=False,
+                baseline_logits_path, stream=False, token_ids=logit_token_ids,
             ),
         ))
         stream_logits = store(execute(
             "stream-weights-logits",
             build_logits_cmd(
                 rustllm, model, parity_prompt, args.threads, args.ctx_size,
-                stream_logits_path, stream=True,
+                stream_logits_path, stream=True, token_ids=logit_token_ids,
             ),
         ))
 
-        for case in (baseline, stream_run, budget_run):
+        run_cases = [baseline, stream_run] + ([budget_run] if budget_run is not None else [])
+        for case in run_cases:
             if case.get("ok"):
                 try:
                     stats = parse_rustllm_run_stats(case.get("stderr", ""))
@@ -1310,6 +1465,7 @@ def run_benchmark(args) -> int:
                     validate_run_stats(
                         stats, expected_prompt_tokens=expected_prompt_tokens,
                         decode_tokens=args.decode_tokens, threads=args.threads,
+                        require_zero_moe_cache=require_zero_moe_cache,
                     )
                 except MemoryBenchError as exc:
                     case["ok"] = False
@@ -1321,16 +1477,15 @@ def run_benchmark(args) -> int:
 
         base_stats = baseline.get("run_stats") or {}
         stream_stats = stream_run.get("run_stats") or {}
-        budget_stats = budget_run.get("run_stats") or {}
+        budget_stats = (budget_run.get("run_stats") or {}) if budget_run is not None else {}
         generated_counts = [
             base_stats.get("generated"),
             stream_stats.get("generated"),
-            budget_stats.get("generated"),
-        ]
+        ] + ([budget_stats.get("generated")] if budget_run is not None else [])
         parity["generated"] = {
             "baseline": generated_counts[0],
             "stream": generated_counts[1],
-            "budget": generated_counts[2],
+            "budget": budget_stats.get("generated"),
             "requested": args.decode_tokens,
             "match": (
                 all(count is not None for count in generated_counts)
@@ -1340,7 +1495,7 @@ def run_benchmark(args) -> int:
         }
         if baseline.get("ok") and stream_run.get("ok"):
             parity["text"] = compare_text(baseline.get("stdout", ""), stream_run.get("stdout", ""))
-        if baseline.get("ok") and budget_run.get("ok"):
+        if budget_run is not None and baseline.get("ok") and budget_run.get("ok"):
             parity["text_budget"] = compare_text(
                 baseline.get("stdout", ""), budget_run.get("stdout", ""),
             )
@@ -1377,12 +1532,12 @@ def run_benchmark(args) -> int:
             save_json(out / f"{llama_case['name']}.json", llama_case)
 
         required_cases = [
-            baseline, stream_run, budget_run, bench_case,
-            baseline_logits, stream_logits,
-        ]
+            baseline, stream_run, bench_case, baseline_logits, stream_logits,
+        ] + ([budget_run] if budget_run is not None else [])
         enforcement_ok = all(
             c.get("swap_current_bytes") == 0
-            and c.get("enforcement", {}).get("memory_max_bytes") == MEMORY_LIMIT_BYTES
+            and c.get("enforcement", {}).get("memory_max_bytes") == limit_bytes
+            and c.get("enforcement", {}).get("memory_high_bytes") == expected_high_bytes
             and c.get("enforcement", {}).get("memory_swap_max_bytes") == 0
             and c.get("enforcement", {}).get("fresh_cgroup") is True
             and len(c.get("cold_eviction", [])) == 1
@@ -1408,7 +1563,10 @@ def run_benchmark(args) -> int:
             )
         parity_ok = bool(
             parity["text"] and parity["text"].get("exact_match")
-            and parity.get("text_budget") and parity["text_budget"].get("exact_match")
+            and (
+                budget_run is None
+                or (parity.get("text_budget") and parity["text_budget"].get("exact_match"))
+            )
             and parity["logits"] and parity["logits"].get("passed")
             and parity["generated"].get("match")
         )
@@ -1425,6 +1583,8 @@ def run_benchmark(args) -> int:
         )
         summary = {
             "schema": 1,
+            "profile": profile_name,
+            "memory_limit_bytes": limit_bytes,
             "status": "passed" if passed else "failed",
             "exit_code": 0 if passed else 1,
             "manifest": manifest,
@@ -1442,6 +1602,8 @@ def run_benchmark(args) -> int:
     except UnsupportedError as exc:
         failure = {
             "schema": 1,
+            "profile": profile_name,
+            "memory_limit_bytes": limit_bytes,
             "status": "unsupported",
             "exit_code": 2,
             "manifest": manifest,
@@ -1461,6 +1623,8 @@ def run_benchmark(args) -> int:
     except MemoryBenchError as exc:
         failure = {
             "schema": 1,
+            "profile": profile_name,
+            "memory_limit_bytes": limit_bytes,
             "status": "failed",
             "exit_code": 1,
             "manifest": manifest,
@@ -1481,19 +1645,31 @@ def run_benchmark(args) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=tuple(PROFILES), default="qwen")
     parser.add_argument("-m", "--model", required=True, type=Path)
     parser.add_argument("--rustllm", default=str(ROOT / "target/release/rustllm"))
     parser.add_argument("--rustllm-bench", type=Path, default=None)
     parser.add_argument("--llama-bench", default=None)
     parser.add_argument("--prompt-file", required=True, type=Path)
     parser.add_argument("--parity-prompt-file", type=Path, default=None)
-    parser.add_argument("--prompt-tokens", type=int, required=True)
-    parser.add_argument("--decode-tokens", type=int, default=16)
-    parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--ctx-size", type=int, default=2048)
+    parser.add_argument("--prompt-tokens", type=int, default=None)
+    parser.add_argument("--decode-tokens", type=int, default=None)
+    parser.add_argument("--threads", type=int, default=None)
+    parser.add_argument("--ctx-size", type=int, default=None)
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     parser.add_argument("-o", "--out", required=True, type=Path)
     args = parser.parse_args(argv)
+    profile = PROFILES[args.profile]
+    if args.prompt_tokens is None:
+        if args.profile == "qwen":
+            parser.error("the following arguments are required: --prompt-tokens")
+        args.prompt_tokens = profile["default_prompt_tokens"]
+    if args.decode_tokens is None:
+        args.decode_tokens = profile["default_decode_tokens"]
+    if args.threads is None:
+        args.threads = profile["default_threads"]
+    if args.ctx_size is None:
+        args.ctx_size = profile["default_ctx_size"]
     if args.parity_prompt_file is None:
         args.parity_prompt_file = args.prompt_file
     for name in ("decode_tokens", "threads", "ctx_size", "timeout"):

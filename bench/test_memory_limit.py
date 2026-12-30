@@ -182,6 +182,39 @@ class CgroupParsingTest(unittest.TestCase):
                 self.assertIn("memory", info["subtree_control"])
                 self.assertIn("io", info["subtree_control"])
 
+    def test_create_writes_profile_high_128_mib_below_2_gib_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            limit = 2 * 1024 ** 3
+            writes = {}
+
+            def fake_mkdir(path):
+                Path(path).mkdir()
+
+            def fake_write(path, text):
+                Path(path).write_text(text, encoding="utf-8")
+                writes[Path(path).name] = text.strip()
+
+            def fake_rmdir(path):
+                Path(path).rmdir()
+
+            manager = ml.CgroupManager(root=root, limit_bytes=limit)
+            enforcement = {
+                "memory_max_bytes": limit,
+                "memory_swap_max_bytes": 0,
+                "fresh_cgroup": True,
+            }
+            with mock.patch.object(ml, "privileged_mkdir", side_effect=fake_mkdir), \
+                    mock.patch.object(ml, "privileged_write", side_effect=fake_write), \
+                    mock.patch.object(ml, "privileged_rmdir", side_effect=fake_rmdir), \
+                    mock.patch.object(ml, "read_enforcement", return_value=enforcement):
+                _, result = manager.create()
+            self.assertEqual(writes["memory.max"], str(limit))
+            self.assertEqual(writes["memory.high"], str(limit - 128 * 1024 ** 2))
+            self.assertEqual(writes["memory.swap.max"], "0")
+            self.assertEqual(result["memory_high_bytes"], limit - 128 * 1024 ** 2)
+            self.assertEqual(result["memory_max_bytes"], limit)
+
 
 class StatsAndParityTest(unittest.TestCase):
     def test_parse_run_stats_including_ttft_generated_and_vmhwm(self):
@@ -303,6 +336,77 @@ class StatsAndParityTest(unittest.TestCase):
         self.assertEqual(llama[llama.index("-o") + 1], "json")
         self.assertEqual(llama[llama.index("-ngl") + 1], "0")
 
+        olmoe_logits = ml.build_logits_cmd(
+            rustllm, model, prompt, 4, 256, Path("/out/c.bin"), stream=True,
+            token_ids=[510, 5347, 273, 6181, 310],
+        )
+        self.assertIn("--tokens", olmoe_logits)
+        self.assertEqual(
+            olmoe_logits[olmoe_logits.index("--tokens") + 1],
+            "510,5347,273,6181,310",
+        )
+        self.assertNotIn("--prompt-file", olmoe_logits)
+
+    def test_tokenize_prompt_ids_uses_cli_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tok = Path(tmp) / "fake-rustllm"
+            tok.write_text("#!/bin/sh\nprintf '[510, 5347, 273, 6181, 310]\\n'\n")
+            tok.chmod(0o755)
+            self.assertEqual(
+                ml.tokenize_prompt_ids(tok, Path("/models/m.gguf"), Path("/prompts/p.txt")),
+                [510, 5347, 273, 6181, 310],
+            )
+            bad = Path(tmp) / "bad-rustllm"
+            bad.write_text("#!/bin/sh\nprintf 'not-ids\\n'\n")
+            bad.chmod(0o755)
+            with self.assertRaises(ml.MemoryBenchError):
+                ml.tokenize_prompt_ids(bad, Path("/models/m.gguf"), Path("/prompts/p.txt"))
+
+    def test_validate_zero_heap_moe_cache_for_run_and_bench(self):
+        stderr = (
+            "loaded in 1 ms | prompt_tokens=5 | threads=4 backend=Auto kv=F16 ctx=256\n"
+            "prefill 1.0 ms (5.0 tok/s) | TTFT 1.0 ms | decode 7 tok in 1.0 ms "
+            "(7.0 tok/s) | generated 8 | VmHWM n/a\n"
+            "moe cache: capacity 0 experts (0.0 MiB) | hits 0 misses 128 evictions 0 prefetches 128\n"
+        )
+        stats = ml.parse_rustllm_run_stats(stderr)
+        self.assertEqual(stats["moe_cache_capacity"], 0)
+        self.assertEqual(stats["moe_cache_bytes_mib"], 0.0)
+        ml.validate_run_stats(
+            stats, expected_prompt_tokens=5, decode_tokens=8, threads=4,
+            require_zero_moe_cache=True,
+        )
+        with self.assertRaises(ml.MemoryBenchError):
+            ml.validate_run_stats(
+                {**stats, "moe_cache_capacity": 1},
+                expected_prompt_tokens=5, decode_tokens=8, threads=4,
+                require_zero_moe_cache=True,
+            )
+        with self.assertRaises(ml.MemoryBenchError):
+            ml.validate_run_stats(
+                {**stats, "moe_cache_bytes_mib": 0.5},
+                expected_prompt_tokens=5, decode_tokens=8, threads=4,
+                require_zero_moe_cache=True,
+            )
+
+        valid = {
+            "prompt_tokens": 5, "threads": 4, "ctx_size": 256,
+            "decode_tokens_requested": 9, "decode_tokens_measured": 8,
+            "generated_tokens": 9, "stream_weights": True,
+            "moe_cache_capacity": 0, "moe_cache_bytes": 0,
+        }
+        ml.validate_bench_json(
+            valid, expected_prompt_tokens=5, decode_tokens=8, threads=4, ctx_size=256,
+            require_zero_moe_cache=True,
+        )
+        for patch in ({"moe_cache_capacity": 1}, {"moe_cache_bytes": 64}):
+            with self.assertRaises(ml.MemoryBenchError):
+                ml.validate_bench_json(
+                    {**valid, **patch},
+                    expected_prompt_tokens=5, decode_tokens=8, threads=4, ctx_size=256,
+                    require_zero_moe_cache=True,
+                )
+
     def test_report_exposes_vmhwm_wall_read_gib_and_budget_parity(self):
         with tempfile.TemporaryDirectory() as tmp:
             summary = {
@@ -347,6 +451,104 @@ class StatsAndParityTest(unittest.TestCase):
             self.assertIn("62.172", report)
             self.assertIn("--max-ram 4096", report)
             self.assertIn("budget `16`", report)
+
+    def test_report_describes_olmoe_2gib_gate_without_budget_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            limit = 2 * 1024 ** 3
+            summary = {
+                "status": "passed",
+                "exit_code": 0,
+                "manifest": {
+                    "profile": "olmoe",
+                    "memory_limit_bytes": limit,
+                    "memory_high_bytes": limit - 128 * 1024 ** 2,
+                    "model": {"path": "/tmp/olmoe.gguf", "bytes": 4213512672},
+                    "kernel": {"kernel_release": "test", "mount": "/sys/fs/cgroup"},
+                    "workload": {"budget_run_max_ram_mb": None},
+                },
+                "kernel_probe": {},
+                "cases": [{
+                    "name": "stream-weights-run",
+                    "exit_status": 0, "oom_killed": False,
+                    "peak_memory_mib": 2048.0, "peak_at_or_below_limit": True,
+                    "peak_over_configured_max_bytes": 0,
+                    "swap_current_bytes": 0,
+                    "storage_read_mib": 100.0, "storage_read_gib": 0.1,
+                    "storage_read_device": "259:0",
+                    "storage_read_source": "backing_device:259:0",
+                    "duration_s": 10.0,
+                    "run_stats": {
+                        "vm_hwm_mib": 700.0, "prefill_tok_s": 2.0,
+                        "ttft_ms": 2500.0, "decode_tok_s": 1.5, "generated": 8,
+                    },
+                }],
+                "parity": {
+                    "text": {"exact_match": True, "baseline_bytes": 17, "stream_bytes": 17},
+                    "logits": {"passed": True, "cosine": 1.0, "max_abs": 0.0,
+                               "baseline_top": 7785, "stream_top": 7785},
+                    "generated": {"baseline": 8, "stream": 8, "budget": None, "requested": 8},
+                },
+                "llama_bench": {"skipped": True},
+                "warnings": [], "errors": [],
+            }
+            out = Path(tmp)
+            ml.write_report(out, summary)
+            report = (out / "report.md").read_text(encoding="utf-8")
+            self.assertIn("# 2 GiB cgroup v2 memory benchmark (OLMoE-1B-7B gate)", report)
+            self.assertIn(f"`memory.max={limit}` bytes (2 GiB)", report)
+            self.assertIn("`memory.high=1920 MiB`", report)
+            self.assertIn("omitted for this profile", report)
+            self.assertIn("baseline `8`, stream `8`", report)
+            self.assertNotIn("--max-ram 2048", report)
+
+    def test_olmoe_profile_cli_defaults_and_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            with mock.patch.object(ml, "run_benchmark", return_value=0) as run:
+                rc = ml.main([
+                    "--profile", "olmoe", "-m", "m.gguf",
+                    "--prompt-file", "p.txt", "-o", str(out),
+                ])
+            self.assertEqual(rc, 0)
+            args = run.call_args.args[0]
+            self.assertEqual(args.profile, "olmoe")
+            self.assertEqual(args.prompt_tokens, 5)
+            self.assertEqual(args.decode_tokens, 8)
+            self.assertEqual(args.ctx_size, 256)
+            self.assertEqual(args.threads, 4)
+
+            with mock.patch.object(ml, "run_benchmark", return_value=0) as run:
+                ml.main([
+                    "--profile", "olmoe", "--prompt-tokens", "6",
+                    "--decode-tokens", "4", "--ctx-size", "128", "--threads", "2",
+                    "-m", "m.gguf", "--prompt-file", "p.txt", "-o", str(out),
+                ])
+            args = run.call_args.args[0]
+            self.assertEqual(
+                (args.prompt_tokens, args.decode_tokens, args.ctx_size, args.threads),
+                (6, 4, 128, 2),
+            )
+
+            with mock.patch.object(ml, "run_benchmark", return_value=0) as run:
+                ml.main([
+                    "--profile", "qwen", "--prompt-tokens", "21",
+                    "-m", "m.gguf", "--prompt-file", "p.txt", "-o", str(out),
+                ])
+            args = run.call_args.args[0]
+            self.assertEqual(args.profile, "qwen")
+            self.assertEqual(
+                (args.prompt_tokens, args.decode_tokens, args.ctx_size, args.threads),
+                (21, 16, 2048, 4),
+            )
+
+            with mock.patch.object(ml, "run_benchmark", return_value=0), \
+                    mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as raised:
+                    ml.main([
+                        "--profile", "qwen", "-m", "m.gguf",
+                        "--prompt-file", "p.txt", "-o", str(out),
+                    ])
+            self.assertEqual(raised.exception.code, 2)
 
     def test_validate_run_stats_enforces_prompt_and_generated_counts(self):
         stats = {
