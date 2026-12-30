@@ -5,6 +5,8 @@ Machine-readable source of truth: [`manifest.json`](manifest.json).
 
 This document identifies the exact artifact, the independent reference sources, what is required for text-only generation, and what rustllm still lacks. All URLs and hashes below come from Hugging Face / GitHub API metadata, the pinned `convert.log`, and pinned source files. No model weights were downloaded locally.
 
+> **Q02 update:** the real GGUF metadata and tensor inventory have now been extracted with bounded HTTP Range reads. See [`INVENTORY.md`](INVENTORY.md) and [`inventory.json`](inventory.json). This file remains the Q01 checkpoint-pinning record.
+
 ## 1. Pinned sources
 
 | Item | Pinned value |

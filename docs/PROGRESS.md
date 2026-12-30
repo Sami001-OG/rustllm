@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Q02 — inspect real Qwen4 GGUF metadata with a bounded, metadata-only range inspector; start by reading this handoff and `docs/qwen4/{manifest.json,COMPATIBILITY.md}`.
+NEXT: Q03 — build independent Qwen4 numerical fixtures from the pinned Transformers reference; start by verifying the pinned source and writing a tiny deterministic Python reference/generator without using rustllm output as truth.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -58,4 +58,31 @@ Remaining risk or blocker:
 - No free hosted storage/RAM/bandwidth verified; 40 GiB free recommended (30.64 GiB artifact + ~9.36 GiB headroom). No local download.
 - No rustllm Qwen4 architecture support yet.
 NEXT: Q02 — read docs/qwen4/manifest.json and docs/qwen4/COMPATIBILITY.md, then build the bounded metadata-only GGUF inspector in scripts/ with synthetic tests and inspect the pinned Q4_K_M shards via HTTP Range.
+```
+
+```text
+Task / status / date: Q02 — inspect real Qwen4 GGUF metadata with a bounded, metadata-only Range inspector / DONE / 2026-12-30
+Base commit and branch: 9e07de2 (Q01 commit) / qwen4-q01-checkpoint
+Files changed: scripts/gguf_inspect.py, scripts/test_gguf_inspect.py, docs/qwen4/inventory.json, docs/qwen4/INVENTORY.md; docs/qwen4/manifest.json (inventory linkage and unknowns), docs/qwen4/COMPATIBILITY.md (Q02 update note), docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Inspected Qwen4-35B-A3B-GGUF Q4_K_M at revision 3491e7cd686ae33d406931faf76db98fc6cb9c06; convert.log sha256 f09e13a82ef36e034cf1c14b1785f37eada8718ba4b3e3248b84a1f4e77963f5.
+- Synthetic split fixtures in scripts/test_gguf_inspect.py; independent local llama-gguf (version 1.2.0 build 0).
+Commands actually run and outcomes (including skips):
+- python3 scripts/gguf_inspect.py manifest --manifest docs/qwen4/manifest.json --out docs/qwen4/inventory.json -> exit 0; all_checks_passed=True; 3 shards, 882 tensors, 43 families; no prerequisite tickets.
+- Resource use: 14 HTTP Range requests, 11,079,107 response bytes (10.57 MiB) total; 32 MiB cap not exceeded; no tensor payload requested or saved; no full weights downloaded.
+- Reconciliation: shard bytes 32,897,838,496 = manifest total; tensor payload bytes 32,886,833,664 + data_offset sum 11,004,832 = 32,897,838,496; trailing 0; split.no [0,1,2], split.count [3,3,3], split.tensors.count [882,882,882]; actual tensor counts [0,118,764]; types F32 324, Q4_K 120, IQ4_NL 1, Q8_0 304, BF16 133; general.architecture=qwen4exp; file_type=15.
+- python3 -m unittest discover -s scripts -p 'test_*.py' -v -> 11 tests OK; independent llama-gguf test executed and passed (not skipped).
+- Independent convert.log cross-check (manual Python script): 882/882 tensor names, dims and final types match; type counts match.
+- python3 -m unittest discover -s bench -p 'test_*.py' -> 67 tests OK.
+- python3 -m py_compile scripts/gguf_inspect.py scripts/test_gguf_inspect.py -> OK; python3 -m json.tool docs/qwen4/{manifest.json,inventory.json} -> OK; git diff --check -> OK.
+- Skips/not run: no Rust tests/checks (Q02 scope had no Rust changes); text-only execution, tokenizer parity and hosted storage check remain NOT RUN.
+Expected vs observed; first discrepancy if any:
+- Expected all model weights in one header/shard? Observed shard 00001 is metadata-only (0 tensors, 63 metadata keys, data_offset=file_size=10,948,032); shard 00002 has 118 tensors including per_layer_token_embd.weight IQ4_NL [128,160003584] = 11,520,258,048 bytes (10.73 GiB); shard 00003 has 764 tensors. Shards 00002/00003 carry only three split keys.
+- First merge run reported two false problems: (1) convert.log type names are lower-case (q4_K/q8_0) vs canonical Q4_K/Q8_0, fixed by case-insensitive comparison; (2) split.no differs by design across shards, fixed to check per-shard consistency separately. Final run all_checks_passed=True.
+- Actual general.file_type is 15 (Q4_K_M), not the BF16 source log's 32.
+Remaining risk or blocker:
+- Tokenizer parity (GGUF gpt2/qwen4 + compatibility chat template vs official tiktoken Qwen4Tokenizer) unresolved; Q05.
+- No Qwen4 execution or rustllm architecture support yet; Q03–Q11 still required.
+- Hosted storage/RAM/bandwidth not verified; 40 GiB free recommendation unchanged.
+NEXT: Q03 — read docs/qwen4/{INVENTORY.md,COMPATIBILITY.md,manifest.json}; verify the pinned Transformers reference file and build a deterministic tiny Python reference/fixture generator with independent expected intermediates (multi-token prefix, single-token continuation, reset, compression-group boundary).
 ```

@@ -185,7 +185,11 @@
         "required_for_text": true
       }
     ],
-    "quantization_evidence": "convert.log line 3308 runs llama-quantize --keep-split --pure ... --outfile Qwen4-35B-A3B-Q4_K_M.gguf Q4_K; line 3802 records per_layer_token_embd.weight converting to iq4_nl; README.md line 26 describes the release."
+    "quantization_evidence": "convert.log line 3308 runs llama-quantize --keep-split --pure ... --outfile Qwen4-35B-A3B-Q4_K_M.gguf Q4_K; line 3802 records per_layer_token_embd.weight converting to iq4_nl; README.md line 26 describes the release.",
+    "inventory_file": "docs/qwen4/inventory.json",
+    "inventory_doc": "docs/qwen4/INVENTORY.md",
+    "verified_actual_file_type": 15,
+    "verified_shard_tensor_counts": [0, 118, 764]
   },
   "auxiliary_assets": [
     {
@@ -346,7 +350,7 @@
     ]
   },
   "unknowns": [
-    "Exact per-tensor shapes, offsets, quant types and shard ownership have not been extracted from the GGUF; Q02 must do that with a bounded inspector.",
+    "Q02 completed the header-level metadata and tensor inventory (docs/qwen4/INVENTORY.md, docs/qwen4/inventory.json): 882 tensors, 43 mapped families, no unknown quant types, shard totals reconcile.",
     "Text-only execution without mmproj/MTP has not been independently run.",
     "Tokenizer parity between GGUF metadata and the official tiktoken Qwen4Tokenizer is unverified; official docs warn Jinja compatibility tokenization can differ from reference IDs.",
     "llama.cpp d6affb5 is evidenced by convert.log; whether a newer revision is needed for a specific reference run is not tested here.",
