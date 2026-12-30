@@ -856,19 +856,26 @@ fn plan_inventory(
     }
 
     // ---- GPU / hybrid layer split ----------------------------------------
+    // Stream mode is CPU-only: never offload/pin layers or subtract weights
+    // from the CPU footprint even if a GPU backend/VRAM budget is present.
     let live_gpu = budget.gpu_free_vram_bytes.or_else(|| gpu.map(|g| g.free_bytes));
-    let gpu_planned = budget.gpu_backend_active || live_gpu.is_some() || budget.max_vram_bytes.is_some();
-    let gpu_usable_vram = match (live_gpu, budget.max_vram_bytes) {
-        (Some(free), Some(cap)) => {
-            let reserve = safety_reserve_bytes(free, budget.safety_fraction, budget.safety_min_bytes);
-            free.saturating_sub(reserve).min(cap)
+    let gpu_planned = !budget.stream_weights
+        && (budget.gpu_backend_active || live_gpu.is_some() || budget.max_vram_bytes.is_some());
+    let gpu_usable_vram = if budget.stream_weights {
+        0
+    } else {
+        match (live_gpu, budget.max_vram_bytes) {
+            (Some(free), Some(cap)) => {
+                let reserve = safety_reserve_bytes(free, budget.safety_fraction, budget.safety_min_bytes);
+                free.saturating_sub(reserve).min(cap)
+            }
+            (Some(free), None) => {
+                let reserve = safety_reserve_bytes(free, budget.safety_fraction, budget.safety_min_bytes);
+                free.saturating_sub(reserve)
+            }
+            (None, Some(cap)) => cap,
+            (None, None) => 0,
         }
-        (Some(free), None) => {
-            let reserve = safety_reserve_bytes(free, budget.safety_fraction, budget.safety_min_bytes);
-            free.saturating_sub(reserve)
-        }
-        (None, Some(cap)) => cap,
-        (None, None) => 0,
     };
     if budget.max_vram_bytes.is_some() && !budget.gpu_backend_active {
         warnings.push(
@@ -932,7 +939,7 @@ fn plan_inventory(
     // Only an active GPU backend actually removes layer weights/KV from the
     // CPU resident set; `--max-vram` without a GPU backend is a projection
     // and must not make a non-fitting CPU model look like it fits.
-    let cpu_offloaded_layers = if budget.gpu_backend_active {
+    let cpu_offloaded_layers = if budget.gpu_backend_active && !budget.stream_weights {
         gpu_layers_pinned
     } else {
         0
@@ -1011,9 +1018,13 @@ fn plan_inventory(
         runtime_overhead_bytes: overhead,
         planned_cpu_bytes,
         fits_cpu,
-        gpu_backend_active: budget.gpu_backend_active,
+        gpu_backend_active: budget.gpu_backend_active && !budget.stream_weights,
         gpu_planned,
-        gpu_available_vram_bytes: live_gpu.or(budget.max_vram_bytes),
+        gpu_available_vram_bytes: if budget.stream_weights {
+            None
+        } else {
+            live_gpu.or(budget.max_vram_bytes)
+        },
         gpu_usable_vram_bytes: gpu_usable_vram,
         gpu_layers_requested: budget.gpu_layers,
         gpu_layers_total,
@@ -1334,6 +1345,37 @@ mod tests {
         // Defaults remain non-streaming and the old planner choice is intact.
         let default = plan_inventory(&cfg, &inv, &BudgetConfig::default(), sys(4096), None, false, 0);
         assert_ne!(default.repack, PlannedRepack::Stream);
+    }
+
+    #[test]
+    fn streaming_plan_ignores_active_gpu_and_keeps_cpu_footprint() {
+        let cfg = mini_cfg();
+        let inv = mini_inventory(&cfg);
+        let budget = BudgetConfig {
+            requested_ctx: 128,
+            prefill_batch: 4,
+            stream_weights: true,
+            max_ram_bytes: Some(200 * MIB),
+            gpu_backend_active: true,
+            gpu_free_vram_bytes: Some(1024 * MIB),
+            max_vram_bytes: Some(512 * MIB),
+            gpu_layers: GpuLayersMode::Fixed(4),
+            ..Default::default()
+        };
+        let plan = plan_inventory(&cfg, &inv, &budget, sys(4096), None, false, 0);
+        assert_eq!(plan.repack, PlannedRepack::Stream);
+        assert!(!plan.gpu_planned);
+        assert!(!plan.gpu_backend_active);
+        assert_eq!(plan.gpu_usable_vram_bytes, 0);
+        assert!(plan.gpu_available_vram_bytes.is_none());
+        assert_eq!(plan.gpu_layers_pinned, 0);
+        assert_eq!(plan.gpu_weights_bytes, 0);
+        assert_eq!(plan.gpu_kv_bytes, 0);
+        assert_eq!(plan.gpu_layer_bytes_total, 0);
+        // All layers remain in the CPU streaming working set (base 80 + max
+        // layer 80 MiB); an offloaded-layer bug would shrink this to 80 MiB.
+        assert_eq!(plan.weights_peak_bytes, 160 * MIB);
+        assert!(plan.fits_cpu);
     }
 
     #[test]

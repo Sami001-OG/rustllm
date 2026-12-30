@@ -474,6 +474,16 @@ fn parse_args() -> Result<Option<Args>, String> {
     if a.speculate_ngram && a.cmd != Cmd::Run {
         return Err("--speculate-ngram is only supported by the run subcommand".into());
     }
+    if a.stream_weights {
+        if a.cmd == Cmd::Logits && a.max_ram_mb.is_some() {
+            return Err("--stream-weights with --max-ram is not supported by logits".into());
+        }
+        if a.gpu_strict || matches!(a.gpu_layers, GpuLayersMode::Fixed(n) if n > 0) {
+            return Err(
+                "--stream-weights is CPU-only and conflicts with --gpu-strict/--gpu-layers".into(),
+            );
+        }
+    }
     Ok(Some(a))
 }
 
@@ -1647,7 +1657,7 @@ fn print_memory_plan(p: &MemoryPlan, model_path: &str) {
 #[inline(never)]
 fn cmd_plan(a: &Args) -> Result<(), String> {
     let model = a.model()?;
-    let probe_res = if a.gpu_layers == GpuLayersMode::Off {
+    let probe_res = if a.stream_weights || a.gpu_layers == GpuLayersMode::Off {
         Ok(None)
     } else {
         gpu::probe_gpu()
