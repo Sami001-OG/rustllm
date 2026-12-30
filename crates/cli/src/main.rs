@@ -544,12 +544,15 @@ impl Args {
 }
 
 fn format_chat_prompt(tok: &Tokenizer, model_name: &str, prompt: &str, system: Option<&str>) -> String {
-    let specials: Vec<&str> = tok.special_tokens().map(|(s, _)| s).collect();
-    if specials.contains(&"<|im_start|>") {
+    if tok.special_tokens().any(|(s, _)| s == "<|im_start|>") {
         // ChatML (Qwen2.5, SmolLM2, etc.)
-        let default_sys = if model_name.to_ascii_lowercase().contains("qwen") {
+        let name = model_name.as_bytes();
+        let has = |needle: &[u8]| {
+            name.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+        };
+        let default_sys = if has(b"qwen") {
             Some("You are Qwen, created by Alibaba Cloud. You are a helpful assistant.")
-        } else if model_name.to_ascii_lowercase().contains("smol") {
+        } else if has(b"smol") {
             Some("You are a helpful AI assistant named SmolLM, trained by Hugging Face")
         } else {
             None
@@ -565,7 +568,7 @@ fn format_chat_prompt(tok: &Tokenizer, model_name: &str, prompt: &str, system: O
         s.push_str(prompt);
         s.push_str("<|im_end|>\n<|im_start|>assistant\n");
         s
-    } else if specials.contains(&"<|start_header_id|>") {
+    } else if tok.special_tokens().any(|(s, _)| s == "<|start_header_id|>") {
         // Llama-3 style. The tokenizer adds BOS by default for llama-bpe
         // (unless metadata disables it); only embed the explicit token if the
         // tokenizer will not add it itself.
@@ -618,17 +621,15 @@ fn cmd_tokenize(a: &Args) -> Result<(), String> {
 fn cmd_inspect(a: &Args) -> Result<(), String> {
     let policy = a.alignment();
     let gguf = GgufFile::open(a.model()?, policy).map_err(err_string)?;
-    println!("GGUF version:      {}", gguf.version());
-    println!("File size:         {} bytes ({:.2} MiB)", gguf.bytes().len(), gguf.bytes().len() as f64 / 1048576.0);
-    println!("Tensors:           {}", gguf.tensor_infos().len());
-    println!("Declared alignment:{} bytes", gguf.alignment());
     println!(
-        "Data section:      file offset {} (mod 64 = {})",
+        "GGUF version:      {}\nFile size:         {} bytes ({:.2} MiB)\nTensors:           {}\nDeclared alignment:{} bytes\nData section:      file offset {} (mod 64 = {})\nCache-line (64B):  {}",
+        gguf.version(),
+        gguf.bytes().len(),
+        gguf.bytes().len() as f64 / 1048576.0,
+        gguf.tensor_infos().len(),
+        gguf.alignment(),
         gguf.data_offset(),
-        gguf.data_offset() % 64
-    );
-    println!(
-        "Cache-line (64B):  {}",
+        gguf.data_offset() % 64,
         if gguf.is_cacheline_aligned() { "aligned" } else { "not fully aligned (GGUF 32B layout)" }
     );
     let mut counts: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
@@ -658,11 +659,11 @@ fn cmd_inspect(a: &Args) -> Result<(), String> {
         Ok(model) => {
             let c = model.config();
             println!(
-                "Config:            arch={} layers={} embd={} ffn={} heads={} kv_heads={} head_dim={} rope_dim={} theta={} eps={:e} rope_layout={:?} vocab={} ctx_train={}",
+                "Config:            arch={} layers={} embd={} ffn={} heads={} kv_heads={} head_dim={} rope_dim={} theta={} eps={:e} rope_layout={:?} vocab={} ctx_train={}\nKV bytes/token (FP32 equiv): {}",
                 c.arch.name(), c.n_layers, c.n_embd, c.n_ffn, c.n_head, c.n_head_kv, c.head_dim,
-                c.rope_dim, c.rope_theta, c.rms_eps, c.rope_layout, c.n_vocab, c.n_ctx_train
+                c.rope_dim, c.rope_theta, c.rms_eps, c.rope_layout, c.n_vocab, c.n_ctx_train,
+                c.kv_bytes_per_token_f32()
             );
-            println!("KV bytes/token (FP32 equiv): {}", c.kv_bytes_per_token_f32());
             match &c.rope_freqs {
                 Some(f) => println!("RoPE frequency factors: {} entries (rope_freqs.weight)", f.len()),
                 None => println!("RoPE frequency factors: none"),
@@ -705,7 +706,7 @@ fn cmd_logits(a: &Args) -> Result<(), String> {
     };
     let model = Model::load_with_repack(a.model()?, a.alignment(), repack).map_err(err_string)?;
     let tok = Tokenizer::from_gguf(model.gguf()).map_err(err_string)?;
-    let model_name = model.gguf().get_str_opt("general.name").unwrap_or("").to_string();
+    let model_name = model.gguf().get_str_opt("general.name").unwrap_or("");
     let ids: Vec<u32> = if let Some(list) = &a.tokens {
         let mut v = Vec::new();
         for part in list.split(',') {
@@ -719,7 +720,7 @@ fn cmd_logits(a: &Args) -> Result<(), String> {
     } else {
         let mut prompt = a.prompt_text()?;
         if a.chat {
-            prompt = format_chat_prompt(&tok, &model_name, &prompt, a.system.as_deref());
+            prompt = format_chat_prompt(&tok, model_name, &prompt, a.system.as_deref());
         }
         tok.encode_ex(&prompt, a.parse_special)
     };
@@ -730,15 +731,25 @@ fn cmd_logits(a: &Args) -> Result<(), String> {
     let mut logits = vec![0.0f32; tok.vocab_size()];
     engine.prefill(&ids, &mut logits).map_err(err_string)?;
 
-    // Top-5 summary.
-    let mut top: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-    top.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    top.truncate(5);
-    println!("tokens={} ids={ids:?}", ids.len());
-    println!("top5={top:?}");
+    // Top-5 summary (linear fixed-size scan avoids monomorphizing a full sort).
+    let mut top: Vec<(usize, f32)> = Vec::with_capacity(5);
+    for (idx, &val) in logits.iter().enumerate() {
+        let pos = top
+            .iter()
+            .position(|&(_, cur)| {
+                val.partial_cmp(&cur).unwrap_or(std::cmp::Ordering::Equal)
+                    == std::cmp::Ordering::Greater
+            })
+            .unwrap_or(top.len());
+        if pos < 5 {
+            top.insert(pos, (idx, val));
+            top.truncate(5);
+        }
+    }
+    println!("tokens={} ids={ids:?}\ntop5={top:?}", ids.len());
 
-    let out_path = a.output.clone().unwrap_or_else(|| "logits.bin".to_string());
-    let mut f = File::create(&out_path).map_err(|e| format!("failed to create `{out_path}`: {e}"))?;
+    let out_path = a.output.as_deref().unwrap_or("logits.bin");
+    let mut f = File::create(out_path).map_err(|e| format!("failed to create `{out_path}`: {e}"))?;
     let mut bytes = Vec::with_capacity(logits.len() * 4);
     for v in &logits {
         bytes.extend_from_slice(&v.to_le_bytes());
@@ -1169,7 +1180,7 @@ fn run_spec_draft<W: Write>(
 }
 
 #[inline(never)]
-fn cmd_run(a: &Args) -> Result<(), String> {
+fn probe_cli_gpu(a: &Args) -> Result<Option<gpu::GpuProbe>, String> {
     let probe_res = if a.stream_weights || a.gpu_layers == GpuLayersMode::Off {
         Ok(None)
     } else {
@@ -1192,26 +1203,34 @@ fn cmd_run(a: &Args) -> Result<(), String> {
             "--gpu-strict requires a binary built with --features cuda|metal|vulkan".into()
         });
     }
-    let want_gpu = gpu_probe.is_some() && a.gpu_layers != GpuLayersMode::Off;
+    Ok(gpu_probe)
+}
+
+#[inline(never)]
+fn build_memory_plan(
+    a: &Args,
+    model: &str,
+    gpu_probe: Option<&gpu::GpuProbe>,
+) -> Result<MemoryPlan, String> {
+    let mut budget = a.memory_budget();
+    if let Some(probe) = gpu_probe {
+        budget.gpu_backend_active = true;
+        budget.gpu_free_vram_bytes = Some(probe.memory.free_bytes);
+    }
+    if let Some(draft) = a.draft_model.as_deref() {
+        plan_model_path_with_draft(Path::new(model), Path::new(draft), a.alignment(), &budget)
+            .map_err(err_string)
+    } else {
+        plan_model_path(model, a.alignment(), &budget).map_err(err_string)
+    }
+}
+
+#[inline(never)]
+fn cmd_run(a: &Args) -> Result<(), String> {
+    let gpu_probe = probe_cli_gpu(a)?;
+    let want_gpu = gpu_probe.is_some();
     let plan = if a.auto_memory || want_gpu {
-        let mut budget = a.memory_budget();
-        if let Some(probe) = &gpu_probe {
-            if want_gpu {
-                budget.gpu_backend_active = true;
-                budget.gpu_free_vram_bytes = Some(probe.memory.free_bytes);
-            }
-        }
-        let p = if let Some(draft) = a.draft_model.as_deref() {
-            plan_model_path_with_draft(
-                Path::new(a.model()?),
-                Path::new(draft),
-                a.alignment(),
-                &budget,
-            )
-            .map_err(err_string)?
-        } else {
-            plan_model_path(a.model()?, a.alignment(), &budget).map_err(err_string)?
-        };
+        let p = build_memory_plan(a, a.model()?, gpu_probe.as_ref())?;
         if !p.fits_cpu {
             return Err(format!(
                 "model does not fit the CPU memory budget (planned {:.1} MiB > usable {:.1} MiB); run `rustllm plan` for details",
@@ -1263,10 +1282,10 @@ fn cmd_run(a: &Args) -> Result<(), String> {
     let load_start = Instant::now();
     let model = Model::load_with_repack(a.model()?, a.alignment(), repack).map_err(err_string)?;
     let tok = Tokenizer::from_gguf(model.gguf()).map_err(err_string)?;
-    let model_name = model.gguf().get_str_opt("general.name").unwrap_or("").to_string();
+    let model_name = model.gguf().get_str_opt("general.name").unwrap_or("");
     let mut prompt = a.prompt_text()?;
     if a.chat {
-        prompt = format_chat_prompt(&tok, &model_name, &prompt, a.system.as_deref());
+        prompt = format_chat_prompt(&tok, model_name, &prompt, a.system.as_deref());
     }
     let prompt_ids = tok.encode_ex(&prompt, a.parse_special);
     if prompt_ids.is_empty() {
@@ -1558,55 +1577,33 @@ fn cmd_run(a: &Args) -> Result<(), String> {
 
 fn print_memory_plan(p: &MemoryPlan, model_path: &str) {
     let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
-    println!("Memory plan for {model_path}");
     println!(
-        "  system RAM:       {:.1} MiB total, {:.1} MiB available ({})",
+        "Memory plan for {model_path}\n  system RAM:       {:.1} MiB total, {:.1} MiB available ({})\n  safety reserve:   {:.1} MiB; usable CPU budget {:.1} MiB\n  model tensors:    {:.1} MiB ({} packable tensors: raw {:.1} MiB, packed {:.1} MiB)\n  weight layout:    {} (offline sidecar: {}{})\n    peak resident weights: {:.1} MiB\n  KV cache:         {:?} x {} ctx = {:.1} MiB ({} bytes/token; requested {}{})\n  scratch:          {:.1} MiB; runtime overhead {:.1} MiB\n  planned CPU peak: {:.1} MiB / {:.1} MiB usable -> {}",
         mib(p.system_ram_total_bytes),
         mib(p.system_ram_available_bytes),
-        p.memory_source
-    );
-    println!(
-        "  safety reserve:   {:.1} MiB; usable CPU budget {:.1} MiB",
+        p.memory_source,
         mib(p.safety_reserve_bytes),
-        mib(p.usable_cpu_budget_bytes)
-    );
-    println!(
-        "  model tensors:    {:.1} MiB ({} packable tensors: raw {:.1} MiB, packed {:.1} MiB)",
+        mib(p.usable_cpu_budget_bytes),
         mib(p.model_tensor_bytes),
         p.packed_tensors,
         mib(p.packed_raw_bytes),
-        mib(p.packed_bytes)
-    );
-    println!(
-        "  weight layout:    {} (offline sidecar: {}{})",
+        mib(p.packed_bytes),
         p.repack,
         if p.sidecar_valid { "valid" } else { "not found" },
         if p.sidecar_valid {
             format!(", {:.1} MiB file", mib(p.sidecar_file_bytes))
         } else {
             String::new()
-        }
-    );
-    println!(
-        "    peak resident weights: {:.1} MiB",
-        mib(p.weights_peak_bytes)
-    );
-    println!(
-        "  KV cache:         {:?} x {} ctx = {:.1} MiB ({} bytes/token; requested {}{})",
+        },
+        mib(p.weights_peak_bytes),
         p.kv_dtype,
         p.planned_ctx,
         mib(p.kv_cache_bytes),
         p.kv_bytes_per_token,
         p.requested_ctx,
-        if p.ctx_reduced { ", reduced" } else { "" }
-    );
-    println!(
-        "  scratch:          {:.1} MiB; runtime overhead {:.1} MiB",
+        if p.ctx_reduced { ", reduced" } else { "" },
         mib(p.scratch_bytes),
-        mib(p.runtime_overhead_bytes)
-    );
-    println!(
-        "  planned CPU peak: {:.1} MiB / {:.1} MiB usable -> {}",
+        mib(p.runtime_overhead_bytes),
         mib(p.planned_cpu_bytes),
         mib(p.usable_cpu_budget_bytes),
         if p.fits_cpu { "FITS" } else { "DOES NOT FIT" }
@@ -1657,46 +1654,8 @@ fn print_memory_plan(p: &MemoryPlan, model_path: &str) {
 #[inline(never)]
 fn cmd_plan(a: &Args) -> Result<(), String> {
     let model = a.model()?;
-    let probe_res = if a.stream_weights || a.gpu_layers == GpuLayersMode::Off {
-        Ok(None)
-    } else {
-        gpu::probe_gpu()
-    };
-    let gpu_probe = match probe_res {
-        Ok(p) => p,
-        Err(reason) => {
-            if a.gpu_strict {
-                return Err(format!("--gpu-strict: no usable GPU backend ({reason})"));
-            }
-            eprintln!("GPU backend unavailable: {reason}; falling back to CPU backend");
-            None
-        }
-    };
-    if a.gpu_strict && gpu_probe.is_none() {
-        return Err(if gpu::gpu_feature_compiled() {
-            "--gpu-strict: no compatible GPU device/driver detected".into()
-        } else {
-            "--gpu-strict requires a binary built with --features cuda|metal|vulkan".into()
-        });
-    }
-    let mut budget = a.memory_budget();
-    if let Some(probe) = &gpu_probe {
-        if a.gpu_layers != GpuLayersMode::Off {
-            budget.gpu_backend_active = true;
-            budget.gpu_free_vram_bytes = Some(probe.memory.free_bytes);
-        }
-    }
-    let plan = if let Some(draft) = a.draft_model.as_deref() {
-        plan_model_path_with_draft(
-            Path::new(model),
-            Path::new(draft),
-            a.alignment(),
-            &budget,
-        )
-        .map_err(err_string)?
-    } else {
-        plan_model_path(model, a.alignment(), &budget).map_err(err_string)?
-    };
+    let gpu_probe = probe_cli_gpu(a)?;
+    let plan = build_memory_plan(a, model, gpu_probe.as_ref())?;
     if a.gpu_strict && plan.gpu_layers_pinned == 0 {
         return Err(
             "--gpu-strict: planner could not pin any GPU layer (insufficient VRAM or 0 layers requested)"
@@ -1723,14 +1682,11 @@ fn cmd_pack(a: &Args) -> Result<(), String> {
     };
     let stats = rustllm_core::write_pack_file(model, &out).map_err(err_string)?;
     println!(
-        "packed {} tensors ({:.1} MiB) from {} -> {}",
+        "packed {} tensors ({:.1} MiB) from {} -> {}\nsidecar size: {:.1} MiB (source {:.1} MiB); subsequent loads auto-mmap it",
         stats.tensors,
         stats.packed_bytes as f64 / (1024.0 * 1024.0),
         model,
-        out.display()
-    );
-    println!(
-        "sidecar size: {:.1} MiB (source {:.1} MiB); subsequent loads auto-mmap it",
+        out.display(),
         stats.output_bytes as f64 / (1024.0 * 1024.0),
         stats.source_bytes as f64 / (1024.0 * 1024.0)
     );
