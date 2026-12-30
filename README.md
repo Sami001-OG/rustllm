@@ -198,6 +198,9 @@ cargo build --release
 # Sampling: --temp 0.7 --top-k 40 --top-p 0.95 --min-p 0.05 --seed 42
 # Penalties: --repeat-penalty 1.1 --repeat-last-n 64 --presence-penalty 0.1 --frequency-penalty 0.05
 # Low-RSS / strict zero-copy: add --no-repack (disables load-time Q4_K/Q6_K/Q5_0 packing)
+# Linux/Android CPU: estimate and stream a model with a 4096 MiB planning budget
+./target/release/rustllm plan -m MODEL.gguf --stream-weights --max-ram 4096
+./target/release/rustllm run -m MODEL.gguf --stream-weights --max-ram 4096 -c 2048 -p "Hello" -n 16 --stats
 # Offline packed sidecar (built once, auto-mmapped at load → low RSS + fast decode):
 ./target/release/rustllm pack -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 # Low-memory KV cache: --kv-cache q8_0 (per-channel K groups + per-token V, >0.999 canonical cosine)
@@ -1014,6 +1017,22 @@ AMX Xeon 6975P, and non-AMX Xeon 8370C rows and on EPYC 9V45 1.5B/3B, with 7B EP
 AVX2 prefill remains 5–12% behind. These are hosted hardware-specific measurements,
 not a universal leadership claim; full methodology, disclosures, byte/RSS data and
 residual gaps are in the results README.
+
+### Phase 14 — File-backed CPU weight streaming
+
+Try `--no-repack` first. On Linux and Android, `--stream-weights` also releases
+completed layers from the process mapping and disables the MoE heap cache.
+It requires the complete GGUF on storage. The OS can retain file pages in
+memory, so process RSS alone does not measure the total cost. `--max-ram`
+guides planning; it does not impose a kernel memory limit.
+
+In the [cold 7B trial](https://github.com/Sami001-OG/rustllm/actions/runs/52711506717),
+both modes generated the same 16 tokens under a 4 GiB Linux cgroup with swap
+disabled. Streaming cut process peak RSS from 3,954 to 590 MiB, but both
+cgroups peaked near 3,969 MiB including file cache. Streaming read 62.2 GiB
+instead of 34.0 GiB and took 161 seconds instead of 88. Use the manual
+`large-model.yml` option `memory_benchmark=qwen2.5-7b-4gib` to reproduce
+the [measurement](bench/results/phase14_memory/README.md).
 
 ### Phase 13 — Hosted CPU results (`b65b220`)
 
