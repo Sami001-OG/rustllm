@@ -176,7 +176,7 @@ crates/
 bench/        multi-engine benchmark + logit-parity Python drivers & reports
 bindings/     generated Kotlin + Swift UniFFI bindings
 scripts/      Android NDK, iOS, llama.cpp reference, UniFFI binding scripts
-tools/        C++ llama.cpp logit dumpers used for parity verification
+tools/        C++ llama.cpp logit dumpers and matched llama-run memory-trial helper
 GAPS.md       audit register: every gap found, fixes, evidence, and open items
 models/       local GGUF model(s) (not committed; Qwen2.5-0.5B Q4_K_M ≈ 380 MiB kept locally)
 ```
@@ -1047,6 +1047,22 @@ fell from 34.46 to 14.48 GiB and wall time from 76.84 to 32.72 seconds for
 the same 16 generated tokens. First-token latency increased from 7.63 to
 8.97 seconds. This was one run per mode; llama-bench timed out, so there
 is no paired llama.cpp speed result.
+
+The `memory-limit` workflow job now uses a matched real-prompt CPU llama.cpp
+case in place of synthetic `llama-bench`: it builds pinned llama.cpp shared
+libraries and the [`tools/llama_run.cpp`](tools/llama_run.cpp) helper with
+`tools/build_llama_run.sh`, then passes `--llama-run` to
+`bench/memory_limit.py`. For each profile the helper consumes the exact
+`rustllm tokenize --ids-only` IDs, `--n-gen` equal to the profile decode
+count (16 Qwen / 8 OLMoE), 4 threads and the profile context size, and runs
+in the same fresh cold cgroup v2 with a hard cap and swap disabled. The
+harness validates JSON metadata, prompt IDs, generated count and EOG
+semantics, and byte parity with `rustllm run` stdout after stripping at most
+one trailing CLI newline, and reports cgroup peak, storage reads, wall time
+and throughput. A helper OOM or failure under the cap is recorded honestly
+without failing the run by itself; malformed or mismatched helper output
+fails the benchmark. `--llama-bench` remains supported as an optional
+synthetic comparison and is still built for the standard compare job.
 
 ### Phase 13 — Hosted CPU results (`b65b220`)
 

@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import struct
@@ -5,9 +6,80 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import memory_limit as ml
+
+
+def make_llama_run_payload(**overrides):
+    prompt_ids = list(overrides.pop("prompt_token_ids", [510, 5347, 273, 6181, 310]))
+    n_gen = overrides.pop("n_gen", 8)
+    threads = overrides.pop("threads", 4)
+    ctx = overrides.pop("ctx", 256)
+    model = overrides.pop("model", "/models/m.gguf")
+    model_file_bytes = overrides.pop("model_file_bytes", 12345)
+    generated_ids = list(
+        overrides.pop("generated_token_ids", [1, 2, 3, 4, 5, 6, 7, 8])
+    )
+    generated_bytes = overrides.pop("generated_bytes", b"Paris.")
+    stopped = overrides.pop("stopped_on_eog", len(generated_ids) < n_gen)
+    missing = object()
+    eog_token = overrides.pop("eog_token", missing)
+    if eog_token is missing:
+        eog_token = 999 if stopped else None
+    payload = {
+        "schema": 1,
+        "engine": "llama.cpp",
+        "llama_version": "b1234",
+        "llama_commit": "fd36a77cf9f29abaabf0ab43dbd0667110077e15",
+        "model": model,
+        "model_desc": "test model",
+        "model_file_bytes": model_file_bytes,
+        "model_tensor_bytes": 10000,
+        "model_params": 1000,
+        "prompt_token_ids": prompt_ids,
+        "prompt_tokens": len(prompt_ids),
+        "n_gen_requested": n_gen,
+        "generated_token_ids": generated_ids,
+        "generated_tokens": len(generated_ids),
+        "generated_bytes_hex": generated_bytes.hex(),
+        "generated_bytes_len": len(generated_bytes),
+        "stopped_on_eog": stopped,
+        "eog_token": eog_token,
+        "stop_reason": "eog" if stopped else "max_tokens",
+        "eog_source": "llama_vocab_is_eog",
+        "decode_calls": len(generated_ids) if stopped else max(0, len(generated_ids) - 1),
+        "decode_tokens_measured": max(0, len(generated_ids) - 1),
+        "ctx_size_requested": ctx,
+        "ctx_size": ctx,
+        "batch_size_requested": min(ctx, 2048),
+        "batch_size": min(ctx, 2048),
+        "ubatch_size_requested": min(min(ctx, 2048), 512),
+        "ubatch_size": min(min(ctx, 2048), 512),
+        "threads": threads,
+        "threads_batch": threads,
+        "kv_cache": "f16",
+        "gpu_layers": 0,
+        "devices": "cpu",
+        "load_mode": "mmap",
+        "lazy_mode": "off",
+        "use_extra_bufts": False,
+        "warmup": False,
+        "greedy": True,
+        "load_ms": 1.0,
+        "context_init_ms": 1.0,
+        "prefill_ms": 2.0,
+        "first_sample_ms": 0.1,
+        "ttft_ms": 2.1,
+        "decode_ms": 3.0,
+        "total_ms": 5.1,
+        "prefill_tok_s": 2.5,
+        "decode_tok_s": 2.0,
+        "decode_ms_per_tok": 0.5,
+    }
+    payload.update(overrides)
+    return payload
 
 
 class CgroupParsingTest(unittest.TestCase):
@@ -352,6 +424,27 @@ class StatsAndParityTest(unittest.TestCase):
         self.assertEqual(llama[llama.index("-o") + 1], "json")
         self.assertEqual(llama[llama.index("-ngl") + 1], "0")
 
+        llama_run = ml.build_llama_run_cmd(
+            Path("/bin/llama-run"), model, [510, 5347, 273, 6181, 310], 8, 4, 256,
+        )
+        self.assertEqual(llama_run, [
+            "/bin/llama-run",
+            "--model", str(model),
+            "--tokens", "510,5347,273,6181,310",
+            "--n-gen", "8",
+            "--threads", "4",
+            "--ctx", "256",
+        ])
+        qwen_run = ml.build_llama_run_cmd(
+            Path("/bin/llama-run"), model, [1, 2, 3], 16, 4, 2048,
+        )
+        self.assertEqual(qwen_run[qwen_run.index("--n-gen") + 1], "16")
+        self.assertEqual(qwen_run[qwen_run.index("--threads") + 1], "4")
+        self.assertEqual(qwen_run[qwen_run.index("--ctx") + 1], "2048")
+        self.assertNotIn("--eog-ids", qwen_run)
+        with self.assertRaises(ml.MemoryBenchError):
+            ml.build_llama_run_cmd(Path("/bin/llama-run"), model, [], 8, 4, 256)
+
         olmoe_logits = ml.build_logits_cmd(
             rustllm, model, prompt, 4, 256, Path("/out/c.bin"), stream=True,
             token_ids=[510, 5347, 273, 6181, 310],
@@ -637,6 +730,13 @@ class StatsAndParityTest(unittest.TestCase):
                     ])
             self.assertEqual(raised.exception.code, 2)
 
+            with mock.patch.object(ml, "run_benchmark", return_value=0) as run:
+                ml.main([
+                    "--profile", "olmoe", "--llama-run", "/bin/llama-run",
+                    "-m", "m.gguf", "--prompt-file", "p.txt", "-o", str(out),
+                ])
+            self.assertEqual(run.call_args.args[0].llama_run, "/bin/llama-run")
+
     def test_validate_run_stats_enforces_prompt_and_generated_counts(self):
         stats = {
             "prompt_tokens": 21, "threads": 4, "generated": 16,
@@ -690,6 +790,493 @@ class StatsAndParityTest(unittest.TestCase):
                 {**valid, "generated_tokens": 16},
                 expected_prompt_tokens=21, decode_tokens=16, threads=4, ctx_size=2048,
             )
+
+
+class LlamaRunValidationTest(unittest.TestCase):
+    def _validate(self, payload):
+        return ml.validate_llama_run_json(
+            payload,
+            expected_model=Path("/models/m.gguf"),
+            expected_model_bytes=12345,
+            expected_prompt_token_ids=[510, 5347, 273, 6181, 310],
+            expected_decode_tokens=8,
+            expected_threads=4,
+            expected_ctx_size=256,
+        )
+
+    def test_parse_and_validate_successful_llama_run(self):
+        payload = make_llama_run_payload()
+        parsed = ml.parse_llama_run_json(json.dumps(payload) + "\n")
+        derived = self._validate(parsed)
+        self.assertEqual(derived["generated_bytes"], b"Paris.")
+        stats = derived["llama_stats"]
+        self.assertEqual(stats["prompt_tokens"], 5)
+        self.assertEqual(stats["threads"], 4)
+        self.assertEqual(stats["ctx"], 256)
+        self.assertEqual(stats["generated"], 8)
+        self.assertEqual(stats["n_gen_requested"], 8)
+        self.assertEqual(stats["decode_tokens"], 7)
+        self.assertEqual(stats["decode_calls"], 7)
+        self.assertFalse(stats["stopped_on_eog"])
+        self.assertEqual(stats["stop_reason"], "max_tokens")
+        for bad in ("", "not json\n", "[1]\n", "{}\n trailing\n"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ml.MemoryBenchError):
+                    ml.parse_llama_run_json(bad)
+
+    def test_validate_llama_run_rejects_exact_constraint_mismatches(self):
+        invalid_patches = {
+            "schema": {"schema": 2},
+            "bool schema": {"schema": True},
+            "engine": {"engine": "rustllm"},
+            "empty llama_version": {"llama_version": ""},
+            "empty llama_commit": {"llama_commit": " "},
+            "wrong model": {"model": "/models/other.gguf"},
+            "wrong model bytes": {"model_file_bytes": 12346},
+            "negative tensor bytes": {"model_tensor_bytes": -1},
+            "negative params": {"model_params": -1},
+            "wrong prompt ids": {"prompt_token_ids": [510, 5347, 273, 6181, 311]},
+            "wrong prompt count": {"prompt_tokens": 6},
+            "wrong n_gen": {"n_gen_requested": 16},
+            "wrong threads": {"threads": 2},
+            "wrong threads_batch": {"threads_batch": 2},
+            "wrong ctx requested": {"ctx_size_requested": 2048},
+            "wrong ctx actual": {"ctx_size": 2048},
+            "wrong kv": {"kv_cache": "q8_0"},
+            "wrong gpu layers": {"gpu_layers": 1},
+            "wrong devices": {"devices": "gpu"},
+            "wrong load mode": {"load_mode": "ram"},
+            "wrong lazy mode": {"lazy_mode": "on"},
+            "extra bufts": {"use_extra_bufts": True},
+            "warmup": {"warmup": True},
+            "not greedy": {"greedy": False},
+            "explicit eog source": {"eog_source": "explicit"},
+            "zero batch": {"batch_size": 0},
+            "zero ubatch": {"ubatch_size": 0},
+            "negative timing": {"decode_ms": -1.0},
+            "shorter generated ids": {"generated_token_ids": [1, 2]},
+            "generated count": {"generated_tokens": 7},
+            "generated over n_gen": {"generated_tokens": 9},
+            "bad hex": {"generated_bytes_hex": "zz"},
+            "odd hex": {"generated_bytes_hex": "abc"},
+            "uppercase hex": {"generated_bytes_hex": "AA"},
+            "byte length mismatch": {"generated_bytes_len": 1},
+            "stop reason inconsistent": {"stop_reason": "eog"},
+            "eog token without stop": {"eog_token": 5},
+            "wrong decode calls": {"decode_calls": 8},
+            "wrong measured": {"decode_tokens_measured": 8},
+        }
+        for label, patch in invalid_patches.items():
+            with self.subTest(label=label):
+                payload = make_llama_run_payload()
+                payload.update(patch)
+                with self.assertRaises(ml.MemoryBenchError):
+                    self._validate(payload)
+
+    def test_validate_llama_run_eog_semantics(self):
+        payload = make_llama_run_payload(
+            generated_token_ids=[1, 2, 3],
+            generated_bytes=b"abc",
+            stopped_on_eog=True,
+            eog_token=999,
+        )
+        derived = self._validate(payload)
+        self.assertEqual(derived["generated_bytes"], b"abc")
+        self.assertTrue(derived["llama_stats"]["stopped_on_eog"])
+        self.assertEqual(derived["llama_stats"]["generated"], 3)
+        self.assertEqual(derived["llama_stats"]["decode_calls"], 3)
+        self.assertEqual(derived["llama_stats"]["decode_tokens"], 2)
+        self.assertEqual(derived["llama_stats"]["eog_token"], 999)
+        immediate = make_llama_run_payload(
+            generated_token_ids=[],
+            generated_bytes=b"",
+            stopped_on_eog=True,
+            eog_token=999,
+        )
+        derived_immediate = self._validate(immediate)
+        self.assertEqual(derived_immediate["generated_bytes"], b"")
+        self.assertEqual(derived_immediate["llama_stats"]["generated"], 0)
+        self.assertEqual(derived_immediate["llama_stats"]["decode_calls"], 0)
+        self.assertEqual(derived_immediate["llama_stats"]["decode_tokens"], 0)
+
+        eog_base = make_llama_run_payload(
+            generated_token_ids=[1, 2, 3],
+            generated_bytes=b"abc",
+            stopped_on_eog=True,
+            eog_token=999,
+        )
+        invalid_eog = {
+            "wrong reason": {"stop_reason": "max_tokens"},
+            "missing eog token": {"eog_token": None},
+            "eog token emitted": {"eog_token": 2},
+            "eog at n_gen": {
+                "generated_token_ids": list(range(1, 9)),
+                "generated_tokens": 8,
+                "decode_calls": 8,
+                "decode_tokens_measured": 7,
+            },
+            "wrong decode calls": {"decode_calls": 2},
+            "wrong measured": {"decode_tokens_measured": 3},
+            "not bool": {"stopped_on_eog": "yes"},
+        }
+        for label, patch in invalid_eog.items():
+            with self.subTest(label=label):
+                payload = {**eog_base, **patch}
+                with self.assertRaises(ml.MemoryBenchError):
+                    self._validate(payload)
+
+    def test_compare_llama_run_text_strips_only_single_cli_newline(self):
+        matched = ml.compare_llama_run_text(b"Paris.", "Paris.\n")
+        self.assertTrue(matched["exact_match"])
+        self.assertTrue(matched["rustllm_trailing_newline_stripped"])
+        self.assertEqual(matched["llama_bytes_len"], 6)
+        self.assertEqual(matched["rustllm_bytes_len"], 6)
+        self.assertEqual(matched["rustllm_raw_bytes_len"], 7)
+        no_newline = ml.compare_llama_run_text(b"Paris.", "Paris.")
+        self.assertTrue(no_newline["exact_match"])
+        self.assertFalse(no_newline["rustllm_trailing_newline_stripped"])
+        extra_newline = ml.compare_llama_run_text(b"Paris.", "Paris.\n\n")
+        self.assertFalse(extra_newline["exact_match"])
+        self.assertEqual(extra_newline["rustllm_bytes_len"], 7)
+        generated_newline = ml.compare_llama_run_text(b"Paris.\n", "Paris.\n\n")
+        self.assertTrue(generated_newline["exact_match"])
+        self.assertEqual(generated_newline["llama_bytes_len"], 7)
+        crlf = ml.compare_llama_run_text(b"Paris.", "Paris.\r\n")
+        self.assertFalse(crlf["exact_match"])
+        self.assertEqual(crlf["rustllm_bytes_len"], 7)
+        mismatch = ml.compare_llama_run_text(b"Paris.", "London.\n")
+        self.assertFalse(mismatch["exact_match"])
+        empty = ml.compare_llama_run_text(b"", "\n")
+        self.assertTrue(empty["exact_match"])
+        self.assertEqual(empty["rustllm_bytes_len"], 0)
+
+    def test_report_reports_llama_run_peak_read_wall_throughput_and_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            limit = 2 * 1024 ** 3
+            llama_payload = make_llama_run_payload()
+            summary = {
+                "status": "passed",
+                "exit_code": 0,
+                "manifest": {
+                    "profile": "olmoe",
+                    "memory_limit_bytes": limit,
+                    "memory_high_bytes": limit - 128 * 1024 ** 2,
+                    "model": {"path": "/tmp/olmoe.gguf", "bytes": 123},
+                    "kernel": {"kernel_release": "test", "mount": "/sys/fs/cgroup"},
+                    "workload": {"budget_run_max_ram_mb": None},
+                },
+                "kernel_probe": {},
+                "cases": [],
+                "parity": {
+                    "text": {"exact_match": True, "baseline_bytes": 7, "stream_bytes": 7},
+                    "logits": {"passed": True, "cosine": 1.0, "max_abs": 0.0,
+                               "baseline_top": 1, "stream_top": 1},
+                    "generated": {"baseline": 8, "stream": 8, "budget": None, "requested": 8},
+                },
+                "llama_run": {
+                    "name": "llama-run-cpu",
+                    "status": "passed",
+                    "exit_status": 0,
+                    "oom_killed": False,
+                    "peak_memory_mib": 1500.5,
+                    "peak_at_or_below_limit": True,
+                    "peak_over_configured_max_bytes": 0,
+                    "swap_current_bytes": 0,
+                    "storage_read_mib": 4213.5,
+                    "storage_read_gib": 4.115,
+                    "storage_read_device": "252:0",
+                    "storage_read_source": "backing_device:252:0",
+                    "duration_s": 12.5,
+                    "llama_stats": ml.validate_llama_run_json(
+                        llama_payload,
+                        expected_model=Path("/models/m.gguf"),
+                        expected_model_bytes=12345,
+                        expected_prompt_token_ids=[510, 5347, 273, 6181, 310],
+                        expected_decode_tokens=8,
+                        expected_threads=4,
+                        expected_ctx_size=256,
+                    )["llama_stats"],
+                    "text_parity": ml.compare_llama_run_text(b"Paris.", "Paris.\n"),
+                },
+                "llama_bench": {"skipped": True},
+                "warnings": [],
+                "errors": [],
+            }
+            out = Path(tmp)
+            ml.write_report(out, summary)
+            report = (out / "report.md").read_text(encoding="utf-8")
+            self.assertIn("## llama.cpp CPU matched real prompt", report)
+            self.assertIn("Status: **passed**", report)
+            self.assertIn("1500.5", report)
+            self.assertIn("4213.5", report)
+            self.assertIn("wall 12.5 s", report)
+            self.assertIn("prefill 2.5 tok/s", report)
+            self.assertIn("decode 2.0 tok/s", report)
+            self.assertIn("Byte parity vs rustllm run stdout: **True**", report)
+
+
+class LlamaRunFlowTest(unittest.TestCase):
+    LIMIT = 2 * 1024 ** 3
+    PROMPT_IDS = [510, 5347, 273, 6181, 310]
+    BASELINE_TEXT = "Paris.\n"
+
+    def _result(self, name, cmd, **overrides):
+        limit = self.LIMIT
+        peak = self.LIMIT - 1024 * 1024
+        result = {
+            "name": name,
+            "command": cmd,
+            "exit_status": 0,
+            "exit_code": 0,
+            "signal": None,
+            "timed_out": False,
+            "launch_error": None,
+            "duration_s": 1.25,
+            "stdout": "",
+            "stderr": "",
+            "cold_eviction": [{"resident_pages": 0}],
+            "procs_remaining": [],
+            "cleanup": {"removed": True},
+            "enforcement": {
+                "memory_max_bytes": limit,
+                "memory_high_bytes": limit - 128 * 1024 ** 2,
+                "memory_swap_max_bytes": 0,
+                "fresh_cgroup": True,
+            },
+            "swap_current_bytes": 0,
+            "peak_memory_bytes": peak,
+            "peak_memory_mib": round(peak / (1024.0 * 1024.0), 3),
+            "peak_at_or_below_limit": True,
+            "peak_over_configured_max_bytes": 0,
+            "peak_minus_configured_max_bytes": peak - limit,
+            "configured_memory_max_bytes": limit,
+            "storage_read_bytes": 4096,
+            "storage_read_mib": 0.004,
+            "storage_read_gib": 0.0,
+            "storage_read_device": "252:0",
+            "storage_read_source": "backing_device:252:0",
+            "storage_read_is_fallback": False,
+            "oom": False,
+            "oom_killed": False,
+            "oom_kill": 0,
+        }
+        result.update(overrides)
+        return result
+
+    def _run_scenario(self, scenario):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "model.gguf"
+            model.write_bytes(b"0123456789")
+            prompt = root / "prompt.txt"
+            prompt.write_text("The capital of France is", encoding="utf-8")
+            rustllm = root / "rustllm"
+            rustllm.write_text("#!/bin/sh\nexit 0\n")
+            rustllm.chmod(0o755)
+            rustllm_bench = root / "rustllm-bench"
+            rustllm_bench.write_text("#!/bin/sh\nexit 0\n")
+            rustllm_bench.chmod(0o755)
+            llama_run = root / "llama-run"
+            llama_run.write_text("#!/bin/sh\nexit 0\n")
+            llama_run.chmod(0o755)
+            out = root / "out"
+            limit = self.LIMIT
+            run_stderr = (
+                "loaded in 1.0 ms | prompt_tokens=5 | threads=4 backend=Auto kv=F16 ctx=256\n"
+                "prefill 1.0 ms (5.0 tok/s) | TTFT 1.0 ms | decode 7 tok in 7.0 ms "
+                "(1.0 tok/s) | generated 8 | VmHWM n/a\n"
+                "moe cache: capacity 0 experts (0.0 MiB) | hits 0 misses 128 evictions 0 "
+                "prefetches 128\n"
+            )
+            bench_json = {
+                "prompt_tokens": 5, "threads": 4, "ctx_size": 256,
+                "decode_tokens_requested": 9, "decode_tokens_measured": 8,
+                "generated_tokens": 9, "stream_weights": True,
+                "moe_cache_capacity": 0, "moe_cache_bytes": 0,
+            }
+            calls = []
+
+            def fake_run(manager, name, cmd, *, timeout, cold_files=(), backing_devices=(), **kwargs):
+                calls.append((name, list(cmd)))
+                result = self._result(name, list(cmd))
+                if name in ("baseline-run-no-repack", "stream-weights-run"):
+                    result["stdout"] = self.BASELINE_TEXT
+                    result["stderr"] = run_stderr
+                    if name == "baseline-run-no-repack" and scenario == "baseline_aux_fail":
+                        result["stderr"] = run_stderr.replace(
+                            "capacity 0 experts (0.0 MiB)",
+                            "capacity 16 experts (2.0 MiB)",
+                        )
+                elif name == "stream-weights-bench":
+                    result["stdout"] = json.dumps(bench_json) + "\n"
+                elif "logits" in name:
+                    out_path = Path(cmd[cmd.index("-o") + 1])
+                    out_path.write_bytes(struct.pack("<4f", 0.1, 2.0, -1.0, 0.5))
+                elif name == "llama-run-cpu":
+                    if scenario in ("success", "baseline_aux_fail"):
+                        payload = make_llama_run_payload(
+                            model=str(model.resolve()),
+                            model_file_bytes=model.stat().st_size,
+                            prompt_token_ids=self.PROMPT_IDS,
+                            n_gen=8,
+                            threads=4,
+                            ctx=256,
+                            generated_token_ids=[1, 2, 3, 4, 5, 6, 7, 8],
+                            generated_bytes=b"Paris.",
+                        )
+                        result["stdout"] = json.dumps(payload) + "\n"
+                    elif scenario == "oom":
+                        result.update({
+                            "exit_status": -9, "exit_code": -9, "signal": 9,
+                            "oom": True, "oom_killed": True, "oom_kill": 1,
+                            "stdout": "", "stderr": "killed",
+                        })
+                    elif scenario == "malformed":
+                        result["stdout"] = "not json\n"
+                    elif scenario == "mismatch":
+                        payload = make_llama_run_payload(
+                            model=str(model.resolve()),
+                            model_file_bytes=model.stat().st_size,
+                            prompt_token_ids=self.PROMPT_IDS,
+                            n_gen=8,
+                            threads=4,
+                            ctx=256,
+                            generated_token_ids=[1, 2, 3, 4, 5, 6, 7, 8],
+                            generated_bytes=b"Other.",
+                        )
+                        result["stdout"] = json.dumps(payload) + "\n"
+                return result
+
+            args = SimpleNamespace(
+                profile="olmoe",
+                model=model,
+                rustllm=str(rustllm),
+                rustllm_bench=rustllm_bench,
+                llama_bench=None,
+                llama_run=str(llama_run),
+                prompt_file=prompt,
+                parity_prompt_file=prompt,
+                prompt_tokens=5,
+                decode_tokens=8,
+                threads=4,
+                ctx_size=256,
+                timeout=60,
+                out=out,
+            )
+            kernel_info = {
+                "cgroup_version": 2,
+                "mount": "/sys/fs/cgroup",
+                "kernel_release": "test",
+            }
+            with mock.patch.object(ml, "probe_cli_stream_weights", return_value="usage"), \
+                    mock.patch.object(
+                        ml, "tokenize_prompt_ids", return_value=list(self.PROMPT_IDS),
+                    ), \
+                    mock.patch.object(
+                        ml.CgroupManager, "prepare_root", return_value=kernel_info,
+                    ), \
+                    mock.patch.object(
+                        ml, "verify_kernel_enforcement", return_value={"passed": True},
+                    ), \
+                    mock.patch.object(
+                        ml, "filesystem_device_candidates", return_value=["252:0"],
+                    ), \
+                    mock.patch.object(ml, "run_in_cgroup", side_effect=fake_run):
+                rc = ml.run_benchmark(args)
+            summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+            report = (out / "report.md").read_text(encoding="utf-8")
+            case_file_exists = (out / "llama-run-cpu.json").is_file()
+            return rc, summary, calls, llama_run, model, report, case_file_exists
+
+    def test_llama_run_success_records_validation_and_byte_parity(self):
+        rc, summary, calls, llama_run, model, report, case_file_exists = self._run_scenario("success")
+        self.assertEqual(rc, 0)
+        self.assertEqual(summary["status"], "passed")
+        self.assertEqual(summary["errors"], [])
+        case = summary["llama_run"]
+        self.assertEqual(case["status"], "passed")
+        self.assertFalse(case["required"])
+        self.assertTrue(case["process_ok"])
+        self.assertTrue(case["validation_passed"])
+        self.assertEqual(case["llama_stats"]["generated"], 8)
+        self.assertTrue(case["text_parity"]["exact_match"])
+        expected_cmd = ml.build_llama_run_cmd(
+            llama_run, model.resolve(), self.PROMPT_IDS, 8, 4, 256,
+        )
+        llama_calls = [cmd for name, cmd in calls if name == "llama-run-cpu"]
+        self.assertEqual(llama_calls, [expected_cmd])
+        self.assertIn("--tokens", expected_cmd)
+        self.assertEqual(
+            expected_cmd[expected_cmd.index("--tokens") + 1],
+            ",".join(str(i) for i in self.PROMPT_IDS),
+        )
+        self.assertEqual(expected_cmd[expected_cmd.index("--n-gen") + 1], "8")
+        self.assertEqual(expected_cmd[expected_cmd.index("--threads") + 1], "4")
+        self.assertEqual(expected_cmd[expected_cmd.index("--ctx") + 1], "256")
+        self.assertEqual(
+            summary["manifest"]["prompts"]["prompt_token_ids"], self.PROMPT_IDS,
+        )
+        self.assertEqual(
+            summary["manifest"]["prompts"]["llama_run_token_ids"], self.PROMPT_IDS,
+        )
+        self.assertTrue(case_file_exists)
+        self.assertIn("Byte parity vs rustllm run stdout: **True**", report)
+
+    def test_llama_run_oom_under_cap_is_recorded_without_failing_overall(self):
+        rc, summary, calls, llama_run, model, report, case_file_exists = self._run_scenario("oom")
+        self.assertEqual(rc, 0)
+        self.assertEqual(summary["status"], "passed")
+        self.assertEqual(summary["errors"], [])
+        case = summary["llama_run"]
+        self.assertFalse(case["required"])
+        self.assertFalse(case["process_ok"])
+        self.assertTrue(case["oom_killed"])
+        self.assertEqual(case["status"], "oom_killed")
+        self.assertTrue(case["peak_at_or_below_limit"])
+        self.assertTrue(any("llama-run-cpu" in w for w in summary["warnings"]))
+        self.assertTrue(any("recorded honestly" in w for w in summary["warnings"]))
+        self.assertIn("Status: **oom_killed**", report)
+        self.assertIn("llama-run-cpu: llama.cpp helper oom_killed", report)
+        self.assertTrue(case_file_exists)
+
+    def test_llama_run_malformed_output_fails_overall(self):
+        rc, summary, calls, llama_run, model, report, case_file_exists = self._run_scenario("malformed")
+        self.assertEqual(rc, 1)
+        self.assertEqual(summary["status"], "failed")
+        case = summary["llama_run"]
+        self.assertTrue(case["process_ok"])
+        self.assertFalse(case["validation_passed"])
+        self.assertEqual(case["status"], "invalid")
+        self.assertFalse(case["ok"])
+        self.assertTrue(any("llama-run-cpu" in e for e in summary["errors"]))
+        self.assertIn("JSON", case["validation_error"])
+
+    def test_llama_run_byte_mismatch_fails_overall(self):
+        rc, summary, calls, llama_run, model, report, case_file_exists = self._run_scenario("mismatch")
+        self.assertEqual(rc, 1)
+        self.assertEqual(summary["status"], "failed")
+        case = summary["llama_run"]
+        self.assertTrue(case["process_ok"])
+        self.assertFalse(case["validation_passed"])
+        self.assertEqual(case["status"], "invalid")
+        self.assertFalse(case["text_parity"]["exact_match"])
+        self.assertTrue(any("llama-run-cpu" in e for e in summary["errors"]))
+
+    def test_llama_run_parity_survives_auxiliary_baseline_validation_failure(self):
+        rc, summary, calls, llama_run, model, report, case_file_exists = self._run_scenario(
+            "baseline_aux_fail",
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(summary["status"], "failed")
+        baseline = next(c for c in summary["cases"] if c["name"] == "baseline-run-no-repack")
+        self.assertFalse(baseline["ok"])
+        self.assertIn("moe_cache_capacity", baseline["validation_error"])
+        self.assertTrue(summary["parity"]["text"]["exact_match"])
+        case = summary["llama_run"]
+        self.assertEqual(case["status"], "passed")
+        self.assertTrue(case["validation_passed"])
+        self.assertTrue(case["text_parity"]["exact_match"])
+        self.assertFalse(any("llama-run-cpu" in e for e in summary["errors"]))
 
 
 class CliSupportTest(unittest.TestCase):

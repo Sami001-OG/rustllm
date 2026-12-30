@@ -637,7 +637,7 @@ jobs:
           grep -q -- '--stream-weights' logs/help-rustllm-bench.txt
           grep -q -- '--json' logs/help-rustllm-bench.txt
 
-      - name: Build pinned llama.cpp CPU llama-bench
+      - name: Build pinned llama.cpp CPU shared libraries and llama-run helper
         shell: bash
         run: |
           set -euo pipefail
@@ -650,19 +650,26 @@ jobs:
           git -C "$LLAMA_DIR" rev-parse HEAD | tee logs/llama-commit.txt
           cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build" \
             -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
             -DGGML_NATIVE=ON \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_SERVER=OFF \
             -DLLAMA_BUILD_APP=OFF \
-            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_TOOLS=OFF \
             -DLLAMA_OPENSSL=OFF 2>&1 | tee logs/cmake-llamacpp.log
-          cmake --build "$LLAMA_DIR/build" --target llama-bench \
+          cmake --build "$LLAMA_DIR/build" --target llama \
             -j "$(nproc)" 2>&1 | tee logs/build-llamacpp.log
           LLAMA_BIN="$LLAMA_DIR/build/bin"
-          test -x "$LLAMA_BIN/llama-bench"
-          "$LLAMA_BIN/llama-bench" --version 2>&1 | tee logs/llama-bench-version.txt || true
-          echo "LLAMA_BENCH=$LLAMA_BIN/llama-bench" >> "$GITHUB_ENV"
+          LLAMA_RUN_COMMIT="$LLAMA_CPP_COMMIT" \
+            tools/build_llama_run.sh "$LLAMA_BIN/llama-run" "$LLAMA_DIR" "$LLAMA_DIR/build" \
+            2>&1 | tee logs/build-llama-run.log
+          test -x "$LLAMA_BIN/llama-run"
+          "$LLAMA_BIN/llama-run" --version 2>&1 | tee logs/llama-run-version.txt
+          "$LLAMA_BIN/llama-run" --help > logs/llama-run-help.txt 2>&1
+          grep -q -- '--tokens' logs/llama-run-help.txt
+          grep -q -- '--n-gen' logs/llama-run-help.txt
+          echo "LLAMA_RUN=$LLAMA_BIN/llama-run" >> "$GITHUB_ENV"
 
       - name: Record hardware and cgroup v2 environment
         shell: bash
@@ -707,7 +714,7 @@ jobs:
             -m models/test.gguf
             --rustllm target/release/rustllm
             --rustllm-bench target/release/rustllm-bench
-            --llama-bench "$LLAMA_BENCH"
+            --llama-run "$LLAMA_RUN"
             --prompt-file "$PROMPT_FILE"
             --parity-prompt-file "$PARITY_PROMPT_FILE"
             --prompt-tokens "$PROMPT_TOKENS"

@@ -2,15 +2,27 @@
 """Opt-in cold cgroup v2 memory benchmark for Qwen2.5-7B and the OLMoE 2 GiB gate.
 
 The default `--profile qwen` runs every engine invocation (`rustllm
-run/logits/bench` and `llama-bench`) in its own freshly created cgroup v2 with
-a hard 4 GiB `memory.max`, `memory.high` 128 MiB below it, and
-`memory.swap.max=0`.  `--profile olmoe` applies the same enforcement with a
-hard 2 GiB cap and defaults to the verified 5-token prompt / 8 decode tokens /
-context 256 / 4 threads workload.  The model file is explicitly evicted with
-POSIX_FADV_DONTNEED and verified non-resident via mincore immediately before
-each run, so peak memory, OOM events, swap and block-device read bytes are
-unambiguous.  The kernel's file-cache and OOM enforcement are probed in small
-fresh cgroups before any model execution.
+run/logits/bench`, optional matched `llama-run`, and optional `llama-bench`)
+in its own freshly created cgroup v2 with a hard 4 GiB `memory.max`,
+`memory.high` 128 MiB below it, and `memory.swap.max=0`.  `--profile olmoe`
+applies the same enforcement with a hard 2 GiB cap and defaults to the
+verified 5-token prompt / 8 decode tokens / context 256 / 4 threads workload.
+The model file is explicitly evicted with POSIX_FADV_DONTNEED and verified
+non-resident via mincore immediately before each run, so peak memory, OOM
+events, swap and block-device read bytes are unambiguous.  The kernel's
+file-cache and OOM enforcement are probed in small fresh cgroups before any
+model execution.
+
+`--llama-run` supplies the matched CPU `tools/llama_run.cpp` helper.  It
+consumes the exact prompt token IDs from `rustllm tokenize --ids-only`, uses
+the profile decode/threads/context values, and is validated for metadata,
+prompt IDs, generated count/EOG semantics, and byte parity against `rustllm
+run` stdout (stripping at most one trailing CLI newline).  The helper case is
+optional: a helper failure or OOM under the cap is recorded honestly without
+failing the benchmark by itself, while malformed or mismatched output fails
+the run.  `--llama-bench` remains available as an optional synthetic
+llama.cpp comparison for callers that still pass it; the memory-limit
+workflow uses `--llama-run` instead.
 
 Failures are closed: missing cgroup v2 memory/io accounting, inability to
 create/enforce a fresh cgroup, missing `--stream-weights` CLI support, or a
@@ -1020,6 +1032,247 @@ def build_llama_bench_cmd(
     ]
 
 
+def build_llama_run_cmd(
+    llama_run: Path, model: Path, prompt_token_ids: list[int],
+    decode_tokens: int, threads: int, ctx_size: int,
+) -> list[str]:
+    if not prompt_token_ids:
+        raise MemoryBenchError("llama-run requires prompt token IDs from rustllm tokenize")
+    return [
+        str(llama_run),
+        "--model", str(model),
+        "--tokens", ",".join(str(token_id) for token_id in prompt_token_ids),
+        "--n-gen", str(decode_tokens),
+        "--threads", str(threads),
+        "--ctx", str(ctx_size),
+    ]
+
+
+def parse_llama_run_json(stdout: str) -> dict:
+    text = stdout or ""
+    if not text.strip():
+        raise MemoryBenchError("llama-run produced no JSON output")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise MemoryBenchError(f"llama-run stdout is not valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise MemoryBenchError("llama-run JSON stdout must be one object")
+    return parsed
+
+
+_HEX_RE = re.compile(r"^[0-9a-f]*$")
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value) -> bool:
+    return (
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def validate_llama_run_json(
+    parsed: dict, *, expected_model: Path, expected_model_bytes: int,
+    expected_prompt_token_ids: list[int], expected_decode_tokens: int,
+    expected_threads: int, expected_ctx_size: int,
+) -> dict:
+    """Validate the helper's JSON metadata, token counts, EOG semantics and bytes."""
+    if not isinstance(parsed, dict):
+        raise MemoryBenchError("llama-run JSON output must be an object")
+    mismatches: list[str] = []
+
+    def mismatch(name: str, actual, expected) -> None:
+        mismatches.append(f"{name}={actual!r} (expected {expected!r})")
+
+    integer_exact = {
+        "schema": 1,
+        "model_file_bytes": expected_model_bytes,
+        "prompt_tokens": len(expected_prompt_token_ids),
+        "n_gen_requested": expected_decode_tokens,
+        "threads": expected_threads,
+        "threads_batch": expected_threads,
+        "ctx_size_requested": expected_ctx_size,
+        "ctx_size": expected_ctx_size,
+        "gpu_layers": 0,
+    }
+    for name, expected in integer_exact.items():
+        actual = parsed.get(name)
+        if not _is_int(actual) or actual != expected:
+            mismatch(name, actual, expected)
+    string_exact = {
+        "engine": "llama.cpp",
+        "model": str(expected_model),
+        "kv_cache": "f16",
+        "devices": "cpu",
+        "load_mode": "mmap",
+        "lazy_mode": "off",
+        "eog_source": "llama_vocab_is_eog",
+    }
+    for name, expected in string_exact.items():
+        actual = parsed.get(name)
+        if not isinstance(actual, str) or actual != expected:
+            mismatch(name, actual, expected)
+    for name, expected in (("use_extra_bufts", False), ("warmup", False), ("greedy", True)):
+        if parsed.get(name) is not expected:
+            mismatch(name, parsed.get(name), expected)
+    for name in ("llama_version", "llama_commit", "model_desc"):
+        value = parsed.get(name)
+        if not isinstance(value, str) or not value.strip():
+            mismatches.append(f"{name}={value!r} (expected non-empty string)")
+    for name in ("model_tensor_bytes", "model_params"):
+        value = parsed.get(name)
+        if not _is_int(value) or value < 0:
+            mismatches.append(f"{name}={value!r} (expected non-negative int)")
+    for name in ("batch_size_requested", "batch_size", "ubatch_size_requested", "ubatch_size"):
+        value = parsed.get(name)
+        if not _is_int(value) or value < 1:
+            mismatches.append(f"{name}={value!r} (expected positive int)")
+
+    prompt_ids = parsed.get("prompt_token_ids")
+    if (
+        not isinstance(prompt_ids, list)
+        or not all(_is_int(token_id) and token_id >= 0 for token_id in prompt_ids)
+        or prompt_ids != list(expected_prompt_token_ids)
+    ):
+        mismatch("prompt_token_ids", prompt_ids, list(expected_prompt_token_ids))
+
+    generated_ids = parsed.get("generated_token_ids")
+    if not isinstance(generated_ids, list) or not all(
+        _is_int(token_id) and token_id >= 0 for token_id in generated_ids
+    ):
+        mismatches.append("generated_token_ids is not a list of non-negative token IDs")
+        generated_ids = None
+    generated_tokens = parsed.get("generated_tokens")
+    if (
+        not _is_int(generated_tokens)
+        or generated_tokens < 0
+        or generated_tokens > expected_decode_tokens
+    ):
+        mismatch("generated_tokens", generated_tokens, f"0..{expected_decode_tokens}")
+    elif generated_ids is not None and len(generated_ids) != generated_tokens:
+        mismatch("len(generated_token_ids)", len(generated_ids), generated_tokens)
+
+    hex_text = parsed.get("generated_bytes_hex")
+    generated_bytes = None
+    if (
+        not isinstance(hex_text, str)
+        or len(hex_text) % 2 != 0
+        or not _HEX_RE.fullmatch(hex_text)
+    ):
+        mismatches.append(f"generated_bytes_hex={hex_text!r} (expected lowercase hex)")
+    else:
+        generated_bytes = bytes.fromhex(hex_text)
+        byte_len = parsed.get("generated_bytes_len")
+        if not _is_int(byte_len) or byte_len != len(generated_bytes):
+            mismatch("generated_bytes_len", byte_len, len(generated_bytes))
+
+    stopped = parsed.get("stopped_on_eog")
+    if not isinstance(stopped, bool):
+        mismatches.append(f"stopped_on_eog={stopped!r} (expected bool)")
+    else:
+        stop_reason = parsed.get("stop_reason")
+        expected_reason = "eog" if stopped else "max_tokens"
+        if not isinstance(stop_reason, str) or stop_reason != expected_reason:
+            mismatch("stop_reason", stop_reason, expected_reason)
+        eog_token = parsed.get("eog_token")
+        if stopped:
+            if not _is_int(eog_token) or eog_token < 0:
+                mismatch("eog_token", eog_token, "non-negative int")
+            elif generated_ids is not None and eog_token in generated_ids:
+                mismatches.append("eog_token appears in generated_token_ids")
+            if _is_int(generated_tokens) and generated_tokens >= expected_decode_tokens:
+                mismatches.append(
+                    f"generated_tokens={generated_tokens} "
+                    f"(expected < {expected_decode_tokens} when stopped_on_eog)"
+                )
+        else:
+            if eog_token is not None:
+                mismatch("eog_token", eog_token, None)
+            if _is_int(generated_tokens) and generated_tokens != expected_decode_tokens:
+                mismatch("generated_tokens", generated_tokens, expected_decode_tokens)
+        decode_calls = parsed.get("decode_calls")
+        if _is_int(generated_tokens) and generated_tokens >= 0:
+            expected_decode_calls = (
+                generated_tokens if stopped else max(0, generated_tokens - 1)
+            )
+            if not _is_int(decode_calls) or decode_calls != expected_decode_calls:
+                mismatch("decode_calls", decode_calls, expected_decode_calls)
+            expected_measured = max(0, generated_tokens - 1)
+            measured = parsed.get("decode_tokens_measured")
+            if not _is_int(measured) or measured != expected_measured:
+                mismatch("decode_tokens_measured", measured, expected_measured)
+
+    for name in (
+        "load_ms", "context_init_ms", "prefill_ms", "first_sample_ms", "ttft_ms",
+        "decode_ms", "total_ms", "prefill_tok_s", "decode_tok_s", "decode_ms_per_tok",
+    ):
+        value = parsed.get(name)
+        if not _is_number(value) or value < 0:
+            mismatches.append(f"{name}={value!r} (expected finite non-negative number)")
+
+    if mismatches:
+        raise MemoryBenchError("llama-run JSON mismatch: " + ", ".join(mismatches))
+
+    llama_stats = {
+        "prompt_tokens": parsed["prompt_tokens"],
+        "threads": parsed["threads"],
+        "ctx": parsed["ctx_size"],
+        "n_gen_requested": parsed["n_gen_requested"],
+        "generated": parsed["generated_tokens"],
+        "generated_tokens": parsed["generated_tokens"],
+        "decode_tokens": parsed["decode_tokens_measured"],
+        "decode_calls": parsed["decode_calls"],
+        "stopped_on_eog": parsed["stopped_on_eog"],
+        "eog_token": parsed["eog_token"],
+        "stop_reason": parsed["stop_reason"],
+        "prefill_ms": parsed["prefill_ms"],
+        "prefill_tok_s": parsed["prefill_tok_s"],
+        "ttft_ms": parsed["ttft_ms"],
+        "decode_ms": parsed["decode_ms"],
+        "decode_tok_s": parsed["decode_tok_s"],
+        "load_ms": parsed["load_ms"],
+        "context_init_ms": parsed["context_init_ms"],
+        "total_ms": parsed["total_ms"],
+        "generated_bytes_len": parsed["generated_bytes_len"],
+        "llama_version": parsed["llama_version"],
+        "llama_commit": parsed["llama_commit"],
+        "model_desc": parsed["model_desc"],
+    }
+    return {"generated_bytes": generated_bytes, "llama_stats": llama_stats}
+
+
+def compare_llama_run_text(generated_bytes: bytes, rustllm_stdout: str) -> dict:
+    """Compare helper generated bytes with rustllm run stdout.
+
+    `rustllm run` always writes one newline after the generated text; strip at
+    most that single trailing newline and nothing else.
+    """
+    raw = (rustllm_stdout or "").encode("utf-8")
+    stripped_newline = raw.endswith(b"\n")
+    cli_bytes = raw[:-1] if stripped_newline else raw
+
+    def preview(data: bytes) -> str:
+        return data[:200].decode("utf-8", errors="replace")
+
+    return {
+        "exact_match": generated_bytes == cli_bytes,
+        "llama_bytes_len": len(generated_bytes),
+        "rustllm_raw_bytes_len": len(raw),
+        "rustllm_bytes_len": len(cli_bytes),
+        "rustllm_trailing_newline_stripped": stripped_newline,
+        "llama_sha256": hashlib.sha256(generated_bytes).hexdigest(),
+        "rustllm_sha256": hashlib.sha256(cli_bytes).hexdigest(),
+        "llama_hex": generated_bytes.hex(),
+        "rustllm_hex": cli_bytes.hex(),
+        "llama_preview": preview(generated_bytes),
+        "rustllm_preview": preview(cli_bytes),
+    }
+
+
 def parse_llama_bench(stdout: str) -> dict:
     start = stdout.find("[")
     if start < 0:
@@ -1199,7 +1452,7 @@ def write_report(out: Path, summary: dict) -> None:
     ]
     cap_mib = limit_bytes / (1024.0 * 1024.0)
     for case in summary.get("cases", []):
-        stats = case.get("run_stats") or {}
+        stats = case.get("run_stats") or case.get("llama_stats") or {}
         vm_hwm = stats.get("vm_hwm_mib")
         vm_hwm_text = "n/a" if vm_hwm is None else vm_hwm
         if vm_hwm is None and str(case.get("name", "")).endswith("-bench"):
@@ -1260,7 +1513,51 @@ def write_report(out: Path, summary: dict) -> None:
         )
     lines.extend(parity_lines + [
         "",
-        f"## llama.cpp CPU (same {cap_gib:g} GiB cap, cold file)",
+        f"## llama.cpp CPU matched real prompt (same {cap_gib:g} GiB cap, cold file)",
+        "",
+    ])
+    llama_run = summary.get("llama_run") or {}
+    if llama_run.get("skipped") or not llama_run:
+        lines.append("- Skipped (no llama-run supplied).")
+    else:
+        lines.append(f"- Status: **{llama_run.get('status', 'unknown')}**")
+        lines.append(
+            f"- Exit {llama_run.get('exit_status')}, OOM {llama_run.get('oom_killed')}, "
+            f"peak {llama_run.get('peak_memory_mib')} MiB (strict Peak<=cap "
+            f"{llama_run.get('peak_at_or_below_limit')}, over {llama_run.get('peak_over_configured_max_bytes')} B), "
+            f"swap {llama_run.get('swap_current_bytes')} B, "
+            f"storage read {llama_run.get('storage_read_mib')} MiB / {llama_run.get('storage_read_gib')} GiB "
+            f"({llama_run.get('storage_read_device')} / {llama_run.get('storage_read_source')}), "
+            f"wall {llama_run.get('duration_s')} s"
+        )
+        llama_stats = llama_run.get("llama_stats") or {}
+        if llama_stats:
+            lines.append(
+                f"- Throughput: prefill {llama_stats.get('prefill_tok_s')} tok/s, "
+                f"TTFT {llama_stats.get('ttft_ms')} ms, decode {llama_stats.get('decode_tok_s')} tok/s; "
+                f"generated {llama_stats.get('generated')}/{llama_stats.get('n_gen_requested')} tokens "
+                f"(decode_tokens_measured={llama_stats.get('decode_tokens')}, "
+                f"decode_calls={llama_stats.get('decode_calls')}, "
+                f"stopped_on_eog={llama_stats.get('stopped_on_eog')}, "
+                f"eog_token={llama_stats.get('eog_token')}, "
+                f"stop_reason={llama_stats.get('stop_reason')}); "
+                f"threads {llama_stats.get('threads')}, ctx {llama_stats.get('ctx')}, "
+                f"llama.cpp {llama_stats.get('llama_version')} commit {llama_stats.get('llama_commit')}"
+            )
+        llama_parity = llama_run.get("text_parity") or {}
+        if llama_parity:
+            lines.append(
+                f"- Byte parity vs rustllm run stdout: **{llama_parity.get('exact_match')}** "
+                f"(llama.cpp {llama_parity.get('llama_bytes_len')} B, rustllm "
+                f"{llama_parity.get('rustllm_bytes_len')} B after "
+                f"single-trailing-newline strip={llama_parity.get('rustllm_trailing_newline_stripped')}; "
+                f"rustllm raw {llama_parity.get('rustllm_raw_bytes_len')} B)"
+            )
+        if llama_run.get("validation_error"):
+            lines.append(f"- Validation/failure detail: {llama_run.get('validation_error')}")
+    lines.extend([
+        "",
+        f"## llama.cpp CPU llama-bench (same {cap_gib:g} GiB cap, cold file)",
         "",
     ])
     llama = summary.get("llama_bench") or {}
@@ -1323,6 +1620,11 @@ def run_benchmark(args) -> int:
         llama_bench = Path(args.llama_bench).expanduser().resolve()
         if not llama_bench.is_file() or not os.access(llama_bench, os.X_OK):
             raise UnsupportedError(f"llama-bench not found or not executable: {llama_bench}")
+    llama_run = None
+    if getattr(args, "llama_run", None):
+        llama_run = Path(args.llama_run).expanduser().resolve()
+        if not llama_run.is_file() or not os.access(llama_run, os.X_OK):
+            raise UnsupportedError(f"llama-run not found or not executable: {llama_run}")
     out = Path(args.out).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=False)
     model_backing_devices = filesystem_device_candidates(model)
@@ -1347,6 +1649,9 @@ def run_benchmark(args) -> int:
             "decode_tokens": args.decode_tokens,
             "ctx_size": args.ctx_size,
             "prompt_tokens_for_llama_bench": args.prompt_tokens,
+            "llama_run_n_gen": args.decode_tokens if llama_run else None,
+            "llama_run_threads": args.threads if llama_run else None,
+            "llama_run_ctx_size": args.ctx_size if llama_run else None,
             "budget_run_max_ram_mb": budget_max_ram_mb,
             "timeout_s": args.timeout,
         },
@@ -1357,6 +1662,7 @@ def run_benchmark(args) -> int:
             "rustllm": str(rustllm),
             "rustllm_bench": str(rustllm_bench),
             "llama_bench": str(llama_bench) if llama_bench else None,
+            "llama_run": str(llama_run) if llama_run else None,
         },
     }
     help_texts = {}
@@ -1365,7 +1671,8 @@ def run_benchmark(args) -> int:
     errors: list[str] = []
     warnings: list[str] = []
     llama_case = None
-    parity = {"text": None, "logits": None, "generated": {}}
+    llama_run_case = None
+    parity = {"text": None, "logits": None, "generated": {}, "llama_run": None}
     kernel_probe = {}
     root_info = {}
 
@@ -1376,22 +1683,26 @@ def run_benchmark(args) -> int:
             rustllm_bench, "rustllm-bench", None, ("--stream-weights", "--json"),
         )
         logit_token_ids = None
+        prompt_token_ids = None
         expected_prompt_ids = profile["expected_prompt_ids"]
-        if expected_prompt_ids is not None:
-            actual_prompt_ids = tokenize_prompt_ids(rustllm, model, prompt_file)
-            manifest["prompts"]["prompt_token_ids"] = actual_prompt_ids
-            manifest["prompts"]["expected_prompt_token_ids"] = list(expected_prompt_ids)
-            if actual_prompt_ids != list(expected_prompt_ids):
-                save_json(out / "manifest.json", manifest)
-                raise MemoryBenchError(
-                    f"OLMoE prompt token IDs mismatch: CLI tokenize returned "
-                    f"{actual_prompt_ids}, expected {list(expected_prompt_ids)}"
-                )
-            if parity_prompt == prompt_file:
-                logit_token_ids = actual_prompt_ids
-            else:
-                logit_token_ids = tokenize_prompt_ids(rustllm, model, parity_prompt)
-            manifest["prompts"]["logit_token_ids"] = logit_token_ids
+        if expected_prompt_ids is not None or llama_run is not None:
+            prompt_token_ids = tokenize_prompt_ids(rustllm, model, prompt_file)
+            manifest["prompts"]["prompt_token_ids"] = prompt_token_ids
+            if expected_prompt_ids is not None:
+                manifest["prompts"]["expected_prompt_token_ids"] = list(expected_prompt_ids)
+                if prompt_token_ids != list(expected_prompt_ids):
+                    save_json(out / "manifest.json", manifest)
+                    raise MemoryBenchError(
+                        f"OLMoE prompt token IDs mismatch: CLI tokenize returned "
+                        f"{prompt_token_ids}, expected {list(expected_prompt_ids)}"
+                    )
+                if parity_prompt == prompt_file:
+                    logit_token_ids = prompt_token_ids
+                else:
+                    logit_token_ids = tokenize_prompt_ids(rustllm, model, parity_prompt)
+                manifest["prompts"]["logit_token_ids"] = logit_token_ids
+            if llama_run is not None:
+                manifest["prompts"]["llama_run_token_ids"] = prompt_token_ids
         root_info = manager.prepare_root()
         manifest["kernel"] = root_info
         save_json(out / "manifest.json", manifest)
@@ -1583,6 +1894,82 @@ def run_benchmark(args) -> int:
             except FileNotFoundError:
                 pass
 
+        if llama_run is not None:
+            if prompt_token_ids is None:
+                raise MemoryBenchError("llama-run requires prompt token IDs from rustllm tokenize")
+            llama_run_case = store(execute(
+                "llama-run-cpu",
+                build_llama_run_cmd(
+                    llama_run, model, prompt_token_ids,
+                    args.decode_tokens, args.threads, args.ctx_size,
+                ),
+                required=False,
+            ))
+            llama_run_case["process_ok"] = bool(llama_run_case.get("ok"))
+            llama_run_case["parsed"] = None
+            llama_run_case["llama_stats"] = None
+            llama_run_case["text_parity"] = None
+            llama_run_case["validation_passed"] = False
+            if llama_run_case["process_ok"]:
+                try:
+                    parsed = parse_llama_run_json(llama_run_case.get("stdout", ""))
+                    derived = validate_llama_run_json(
+                        parsed,
+                        expected_model=model,
+                        expected_model_bytes=model.stat().st_size,
+                        expected_prompt_token_ids=prompt_token_ids,
+                        expected_decode_tokens=args.decode_tokens,
+                        expected_threads=args.threads,
+                        expected_ctx_size=args.ctx_size,
+                    )
+                    llama_run_case["parsed"] = parsed
+                    llama_run_case["llama_stats"] = derived["llama_stats"]
+                    if not run_execution_eligible_for_text_parity(
+                        baseline, args.decode_tokens,
+                    ):
+                        raise MemoryBenchError(
+                            "baseline rustllm run output unavailable for llama-run byte parity"
+                        )
+                    text_parity = compare_llama_run_text(
+                        derived["generated_bytes"], baseline.get("stdout", ""),
+                    )
+                    llama_run_case["text_parity"] = text_parity
+                    parity["llama_run"] = text_parity
+                    if not text_parity.get("exact_match"):
+                        raise MemoryBenchError(
+                            "llama-run generated bytes do not match rustllm run stdout: "
+                            f"llama={text_parity.get('llama_bytes_len')} B "
+                            f"rustllm={text_parity.get('rustllm_bytes_len')} B"
+                        )
+                    llama_run_case["validation_passed"] = True
+                    llama_run_case["status"] = "passed"
+                except MemoryBenchError as exc:
+                    llama_run_case["ok"] = False
+                    llama_run_case["validation_error"] = str(exc)
+                    llama_run_case["status"] = "invalid"
+                    errors.append(f"{llama_run_case['name']}: {exc}")
+            else:
+                llama_run_case["status"] = (
+                    "oom_killed" if llama_run_case.get("oom_killed")
+                    else "timed_out" if llama_run_case.get("timed_out")
+                    else "failed"
+                )
+                llama_run_case["failure_reason"] = (
+                    f"rc={llama_run_case.get('exit_status')} "
+                    f"oom_killed={llama_run_case.get('oom_killed')} "
+                    f"timed_out={llama_run_case.get('timed_out')} "
+                    f"swap_current_bytes={llama_run_case.get('swap_current_bytes')} "
+                    f"launch_error={llama_run_case.get('launch_error')}"
+                )
+                warnings.append(
+                    f"{llama_run_case['name']}: llama.cpp helper {llama_run_case['status']} "
+                    f"under cap (peak {llama_run_case.get('peak_memory_mib')} MiB, "
+                    f"over {llama_run_case.get('peak_over_configured_max_bytes')} B, "
+                    f"swap {llama_run_case.get('swap_current_bytes')} B, "
+                    f"wall {llama_run_case.get('duration_s')} s); recorded honestly, not failing overall"
+                )
+            save_json(out / f"{llama_run_case['name']}.json", llama_run_case)
+
         if llama_bench is not None:
             llama_case = store(execute(
                 "llama-bench-cpu",
@@ -1631,7 +2018,7 @@ def run_benchmark(args) -> int:
                 "strict memory.peak exceeded configured memory.max for: "
                 + json.dumps(overshoots, sort_keys=True)
             )
-        parity_ok = bool(
+        stream_parity_ok = bool(
             parity["text"] and parity["text"].get("exact_match")
             and (
                 budget_run is None
@@ -1640,9 +2027,19 @@ def run_benchmark(args) -> int:
             and parity["logits"] and parity["logits"].get("passed")
             and parity["generated"].get("match")
         )
+        llama_run_parity_ok = bool(
+            llama_run_case is None
+            or not llama_run_case.get("process_ok")
+            or (
+                llama_run_case.get("validation_passed") is True
+                and parity.get("llama_run") is not None
+                and parity["llama_run"].get("exact_match") is True
+            )
+        )
+        parity_ok = stream_parity_ok and llama_run_parity_ok
         if not enforcement_ok:
             errors.append("cgroup enforcement/cold-eviction verification failed for at least one run")
-        if not parity_ok and not any("parity" in e for e in errors):
+        if not stream_parity_ok and not any("parity" in e for e in errors):
             errors.append("stream-weights parity vs --no-repack baseline failed or unavailable")
         passed = (
             all(c.get("ok") for c in required_cases)
@@ -1661,6 +2058,7 @@ def run_benchmark(args) -> int:
             "kernel_probe": kernel_probe,
             "cases": cases,
             "parity": parity,
+            "llama_run": llama_run_case or {"skipped": True},
             "llama_bench": llama_case or {"skipped": True},
             "all_required_peaks_at_or_below_limit": all_peaks_within_cap,
             "warnings": warnings,
@@ -1680,6 +2078,7 @@ def run_benchmark(args) -> int:
             "kernel_probe": kernel_probe,
             "cases": cases,
             "parity": parity,
+            "llama_run": llama_run_case or {"skipped": True},
             "llama_bench": llama_case or {"skipped": True},
             "warnings": warnings,
             "errors": errors + [str(exc)],
@@ -1701,6 +2100,7 @@ def run_benchmark(args) -> int:
             "kernel_probe": kernel_probe,
             "cases": cases,
             "parity": parity,
+            "llama_run": llama_run_case or {"skipped": True},
             "llama_bench": llama_case or {"skipped": True},
             "warnings": warnings,
             "errors": errors + [str(exc)],
@@ -1720,6 +2120,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rustllm", default=str(ROOT / "target/release/rustllm"))
     parser.add_argument("--rustllm-bench", type=Path, default=None)
     parser.add_argument("--llama-bench", default=None)
+    parser.add_argument("--llama-run", default=None)
     parser.add_argument("--prompt-file", required=True, type=Path)
     parser.add_argument("--parity-prompt-file", type=Path, default=None)
     parser.add_argument("--prompt-tokens", type=int, default=None)
