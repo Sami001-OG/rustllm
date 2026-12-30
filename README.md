@@ -1026,11 +1026,13 @@ It requires the complete GGUF on storage. The OS can retain file pages in
 memory, so process RSS alone does not measure the total cost. `--max-ram`
 guides planning; it does not impose a kernel memory limit.
 
-For dense models, combining `--stream-weights` with `--max-ram` also asks
-the OS to discard cached file pages for layers outside the estimated budget.
-The planner selects layers in model order at startup. These hints can affect
-other processes reading the same GGUF. Without an explicit budget, streaming
-only releases the process's mappings.
+For dense and MoE models, combining `--stream-weights` with `--max-ram` also
+asks the OS to discard cached file pages for layers outside the estimated
+budget. The planner selects whole layers in model order at startup, keeping
+early layers hot while the explicit budget allows; the MoE heap cache stays
+disabled in Stream mode. These hints can affect other processes reading the
+same GGUF. Without an explicit budget, streaming only releases the process's
+mappings.
 
 In the [cold 7B trial](https://github.com/Sami001-OG/rustllm/actions/runs/52711506717),
 both modes generated the same 16 tokens under a 4 GiB Linux cgroup with swap
@@ -1067,6 +1069,47 @@ decoded **2.4 tok/s** versus 1.728 tok/s. Its prefill/TTFT was slower
 (4.724 s versus 3.767 s). Both cgroups peaked near 1,921 MiB including file
 cache, and llama.cpp process VmHWM was not captured. This is one cold run on
 one shared host, not a universal throughput claim.
+
+In a [separate paired 2 GiB OLMoE run on Xeon 8573C](bench/results/phase15_olmoe/52745854114/README.md),
+unbudgeted streaming still decoded fastest (1.4 tok/s, 3.073 GiB reads,
+13.277 s) versus matched llama.cpp (1.032 tok/s, 6.985 GiB reads, 30.227 s).
+Adding `--stream-weights --max-ram 2048` extended whole-layer adaptive file
+cache to MoE and lowered total cgroup peak to **1,039 MiB** with zero
+`memory.high` reclaim events, but increased reads to 4.996 GiB, wall time to
+21.618 s, and reduced decode to 0.5 tok/s. The explicit budget trades speed
+for a lower actual memory footprint; it is optional.
+
+In an [opt-in hard 1 GiB OLMoE gate](bench/results/phase16_olmoe_1gib/52755394324/README.md),
+the 4.21 GB model completed with exact baseline/llama.cpp output, zero swap
+and zero OOM. The budgeted run peaked at **479 MiB including file cache**
+(142 MiB process VmHWM), read 5.967 GiB and took 26.104 s (0.4 tok/s decode);
+matched llama.cpp took 41.705 s, read 9.608 GiB and decoded 0.445 tok/s.
+Unbudgeted streaming took 19.680 s at 0.6 tok/s with a 897 MiB cgroup peak.
+These are single cold runs on a shared Xeon 8573C host.
+
+`bench/memory_limit.py --profile olmoe` also runs a fourth cold capped CLI
+comparison with `--stream-weights --max-ram 2048 --moe-cache-mb 0` alongside
+the no-repack baseline, unbudgeted stream, bench, logits and matched llama.cpp
+helper. The gate requires exact greedy text and generated-count parity, zero
+MoE heap cache on all three CLI runs, and the same per-run cgroup checks
+(strict `memory.peak <= 2 GiB`, zero swap, no OOM, zero cold resident pages,
+positive storage read and positive wall time). Qwen's 4 GiB profile and its
+`--max-ram 4096` behavior are unchanged.
+
+`bench/memory_limit.py --profile olmoe-1gib` applies the same pinned OLMoE
+model, exact prompt workload and case set under a hard 1 GiB cap
+(`memory.max=1073741824`, `memory.high=896 MiB`, `memory.swap.max=0`) with the
+required fourth CLI run budgeted at
+`--stream-weights --max-ram 1024 --moe-cache-mb 0`. It reuses the pinned
+OLMoE-1B-7B fetch digest/size and requires zero MoE heap cache on all three CLI
+runs and bench, exact greedy/logits parity, cold eviction, positive storage
+reads, zero swap/OOM and strict `memory.peak <= 1 GiB` for every required run.
+The budgeted rustllm run is a strict gate member, so a planner fit rejection or
+budget-run failure fails the gate honestly; matched `llama-run` failures/OOMs
+under the cap are still recorded without failing the gate by themselves.
+Select `memory_benchmark=olmoe-1gib` in `large-model.yml` to run this profile;
+the workflow maps it to the existing `olmoe-2gib` pinned fetch (same SHA-256
+and byte size) and passes `--profile olmoe-1gib`.
 
 The `memory-limit` workflow job now uses a matched real-prompt CPU llama.cpp
 case in place of synthetic `llama-bench`: it builds pinned llama.cpp shared

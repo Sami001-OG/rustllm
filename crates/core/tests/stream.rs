@@ -331,29 +331,51 @@ fn stream_moe_disables_hot_cache_and_never_opens_sidecar() {
     assert_eq!(model.repacked_bytes(), 0);
 
     let cfg = engine_cfg(8 * common::EXPERT_BYTES);
-    let mut engine = Engine::new(&model, cfg.clone()).unwrap();
-    assert_eq!(
-        engine.moe_cache_bytes(),
-        0,
-        "Stream must not allocate heap copies in the MoE hot cache"
-    );
     let vocab = model.config().n_vocab;
     let prompt = [1u32, 2, 3, 4];
-    let mut stream_logits = vec![0.0f32; vocab];
-    engine.prefill(&prompt, &mut stream_logits).unwrap();
-    engine.decode(5, &mut stream_logits).unwrap();
 
-    // Compare against plain zero-copy Off (also with zero cache).
+    // Compare against plain zero-copy Off (also with zero cache). Both a
+    // zero-retention budget (every MoE layer cold -> fadvise on routed expert
+    // tensors) and an unbounded retention budget (all layers hot) must match.
     let off_model =
         Model::load_with_repack(&path, AlignmentPolicy::Gguf, RepackMode::Off).unwrap();
     let mut off_engine = Engine::new(&off_model, engine_cfg(0)).unwrap();
     let mut off_logits = vec![0.0f32; vocab];
     off_engine.prefill(&prompt, &mut off_logits).unwrap();
     off_engine.decode(5, &mut off_logits).unwrap();
-    assert!(max_abs(&stream_logits, &off_logits) < 1e-5);
-    assert_eq!(argmax(&stream_logits), argmax(&off_logits));
 
-    drop(engine);
+    for budget in [0u64, u64::MAX] {
+        let mut engine = Engine::new(&model, cfg.clone()).unwrap();
+        assert_eq!(
+            engine.moe_cache_bytes(),
+            0,
+            "Stream must not allocate heap copies in the MoE hot cache"
+        );
+        engine.configure_stream_file_cache_budget(budget).unwrap();
+        assert_eq!(engine.moe_cache_bytes(), 0);
+        let mut stream_logits = vec![0.0f32; vocab];
+        engine.prefill(&prompt, &mut stream_logits).unwrap();
+        engine.decode(5, &mut stream_logits).unwrap();
+        assert!(max_abs(&stream_logits, &off_logits) < 1e-5);
+        assert_eq!(argmax(&stream_logits), argmax(&off_logits));
+
+        // Repeat after reset so discarded MoE pages refault identically.
+        engine.reset();
+        engine.prefill(&prompt, &mut stream_logits).unwrap();
+        engine.decode(5, &mut stream_logits).unwrap();
+        assert!(max_abs(&stream_logits, &off_logits) < 1e-5);
+        assert_eq!(argmax(&stream_logits), argmax(&off_logits));
+
+        let mut verify = vec![0.0f32; 2 * vocab];
+        engine.verify_tokens(&[6u32, 7], &mut verify).unwrap();
+        let mut off_verify = vec![0.0f32; 2 * vocab];
+        off_engine.reset();
+        off_engine.prefill(&prompt, &mut off_logits).unwrap();
+        off_engine.decode(5, &mut off_logits).unwrap();
+        off_engine.verify_tokens(&[6u32, 7], &mut off_verify).unwrap();
+        assert!(max_abs(&verify, &off_verify) < 1e-5);
+    }
+
     drop(off_engine);
     drop(model);
     drop(off_model);

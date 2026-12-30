@@ -31,6 +31,9 @@ pub mod ternary;
 #[cfg(feature = "gdn")]
 pub mod gdn;
 
+#[cfg(feature = "qwen4-qsa")]
+pub mod qwen4_qsa;
+
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(target_arch = "aarch64")]

@@ -1344,7 +1344,7 @@ fn cmd_run(a: &Args) -> Result<(), String> {
         let mut draft =
             gpu::build_engine(dm, engine_cfg.clone(), None, 0, threads, false)
                 .map_err(|e| format!("draft engine: {e}"))?;
-        if a.stream_weights && a.max_ram_mb.is_some() && model.config().n_expert == 0 {
+        if a.stream_weights && a.max_ram_mb.is_some() {
             draft
                 .configure_stream_file_cache_budget(0)
                 .map_err(err_string)?;
@@ -1623,7 +1623,7 @@ fn print_memory_plan(p: &MemoryPlan, model_path: &str) {
         && (p.stream_cache_bytes > 0 || p.stream_cold_layers > 0)
     {
         println!(
-            "  stream file cache: {:.1} MiB hot retention; {}/{} dense layers cold (range fadvise DONTNEED)",
+            "  stream file cache: {:.1} MiB hot retention; {}/{} layers cold (range fadvise DONTNEED)",
             mib(p.stream_cache_bytes),
             p.stream_cold_layers,
             p.gpu_layers_total

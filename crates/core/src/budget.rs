@@ -188,8 +188,8 @@ pub struct MemoryPlan {
     /// explicit `max_ram_bytes` cap is supplied (0 otherwise; unchanged when
     /// no explicit budget is provided).
     pub stream_cache_bytes: u64,
-    /// Number of dense layers estimated as cold (evicted from file cache)
-    /// by the adaptive Stream file-cache selection.
+    /// Number of layers estimated as cold (evicted from file cache) by the
+    /// adaptive Stream file-cache selection.
     pub stream_cold_layers: usize,
     pub requested_ctx: usize,
     pub planned_ctx: usize,
@@ -623,10 +623,10 @@ fn cpu_weights_peak(inv: &Inventory, repack: PlannedRepack, pinned_layers: usize
     }
 }
 
-/// Choose a bounded cold subset of dense layers for adaptive Stream page-cache
-/// retention: greedily keep layers hot while their total weight bytes fit in
-/// `retained_bytes`; every other layer is marked cold and will be evicted with
-/// range-targeted `posix_fadvise(DONTNEED)` after its MADV_DONTNEED.
+/// Choose a bounded cold subset of layers for adaptive Stream page-cache
+/// retention: greedily keep whole layers hot while their total weight bytes fit
+/// in `retained_bytes`; every other layer is marked cold and will be evicted
+/// with range-targeted `posix_fadvise(DONTNEED)` after its MADV_DONTNEED.
 pub(crate) fn select_cold_layers(layer_bytes: &[u64], retained_bytes: u64) -> Vec<bool> {
     let mut remaining = retained_bytes;
     let mut cold = Vec::with_capacity(layer_bytes.len());
@@ -642,7 +642,6 @@ pub(crate) fn select_cold_layers(layer_bytes: &[u64], retained_bytes: u64) -> Ve
 }
 
 fn stream_cache_plan(
-    cfg: &ModelConfig,
     inv: &Inventory,
     budget: &BudgetConfig,
     repack: PlannedRepack,
@@ -653,13 +652,15 @@ fn stream_cache_plan(
     if !(budget.stream_weights
         && budget.max_ram_bytes.is_some()
         && repack == PlannedRepack::Stream
-        && cfg.n_expert == 0
         && fits_cpu)
     {
         return (0, 0);
     }
     // Headroom covers non-layer weights + one active layer (`weights_peak`),
-    // KV cache, scratch, and runtime overhead (`planned_cpu_bytes`).
+    // KV cache, scratch, and runtime overhead (`planned_cpu_bytes`); any
+    // remaining explicit-budget headroom can retain whole hot layers. This
+    // applies to dense and MoE layers alike; MoE layers include all routed
+    // expert tensors.
     let retained = usable_cpu.saturating_sub(planned_cpu_bytes);
     let cold = select_cold_layers(&inv.per_layer_raw_bytes, retained);
     let cold_layers = cold.iter().filter(|&&c| c).count();
@@ -1015,7 +1016,6 @@ fn plan_inventory(
         .saturating_add(overhead);
     let fits_cpu = planned_cpu_bytes <= usable_cpu;
     let (stream_cache_bytes, stream_cold_layers) = stream_cache_plan(
-        cfg,
         inv,
         budget,
         chosen_repack,
@@ -1110,13 +1110,12 @@ pub fn plan_model_path_with_draft(
     policy: AlignmentPolicy,
     budget: &BudgetConfig,
 ) -> Result<MemoryPlan, CoreError> {
-    let (target_cfg, target_inv, mut plan) =
+    let (_, target_inv, mut plan) =
         plan_model_path_with_inventory(target_path, policy, budget)?;
     let draft_gguf = GgufFile::open(draft_path, policy)?;
     let draft_cfg = ModelConfig::from_gguf(&draft_gguf)?;
     let draft_inv = build_inventory(&draft_cfg, &draft_gguf);
     apply_draft_plan(
-        &target_cfg,
         &target_inv,
         &draft_cfg,
         &draft_inv,
@@ -1127,7 +1126,6 @@ pub fn plan_model_path_with_draft(
 }
 
 fn apply_draft_plan(
-    target_cfg: &ModelConfig,
     target_inv: &Inventory,
     draft_cfg: &ModelConfig,
     draft_inv: &Inventory,
@@ -1156,7 +1154,6 @@ fn apply_draft_plan(
     plan.planned_cpu_bytes = plan.planned_cpu_bytes.saturating_add(draft_bytes);
     plan.fits_cpu = plan.planned_cpu_bytes <= plan.usable_cpu_budget_bytes;
     let (cache_bytes, cold_layers) = stream_cache_plan(
-        target_cfg,
         target_inv,
         budget,
         plan.repack,
@@ -1516,7 +1513,7 @@ mod tests {
         let target_cache = plan.stream_cache_bytes;
         let target_cold = plan.stream_cold_layers;
         assert!(target_cold > 0);
-        apply_draft_plan(&cfg, &inv, &cfg, &inv, &budget, &mut plan).unwrap();
+        apply_draft_plan(&inv, &cfg, &inv, &budget, &mut plan).unwrap();
         assert!(plan.fits_cpu);
         assert!(plan.stream_cache_bytes < target_cache);
         assert_eq!(
@@ -1537,14 +1534,14 @@ mod tests {
         };
         let mut tight = plan_inventory(&cfg, &inv, &tight_budget, sys(4096), None, false, 0);
         assert!(tight.fits_cpu && tight.stream_cold_layers > 0);
-        apply_draft_plan(&cfg, &inv, &cfg, &inv, &tight_budget, &mut tight).unwrap();
+        apply_draft_plan(&inv, &cfg, &inv, &tight_budget, &mut tight).unwrap();
         assert!(!tight.fits_cpu);
         assert_eq!(tight.stream_cache_bytes, 0);
         assert_eq!(tight.stream_cold_layers, 0);
     }
 
     #[test]
-    fn draft_plan_does_not_grant_stream_cache_to_moe_target() {
+    fn moe_stream_plan_uses_explicit_headroom_and_recomputes_with_draft() {
         let mut cfg = mini_cfg();
         cfg.n_expert = 2;
         cfg.n_expert_used = 1;
@@ -1563,12 +1560,65 @@ mod tests {
             ..Default::default()
         };
         let mut plan = plan_inventory(&cfg, &inv, &budget, sys(4096), None, false, 0);
-        assert_eq!(plan.stream_cache_bytes, 0);
-        assert_eq!(plan.stream_cold_layers, 0);
-        apply_draft_plan(&cfg, &inv, &cfg, &inv, &budget, &mut plan).unwrap();
+        assert_eq!(plan.repack, PlannedRepack::Stream);
         assert!(plan.fits_cpu);
-        assert_eq!(plan.stream_cache_bytes, 0);
-        assert_eq!(plan.stream_cold_layers, 0);
+        // The retained layer budget is exactly the explicit-budget headroom
+        // left after working set, KV, scratch, and overhead: planned CPU peak
+        // plus retained file cache stays within usable budget.
+        assert!(plan.stream_cache_bytes > 0);
+        assert_eq!(
+            plan.planned_cpu_bytes + plan.stream_cache_bytes,
+            plan.usable_cpu_budget_bytes
+        );
+        let cold = select_cold_layers(&inv.per_layer_raw_bytes, plan.stream_cache_bytes);
+        let expected_cold = cold.iter().filter(|&&c| c).count();
+        assert_eq!(plan.stream_cold_layers, expected_cold);
+        assert!(expected_cold > 0 && expected_cold < cfg.n_layers);
+        assert!(!cold[0], "early whole layer should stay hot");
+        assert!(cold[cfg.n_layers - 1], "late layer should be evicted");
+        let hot_bytes: u64 = inv
+            .per_layer_raw_bytes
+            .iter()
+            .zip(cold.iter())
+            .filter(|(_, is_cold)| !**is_cold)
+            .map(|(&bytes, _)| bytes)
+            .sum();
+        assert!(
+            hot_bytes <= plan.stream_cache_bytes,
+            "retained whole layers must fit within explicit-budget headroom"
+        );
+        // Streaming keeps the MoE heap hot-expert cache disabled even though
+        // the planner now grants file-cache retention to MoE layers.
+        let moe = plan.moe.as_ref().unwrap();
+        assert_eq!(moe.hot_cache_experts, 0);
+        assert_eq!(moe.hot_cache_bytes, 0);
+
+        // Without an explicit max-ram cap, MoE adaptive retention stays off.
+        let no_cap = BudgetConfig {
+            max_ram_bytes: None,
+            ..budget.clone()
+        };
+        let p_no_cap = plan_inventory(&cfg, &inv, &no_cap, sys(4096), None, false, 0);
+        assert_eq!(p_no_cap.stream_cache_bytes, 0);
+        assert_eq!(p_no_cap.stream_cold_layers, 0);
+
+        // A draft model consumes explicit-budget headroom and recalculates
+        // the MoE hot-layer selection from the remaining budget.
+        let target_cache = plan.stream_cache_bytes;
+        let target_cold = plan.stream_cold_layers;
+        apply_draft_plan(&inv, &cfg, &inv, &budget, &mut plan).unwrap();
+        assert!(plan.fits_cpu);
+        assert!(plan.stream_cache_bytes < target_cache);
+        assert_eq!(
+            plan.planned_cpu_bytes + plan.stream_cache_bytes,
+            plan.usable_cpu_budget_bytes
+        );
+        let expected_cold = select_cold_layers(&inv.per_layer_raw_bytes, plan.stream_cache_bytes)
+            .iter()
+            .filter(|&&c| c)
+            .count();
+        assert!(expected_cold > target_cold);
+        assert_eq!(plan.stream_cold_layers, expected_cold);
     }
 
     #[test]
