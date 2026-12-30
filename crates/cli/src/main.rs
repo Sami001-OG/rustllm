@@ -57,6 +57,7 @@ COMMON OPTIONS:
       --prefill-batch N   Max tokens per prefill chunk (default 32)
       --strict-align      Require 64-byte alignment of data section + tensors
       --no-repack         Keep Q4_K weights zero-copy (disable load-time repacking)
+      --stream-weights    CPU file-backed mmap weight streaming (advisory; cgroup for hard cap)
       --max-ram MB        Cap usable CPU memory budget (MiB); run/plan auto-layout
       --max-vram MB       Cap/assume usable GPU VRAM budget (MiB; planning or GPU backend)
       --gpu-layers MODE   auto (default), off, or N leading layers to pin on GPU
@@ -144,6 +145,7 @@ struct Args {
     ids_only: bool,
     strict_align: bool,
     no_repack: bool,
+    stream_weights: bool,
     max_ram_mb: Option<u64>,
     max_vram_mb: Option<u64>,
     gpu_layers: GpuLayersMode,
@@ -192,6 +194,7 @@ impl Default for Args {
             ids_only: false,
             strict_align: false,
             no_repack: false,
+            stream_weights: false,
             max_ram_mb: None,
             max_vram_mb: None,
             gpu_layers: GpuLayersMode::Auto,
@@ -377,6 +380,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--ids-only" => a.ids_only = true,
             "--strict-align" | "--require-64" => a.strict_align = true,
             "--no-repack" => a.no_repack = true,
+            "--stream-weights" => a.stream_weights = true,
             "--max-ram" => {
                 let mb: u64 = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --max-ram value (MiB)")?;
                 if mb == 0 {
@@ -523,6 +527,7 @@ impl Args {
             max_vram_bytes: self.max_vram_mb.map(|m| m.saturating_mul(1024 * 1024)),
             gpu_layers: self.gpu_layers,
             repack_allowed: !self.no_repack,
+            stream_weights: self.stream_weights,
             ..Default::default()
         }
     }
@@ -681,7 +686,13 @@ fn cmd_inspect(a: &Args) -> Result<(), String> {
 
 #[inline(never)]
 fn cmd_logits(a: &Args) -> Result<(), String> {
-    let repack = if a.no_repack { RepackMode::Off } else { RepackMode::Auto };
+    let repack = if a.stream_weights {
+        RepackMode::Stream
+    } else if a.no_repack {
+        RepackMode::Off
+    } else {
+        RepackMode::Auto
+    };
     let model = Model::load_with_repack(a.model()?, a.alignment(), repack).map_err(err_string)?;
     let tok = Tokenizer::from_gguf(model.gguf()).map_err(err_string)?;
     let model_name = model.gguf().get_str_opt("general.name").unwrap_or("").to_string();
@@ -1149,7 +1160,7 @@ fn run_spec_draft<W: Write>(
 
 #[inline(never)]
 fn cmd_run(a: &Args) -> Result<(), String> {
-    let probe_res = if a.gpu_layers == GpuLayersMode::Off {
+    let probe_res = if a.stream_weights || a.gpu_layers == GpuLayersMode::Off {
         Ok(None)
     } else {
         gpu::probe_gpu()
@@ -1226,12 +1237,15 @@ fn cmd_run(a: &Args) -> Result<(), String> {
             "GPU backend detected but no layers fit the planned VRAM budget; falling back to CPU backend"
         );
     }
-    let repack = if a.no_repack {
+    let repack = if a.stream_weights {
+        RepackMode::Stream
+    } else if a.no_repack {
         RepackMode::Off
     } else if let Some(p) = &plan {
         match p.repack {
             PlannedRepack::Off => RepackMode::Off,
             PlannedRepack::Sidecar | PlannedRepack::InMemory => RepackMode::Auto,
+            PlannedRepack::Stream => RepackMode::Stream,
         }
     } else {
         RepackMode::Auto

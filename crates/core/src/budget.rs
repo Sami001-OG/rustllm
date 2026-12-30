@@ -76,6 +76,9 @@ pub enum PlannedRepack {
     InMemory,
     /// Keep raw GGUF matrix rows zero-copy (no packing).
     Off,
+    /// Keep weights file-backed and stream them with an estimated resident
+    /// working set (advisory `madvise`/page-cache behavior, not a hard cap).
+    Stream,
 }
 
 impl fmt::Display for PlannedRepack {
@@ -84,6 +87,7 @@ impl fmt::Display for PlannedRepack {
             Self::Sidecar => write!(f, "sidecar"),
             Self::InMemory => write!(f, "in-memory"),
             Self::Off => write!(f, "off (zero-copy mmap)"),
+            Self::Stream => write!(f, "stream (advisory; cgroup for hard cap)"),
         }
     }
 }
@@ -117,6 +121,10 @@ pub struct BudgetConfig {
     pub gpu_layers: GpuLayersMode,
     /// Whether weight repacking (offline sidecar / in-memory) is allowed.
     pub repack_allowed: bool,
+    /// Opt-in CPU streaming-weight layout. Only an estimated working set is
+    /// counted as resident weights; residency is advisory unless the OS/cgroup
+    /// enforces a hard memory limit.
+    pub stream_weights: bool,
     /// True when a GPU backend crate/device is active (future phases).
     pub gpu_backend_active: bool,
     /// Free VRAM reported by a GPU backend; if None, `query_gpu_vram()` or
@@ -137,6 +145,7 @@ impl Default for BudgetConfig {
             max_vram_bytes: None,
             gpu_layers: GpuLayersMode::Auto,
             repack_allowed: true,
+            stream_weights: false,
             gpu_backend_active: false,
             gpu_free_vram_bytes: None,
             safety_fraction: DEFAULT_SAFETY_FRACTION,
@@ -172,7 +181,8 @@ pub struct MemoryPlan {
     pub sidecar_file_bytes: u64,
     pub repack: PlannedRepack,
     /// Peak resident weight bytes for the chosen layout (raw mmap rows plus
-    /// in-memory packed copy when applicable).
+    /// in-memory packed copy when applicable; estimated stream working set
+    /// when streaming).
     pub weights_peak_bytes: u64,
     pub requested_ctx: usize,
     pub planned_ctx: usize,
@@ -573,11 +583,21 @@ fn detect_moe(cfg: &ModelConfig, gguf: &GgufFile) -> Option<MoeInventory> {
 }
 
 /// Peak resident weight bytes for the CPU-resident layers `pinned..n_layers`
-/// under a repacking layout.
+/// under a repacking layout. Streaming keeps all non-layer weights plus one
+/// active transformer layer resident (`MADV_DONTNEED` drops completed layers);
+/// that working set is an advisory planning estimate, not an enforced cap.
 fn cpu_weights_peak(inv: &Inventory, repack: PlannedRepack, pinned_layers: usize) -> u64 {
     let skip = pinned_layers.min(inv.per_layer_raw_bytes.len());
     let raw_layers: u64 = inv.per_layer_raw_bytes[skip..].iter().sum();
     let raw_cpu = inv.base_raw_bytes.saturating_add(raw_layers);
+    if repack == PlannedRepack::Stream {
+        let max_layer = inv.per_layer_raw_bytes[skip..]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        return inv.base_raw_bytes.saturating_add(max_layer).min(raw_cpu);
+    }
     if inv.packed_tensors == 0 {
         return raw_cpu;
     }
@@ -592,6 +612,7 @@ fn cpu_weights_peak(inv: &Inventory, repack: PlannedRepack, pinned_layers: usize
             let nonpacked_raw = raw_cpu.saturating_sub(packed_raw_cpu);
             nonpacked_raw.saturating_add(packed_cpu).max(raw_cpu)
         }
+        PlannedRepack::Stream => raw_cpu,
     }
 }
 
@@ -718,7 +739,7 @@ fn repack_rank(r: PlannedRepack) -> u8 {
     match r {
         PlannedRepack::Sidecar => 0,
         PlannedRepack::InMemory => 1,
-        PlannedRepack::Off => 2,
+        PlannedRepack::Stream | PlannedRepack::Off => 2,
     }
 }
 
@@ -768,7 +789,9 @@ fn plan_inventory(
         requested_ctx
     };
 
-    let candidates: Vec<PlannedRepack> = if !budget.repack_allowed {
+    let candidates: Vec<PlannedRepack> = if budget.stream_weights {
+        vec![PlannedRepack::Stream]
+    } else if !budget.repack_allowed {
         vec![PlannedRepack::Off]
     } else if sidecar_valid {
         vec![PlannedRepack::Sidecar]
@@ -941,7 +964,9 @@ fn plan_inventory(
     // ---- MoE hot-expert cache plan ---------------------------------------
     let moe = inv.moe.as_ref().map(|m| {
         let remaining = usable_cpu.saturating_sub(planned_cpu_bytes);
-        let slots = if m.bytes_per_expert > 0 {
+        let slots = if chosen_repack == PlannedRepack::Stream {
+            0
+        } else if m.bytes_per_expert > 0 {
             (remaining / m.bytes_per_expert) as usize
         } else {
             0
@@ -1027,7 +1052,7 @@ pub fn plan_model_path_with_draft(
     let draft_scratch =
         Scratch::estimate_bytes(&draft_cfg, ctx, budget.prefill_batch.max(1)) as u64;
     let draft_repack = match plan.repack {
-        PlannedRepack::Off => PlannedRepack::Off,
+        PlannedRepack::Off | PlannedRepack::Stream => plan.repack,
         _ => PlannedRepack::InMemory,
     };
     let draft_weights = cpu_weights_peak(&draft_inv, draft_repack, 0);
@@ -1280,6 +1305,35 @@ mod tests {
         let p_fixed = plan_inventory(&cfg, &inv, &budget_fixed, sys(4096), None, false, 0);
         assert_eq!(p_fixed.gpu_layers_pinned, 2);
         assert!(p_fixed.warnings.iter().any(|w| w.contains("requested 4 GPU layers")));
+    }
+
+    #[test]
+    fn streaming_plan_accounts_working_set_and_rejects_too_tight_budget() {
+        let cfg = mini_cfg();
+        let inv = mini_inventory(&cfg);
+        let budget = BudgetConfig {
+            requested_ctx: 128,
+            prefill_batch: 4,
+            stream_weights: true,
+            max_ram_bytes: Some(200 * MIB),
+            ..Default::default()
+        };
+        let plan = plan_inventory(&cfg, &inv, &budget, sys(4096), None, false, 0);
+        assert_eq!(plan.repack, PlannedRepack::Stream);
+        assert_eq!(plan.weights_peak_bytes, 160 * MIB);
+        assert!(plan.fits_cpu);
+        assert!(PlannedRepack::Stream.to_string().contains("cgroup"));
+        // Inevitable KV + scratch + overhead + working set can still exceed an
+        // explicit budget and must be rejected.
+        let tiny = BudgetConfig {
+            max_ram_bytes: Some(150 * MIB),
+            ..budget
+        };
+        let rejected = plan_inventory(&cfg, &inv, &tiny, sys(4096), None, false, 0);
+        assert!(!rejected.fits_cpu);
+        // Defaults remain non-streaming and the old planner choice is intact.
+        let default = plan_inventory(&cfg, &inv, &BudgetConfig::default(), sys(4096), None, false, 0);
+        assert_ne!(default.repack, PlannedRepack::Stream);
     }
 
     #[test]

@@ -1,0 +1,1482 @@
+#!/usr/bin/env python3
+"""Opt-in cold 4 GiB cgroup v2 memory benchmark for Qwen2.5-7B.
+
+Every engine invocation (`rustllm run/logits/bench` and `llama-bench`) runs in
+its own freshly created cgroup v2 with a hard 4 GiB `memory.max` and
+`memory.swap.max=0`.  The model file is explicitly evicted with
+POSIX_FADV_DONTNEED and verified non-resident via mincore immediately before
+each run, so peak memory, OOM events, swap and block-device read bytes are
+unambiguous.  The kernel's file-cache and OOM enforcement are probed in small
+fresh cgroups before any model execution.
+
+Failures are closed: missing cgroup v2 memory/io accounting, inability to
+create/enforce a fresh cgroup, missing `--stream-weights` CLI support, or a
+model file that cannot be made cold abort with exit status 2.  Requirement
+mismatches (engine failure/OOM, cold stats missing, parity failure) still
+write the report and exit 1.
+
+The script never downloads, builds, uploads, or mutates the model.  It writes
+only below --out (plus a short-lived probe file next to the model).
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+MEMORY_LIMIT_BYTES = 4 * 1024 ** 3
+LOGIT_COSINE_MIN = 0.99
+DEFAULT_TIMEOUT = 1800
+PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+CGROUP2_SUPER_MAGIC = 0x63677270
+
+WAIT_EXEC = (
+    "import os, sys\n"
+    "sys.stdin.buffer.read(1)\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])\n"
+)
+
+
+class MemoryBenchError(RuntimeError):
+    pass
+
+
+class UnsupportedError(MemoryBenchError):
+    """Environment or CLI feature cannot provide a verified hard-limited run."""
+
+
+def tail(text: str | bytes | None, limit: int = 1200) -> str:
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[-limit:]
+
+
+def parse_kv(text: str) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            out[parts[0]] = int(parts[1])
+        except ValueError:
+            continue
+    return out
+
+
+def parse_io_stat(text: str) -> dict:
+    """Preserve raw per-device io.stat counters; stacked devices must not be summed."""
+    devices: dict[str, dict[str, int]] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or ":" not in parts[0]:
+            continue
+        device = parts[0]
+        entry = {"rbytes": 0, "wbytes": 0, "rios": 0, "wios": 0, "dbytes": 0, "dios": 0}
+        for item in parts[1:]:
+            key, _, value = item.partition("=")
+            if key in entry:
+                try:
+                    entry[key] = int(value)
+                except ValueError:
+                    pass
+        devices[device] = entry
+    return {"devices": devices, "device_count": len(devices), "raw": text}
+
+
+def _unescape_mount_path(path: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), path)
+
+
+def filesystem_device_candidates(path: Path) -> list[str]:
+    """Candidate backing devices for path: st_dev first, then mountinfo superblock devs."""
+    candidates: list[str] = []
+    try:
+        st = os.stat(path)
+        candidates.append(f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}")
+    except OSError:
+        pass
+    try:
+        resolved = str(Path(path).resolve())
+        lines = Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+        resolved = ""
+    mounts = []
+    for line in lines:
+        before, sep, _after = line.partition(" - ")
+        if not sep:
+            continue
+        fields = before.split()
+        if len(fields) >= 5 and ":" in fields[2]:
+            mountpoint = _unescape_mount_path(fields[4])
+            if resolved == mountpoint or resolved.startswith(mountpoint.rstrip("/") + "/"):
+                mounts.append((len(mountpoint), fields[2]))
+    for _, device in sorted(mounts, reverse=True):
+        if device not in candidates:
+            candidates.append(device)
+    return candidates
+
+
+def select_storage_read(io_parsed: dict, backing_devices: list[str] | tuple[str, ...] = ()) -> dict:
+    """Choose the backing filesystem device; never sum stacked devices.
+
+    A fallback device selection is explicitly labeled when the filesystem's
+    major:minor is not present in io.stat.
+    """
+    devices = io_parsed.get("devices", {})
+    chosen = None
+    source = "none"
+    for candidate in backing_devices:
+        if candidate in devices:
+            chosen = candidate
+            source = f"backing_device:{candidate}"
+            break
+    if chosen is None and len(devices) == 1:
+        chosen = next(iter(devices))
+        source = "single_device_fallback"
+    elif chosen is None and devices:
+        chosen = max(devices, key=lambda dev: devices[dev].get("rbytes", 0))
+        source = f"fallback_max_rbytes_device:{chosen}"
+    entry = devices.get(chosen, {}) if chosen else {}
+    return {
+        "storage_read_bytes": entry.get("rbytes", 0),
+        "storage_write_bytes": entry.get("wbytes", 0),
+        "storage_read_device": chosen,
+        "storage_read_source": source,
+        "storage_read_backing_devices": list(backing_devices),
+        "storage_read_uses_backing_device": source.startswith("backing_device:"),
+        "storage_read_is_fallback": chosen is not None and not source.startswith("backing_device:"),
+    }
+
+
+def detect_cgroup2_mounts(mountinfo: str) -> list[str]:
+    mounts = []
+    for line in mountinfo.splitlines():
+        before, sep, after = line.partition(" - ")
+        if not sep:
+            continue
+        fields = before.split()
+        post = after.split()
+        if len(fields) >= 5 and post and post[0] == "cgroup2":
+            mounts.append(fields[4])
+    return mounts
+
+
+def read_required_int(path: Path, what: str) -> int:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise UnsupportedError(f"cannot read {what} ({path}): {exc}") from exc
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise UnsupportedError(f"{what} ({path}) is not an integer: {raw!r}") from exc
+
+
+def read_enforcement(cg_dir: Path, expected_limit_bytes: int) -> dict:
+    """Read and verify the kernel-enforced cgroup v2 limits."""
+    cg_dir = Path(cg_dir)
+    try:
+        max_raw = (cg_dir / "memory.max").read_text(encoding="utf-8").strip()
+        swap_max_raw = (cg_dir / "memory.swap.max").read_text(encoding="utf-8").strip()
+        controllers = (cg_dir / "cgroup.controllers").read_text(encoding="utf-8").split()
+    except OSError as exc:
+        raise UnsupportedError(f"cgroup v2 memory files unavailable in {cg_dir}: {exc}") from exc
+    if max_raw != str(expected_limit_bytes):
+        raise UnsupportedError(
+            f"memory.max readback mismatch in {cg_dir}: got {max_raw!r}, expected {expected_limit_bytes}"
+        )
+    if swap_max_raw != "0":
+        raise UnsupportedError(
+            f"memory.swap.max readback mismatch in {cg_dir}: got {swap_max_raw!r}, expected '0'"
+        )
+    if "memory" not in controllers:
+        raise UnsupportedError(
+            f"memory controller is not enabled in fresh cgroup {cg_dir} (controllers={controllers})"
+        )
+    for needed in ("memory.peak", "memory.current", "memory.events", "memory.stat", "cgroup.procs"):
+        if not (cg_dir / needed).exists():
+            raise UnsupportedError(f"kernel is missing {needed} in cgroup v2 {cg_dir}")
+    return {
+        "cgroup_version": 2,
+        "cgroup_path": str(cg_dir),
+        "cgroup_name": cg_dir.name,
+        "fresh_cgroup": True,
+        "memory_max_bytes": expected_limit_bytes,
+        "memory_max_raw": max_raw,
+        "memory_swap_max_bytes": 0,
+        "memory_swap_max_raw": swap_max_raw,
+        "memory_controller_enabled": True,
+        "controllers": controllers,
+    }
+
+
+def read_cgroup_metrics(
+    cg_dir: Path, expected_limit_bytes: int, backing_devices: list[str] | tuple[str, ...] = (),
+) -> dict:
+    """Collect post-run kernel accounting while the fresh cgroup still exists."""
+    cg_dir = Path(cg_dir)
+    enforcement = read_enforcement(cg_dir, expected_limit_bytes)
+    peak = read_required_int(cg_dir / "memory.peak", "memory.peak")
+    current = read_required_int(cg_dir / "memory.current", "memory.current")
+    try:
+        events = parse_kv((cg_dir / "memory.events").read_text(encoding="utf-8"))
+        stat = parse_kv((cg_dir / "memory.stat").read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise UnsupportedError(f"cannot read cgroup v2 accounting in {cg_dir}: {exc}") from exc
+    swap_current = read_required_int(cg_dir / "memory.swap.current", "memory.swap.current")
+    swap_peak = None
+    if (cg_dir / "memory.swap.peak").exists():
+        swap_peak = read_required_int(cg_dir / "memory.swap.peak", "memory.swap.peak")
+    swap_events = {}
+    if (cg_dir / "memory.swap.events").exists():
+        try:
+            swap_events = parse_kv((cg_dir / "memory.swap.events").read_text(encoding="utf-8"))
+        except OSError:
+            swap_events = {}
+    if not (cg_dir / "io.stat").exists():
+        raise UnsupportedError(f"io.stat unavailable in cgroup v2 {cg_dir}; cannot record storage read_bytes")
+    try:
+        io_text = (cg_dir / "io.stat").read_text(encoding="utf-8")
+    except OSError as exc:
+        raise UnsupportedError(f"cannot read io.stat in {cg_dir}: {exc}") from exc
+    io = parse_io_stat(io_text)
+    selected = select_storage_read(io, backing_devices)
+    oom_kill = events.get("oom_kill", 0)
+    oom_group_kill = events.get("oom_group_kill", 0)
+    peak_over = max(0, peak - expected_limit_bytes)
+    return {
+        "enforcement": enforcement,
+        "configured_memory_max_bytes": expected_limit_bytes,
+        "peak_memory_bytes": peak,
+        "peak_memory_mib": round(peak / (1024.0 * 1024.0), 3),
+        "peak_at_or_below_limit": peak <= expected_limit_bytes,
+        "peak_within_configured_max": peak <= expected_limit_bytes,
+        "peak_over_configured_max_bytes": peak_over,
+        "peak_minus_configured_max_bytes": peak - expected_limit_bytes,
+        "memory_current_bytes": current,
+        "memory_events": events,
+        "memory_stat": stat,
+        "oom": events.get("oom", 0) > 0,
+        "oom_kill": oom_kill,
+        "oom_group_kill": oom_group_kill,
+        "oom_killed": oom_kill > 0 or oom_group_kill > 0,
+        "swap_max_bytes": 0,
+        "swap_current_bytes": swap_current,
+        "swap_peak_bytes": swap_peak,
+        "swap_events": swap_events,
+        "storage_read_bytes": selected["storage_read_bytes"],
+        "storage_write_bytes": selected["storage_write_bytes"],
+        "storage_read_mib": round(selected["storage_read_bytes"] / (1024.0 * 1024.0), 3),
+        "storage_read_device": selected["storage_read_device"],
+        "storage_read_source": selected["storage_read_source"],
+        "storage_read_backing_devices": selected["storage_read_backing_devices"],
+        "storage_read_uses_backing_device": selected["storage_read_uses_backing_device"],
+        "storage_read_is_fallback": selected["storage_read_is_fallback"],
+        "io_stat": io,
+    }
+
+
+def parse_rustllm_run_stats(stderr: str) -> dict:
+    text = stderr or ""
+    match = re.search(
+        r"prefill\s+([0-9.]+)\s+ms\s+\(([0-9.]+)\s+tok/s\)\s*\|\s*"
+        r"TTFT\s+([0-9.]+)\s+ms\s*\|\s*decode\s+(\d+)\s+tok\s+in\s+([0-9.]+)\s+ms\s+"
+        r"\(([0-9.]+)\s+tok/s\)\s*\|\s*generated\s+(\d+)\s*\|\s*VmHWM\s+"
+        r"(?:n/a|([0-9.]+)\s+MiB)",
+        text,
+    )
+    if not match:
+        raise MemoryBenchError(f"rustllm --stats line missing or malformed: {tail(text)}")
+    loaded = re.search(
+        r"prompt_tokens=(\d+)\s*\|\s*threads=(\d+)\s+backend=(\S+)\s+kv=(\S+)\s+ctx=(\d+)",
+        text,
+    )
+    stats = {
+        "prefill_ms": float(match.group(1)),
+        "prefill_tok_s": float(match.group(2)),
+        "ttft_ms": float(match.group(3)),
+        "decode_tokens": int(match.group(4)),
+        "decode_ms": float(match.group(5)),
+        "decode_tok_s": float(match.group(6)),
+        "generated": int(match.group(7)),
+        "vm_hwm_mib": float(match.group(8)) if match.group(8) else None,
+        "prompt_tokens": None,
+        "threads": None,
+        "backend": None,
+        "kv": None,
+        "ctx": None,
+    }
+    if loaded:
+        stats.update({
+            "prompt_tokens": int(loaded.group(1)),
+            "threads": int(loaded.group(2)),
+            "backend": loaded.group(3),
+            "kv": loaded.group(4),
+            "ctx": int(loaded.group(5)),
+            "loaded_line": [line for line in text.splitlines() if "prompt_tokens=" in line][-1],
+        })
+    return stats
+
+
+def load_logits(path: Path) -> list[float]:
+    data = Path(path).read_bytes()
+    if not data or len(data) % 4:
+        raise MemoryBenchError(f"invalid f32 logits file {path}: {len(data)} bytes")
+    values = [value for value, in struct.iter_unpack("<f", data)]
+    if not all(math.isfinite(v) for v in values):
+        raise MemoryBenchError(f"non-finite logits in {path}")
+    return values
+
+
+def compare_logits(baseline_path: Path, stream_path: Path) -> dict:
+    x = load_logits(baseline_path)
+    y = load_logits(stream_path)
+    if len(x) != len(y):
+        raise MemoryBenchError(f"logits length mismatch: baseline={len(x)} stream={len(y)}")
+    def dot(a, b):
+        return math.fsum(u * v for u, v in zip(a, b))
+    xx, yy = dot(x, x), dot(y, y)
+    if xx <= 0.0 or yy <= 0.0:
+        raise MemoryBenchError("zero-norm logits; cannot compute cosine parity")
+    cosine = dot(x, y) / math.sqrt(xx * yy)
+    top_x, top_y = x.index(max(x)), y.index(max(y))
+    return {
+        "logits": len(x),
+        "cosine": cosine,
+        "max_abs": max(abs(a - b) for a, b in zip(x, y)),
+        "baseline_top": top_x,
+        "stream_top": top_y,
+        "top_match": top_x == top_y,
+        "threshold_cosine": LOGIT_COSINE_MIN,
+        "passed": cosine >= LOGIT_COSINE_MIN and top_x == top_y and x == y,
+    }
+
+
+def compare_text(baseline_text: str, stream_text: str) -> dict:
+    return {
+        "baseline_bytes": len(baseline_text.encode("utf-8")),
+        "stream_bytes": len(stream_text.encode("utf-8")),
+        "baseline_sha256": hashlib.sha256(baseline_text.encode("utf-8")).hexdigest(),
+        "stream_sha256": hashlib.sha256(stream_text.encode("utf-8")).hexdigest(),
+        "baseline_preview": baseline_text[:200],
+        "stream_preview": stream_text[:200],
+        "exact_match": baseline_text == stream_text and bool(baseline_text),
+    }
+
+
+def _libc():
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mmap.restype = ctypes.c_void_p
+        libc.mmap.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_long,
+        ]
+        libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_ubyte)]
+    except (OSError, AttributeError) as exc:
+        raise UnsupportedError(f"mincore/libc unavailable: {exc}") from exc
+    return libc
+
+
+def file_residency(path: Path) -> dict:
+    """Count resident file-cache pages using mmap+mincore without reading data."""
+    path = Path(path)
+    if sys.platform not in ("linux", "android"):
+        raise UnsupportedError("mincore cold verification requires Linux")
+    size = path.stat().st_size
+    total_pages = (size + PAGE_SIZE - 1) // PAGE_SIZE
+    if size == 0:
+        return {
+            "path": str(path), "size_bytes": 0, "page_size": PAGE_SIZE,
+            "total_pages": 0, "resident_pages": 0, "resident_bytes": 0,
+            "resident_ratio": 0.0,
+        }
+    libc = _libc()
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        addr = libc.mmap(None, size, 1, 1, fd, 0)  # PROT_READ, MAP_SHARED
+        if addr in (None, ctypes.c_void_p(-1).value, -1):
+            err = ctypes.get_errno()
+            raise UnsupportedError(f"mmap failed for {path}: {os.strerror(err)}")
+        try:
+            vec = (ctypes.c_ubyte * total_pages)()
+            rc = libc.mincore(ctypes.c_void_p(addr), ctypes.c_size_t(size), vec)
+            if rc != 0:
+                err = ctypes.get_errno()
+                raise UnsupportedError(f"mincore failed for {path}: {os.strerror(err)}")
+            resident_pages = sum(1 for b in vec if b & 1)
+        finally:
+            libc.munmap(ctypes.c_void_p(addr), ctypes.c_size_t(size))
+    finally:
+        os.close(fd)
+    resident_bytes = min(size, resident_pages * PAGE_SIZE)
+    return {
+        "path": str(path),
+        "size_bytes": size,
+        "page_size": PAGE_SIZE,
+        "total_pages": total_pages,
+        "resident_pages": resident_pages,
+        "resident_bytes": resident_bytes,
+        "resident_ratio": resident_pages / max(1, total_pages),
+    }
+
+
+def evict_file_cold(path: Path, max_attempts: int = 3) -> dict:
+    """Targeted clean-page eviction of one file, verified with mincore."""
+    path = Path(path)
+    if not path.is_file():
+        raise MemoryBenchError(f"cold-eviction target is not a file: {path}")
+    if not hasattr(os, "posix_fadvise"):
+        raise UnsupportedError("POSIX_FADV_DONTNEED is unavailable on this platform")
+    last = None
+    for attempt in range(1, max_attempts + 1):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            try:
+                os.fsync(fd)
+            except OSError:
+                # Linux allows fsync on O_RDONLY; some filesystems return
+                # EINVAL/EBADF.  The mincore check below still fails closed if
+                # dirty pages cannot be evicted.
+                pass
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError as exc:
+            raise UnsupportedError(f"fadvise failed for {path}: {exc}") from exc
+        finally:
+            os.close(fd)
+        last = file_residency(path)
+        last["method"] = "posix_fadvise(POSIX_FADV_DONTNEED)+mincore"
+        last["attempts"] = attempt
+        if last["resident_pages"] == 0:
+            return last
+        if attempt < max_attempts:
+            time.sleep(0.05 * attempt)
+    raise UnsupportedError(
+        f"file cache is not cold after targeted eviction: "
+        f"{last['resident_pages']}/{last['total_pages']} pages resident in {path}"
+    )
+
+
+def _privileged_prefix() -> list[str]:
+    if os.geteuid() == 0:
+        return []
+    sudo = shutil.which("sudo")
+    if not sudo:
+        raise UnsupportedError("creating a cgroup v2 benchmark needs root or passwordless sudo")
+    return [sudo, "-n"]
+
+
+def _run_privileged(args: list[str], input_text: str | None = None, timeout: int = 30) -> subprocess.CompletedProcess:
+    cmd = _privileged_prefix() + args
+    try:
+        cp = subprocess.run(
+            cmd, input=input_text, text=True, capture_output=True, timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise UnsupportedError(f"privileged cgroup operation failed ({args}): {exc}") from exc
+    if cp.returncode != 0:
+        raise UnsupportedError(
+            f"privileged cgroup operation failed ({args}, rc={cp.returncode}): {tail(cp.stderr)}"
+        )
+    return cp
+
+
+def privileged_mkdir(path: Path) -> None:
+    _run_privileged(["mkdir", "--", str(path)])
+
+
+def privileged_rmdir(path: Path) -> None:
+    _run_privileged(["rmdir", "--", str(path)])
+
+
+def privileged_write(path: Path, text: str) -> None:
+    _run_privileged(["tee", "--", str(path)], input_text=text)
+
+
+class CgroupManager:
+    """Create fresh, uniquely named cgroup v2 children under a fixed mount."""
+
+    def __init__(self, root: Path = CGROUP_ROOT, limit_bytes: int = MEMORY_LIMIT_BYTES):
+        self.root = Path(root)
+        self.limit_bytes = limit_bytes
+        self.root_info: dict = {}
+
+    def prepare_root(self) -> dict:
+        if sys.platform != "linux":
+            raise UnsupportedError("cgroup v2 benchmark requires Linux")
+        try:
+            mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+        except OSError as exc:
+            raise UnsupportedError(f"cannot read /proc/self/mountinfo: {exc}") from exc
+        mounts = detect_cgroup2_mounts(mountinfo)
+        try:
+            resolved = str(self.root.resolve())
+        except OSError as exc:
+            raise UnsupportedError(f"cannot resolve cgroup root {self.root}: {exc}") from exc
+        if resolved not in mounts:
+            raise UnsupportedError(
+                f"{resolved} is not a cgroup2 mount (found cgroup2 mounts: {mounts or 'none'})"
+            )
+        try:
+            controllers = (self.root / "cgroup.controllers").read_text(encoding="utf-8").split()
+        except OSError as exc:
+            raise UnsupportedError(f"cannot read cgroup v2 controllers in {self.root}: {exc}") from exc
+        if "memory" not in controllers:
+            raise UnsupportedError(f"cgroup v2 memory controller unavailable (controllers={controllers})")
+        if "io" not in controllers:
+            raise UnsupportedError(
+                f"cgroup v2 io controller unavailable; cannot account storage read_bytes (controllers={controllers})"
+            )
+        # Never write the parent's subtree_control: require the runner to have
+        # already delegated memory and io, otherwise fail closed as unsupported.
+        enabled = set()
+        try:
+            enabled = set((self.root / "cgroup.subtree_control").read_text(encoding="utf-8").split())
+        except OSError as exc:
+            raise UnsupportedError(f"cannot read cgroup.subtree_control in {self.root}: {exc}") from exc
+        missing = [c for c in ("memory", "io") if c not in enabled]
+        if missing:
+            raise UnsupportedError(
+                f"parent cgroup.subtree_control in {self.root} is missing {missing}; "
+                f"refusing to modify parent controllers (enabled={sorted(enabled)})"
+            )
+        self.root_info = {
+            "cgroup_version": 2,
+            "mount": resolved,
+            "kernel_release": platform.release(),
+            "controllers": controllers,
+            "subtree_control": sorted(enabled),
+        }
+        return self.root_info
+
+    def create(self, limit_bytes: int | None = None, prefix: str = "rustllm-mem") -> tuple[Path, dict]:
+        limit = self.limit_bytes if limit_bytes is None else limit_bytes
+        name = f"{prefix}-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+        path = self.root / name
+        if path.exists():
+            raise UnsupportedError(f"fresh cgroup path already exists: {path}")
+        privileged_mkdir(path)
+        try:
+            privileged_write(path / "memory.swap.max", "0\n")
+            privileged_write(path / "memory.max", f"{limit}\n")
+            if limit == MEMORY_LIMIT_BYTES:
+                # Start reclaim before the hard cap to leave headroom for
+                # transient page faults. Apply identically to both engines.
+                high = limit - 128 * 1024**2
+                privileged_write(path / "memory.high", f"{high}\n")
+                if read_required_int(path / "memory.high", "memory.high") != high:
+                    raise UnsupportedError("memory.high readback mismatch")
+            enforcement = read_enforcement(path, limit)
+        except Exception:
+            try:
+                privileged_rmdir(path)
+            except Exception:
+                pass
+            raise
+        return path, enforcement
+
+    def remove(self, path: Path) -> dict:
+        cleaned = False
+        error = None
+        for _ in range(5):
+            try:
+                privileged_rmdir(path)
+                cleaned = True
+                break
+            except UnsupportedError as exc:
+                error = str(exc)
+                time.sleep(0.1)
+        if not cleaned:
+            raise UnsupportedError(f"failed to remove fresh cgroup {path}: {error}")
+        return {"removed": True, "path": str(path)}
+
+
+def run_in_cgroup(
+    manager: CgroupManager,
+    name: str,
+    cmd: list[str],
+    *,
+    timeout: int,
+    cold_files: tuple[Path, ...] = (),
+    cwd: Path = ROOT,
+    env: dict[str, str] | None = None,
+    limit_bytes: int | None = None,
+    check_cold: bool = True,
+    backing_devices: list[str] | tuple[str, ...] = (),
+) -> dict:
+    """Evict target files, create a fresh capped cgroup, run cmd, collect metrics."""
+    limit = manager.limit_bytes if limit_bytes is None else limit_bytes
+    evictions = []
+    if check_cold:
+        for path in cold_files:
+            evictions.append(evict_file_cold(path))
+    cg_path, enforcement = manager.create(limit_bytes=limit)
+    start = time.monotonic()
+    timed_out = False
+    launch_error = None
+    proc = None
+    stdout = b""
+    stderr = b""
+    try:
+        wrapper = [sys.executable, "-c", WAIT_EXEC, *cmd]
+        run_env = os.environ.copy()
+        if env:
+            run_env.update(env)
+        try:
+            proc = subprocess.Popen(
+                wrapper,
+                cwd=str(cwd),
+                env=run_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            launch_error = f"failed to start {cmd[0]}: {exc}"
+        if proc is not None:
+            try:
+                privileged_write(cg_path / "cgroup.procs", f"{proc.pid}\n")
+                procs = (cg_path / "cgroup.procs").read_text(encoding="utf-8").split()
+                if str(proc.pid) not in procs:
+                    raise UnsupportedError(
+                        f"child pid {proc.pid} was not placed in fresh cgroup {cg_path}"
+                    )
+                if proc.stdin is not None:
+                    proc.stdin.write(b"x")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                    proc.stdin = None
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:
+                    pass
+                raise
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                stdout, stderr = proc.communicate()
+        duration = time.monotonic() - start
+        rc = None if proc is None else proc.returncode
+        metrics = read_cgroup_metrics(cg_path, limit, backing_devices)
+        procs_after = (cg_path / "cgroup.procs").read_text(encoding="utf-8").split()
+    finally:
+        cleanup = manager.remove(cg_path)
+    signal_num = -rc if isinstance(rc, int) and rc < 0 else None
+    return {
+        "name": name,
+        "command": cmd,
+        "exit_status": rc,
+        "exit_code": rc,
+        "signal": signal_num,
+        "timed_out": timed_out,
+        "launch_error": launch_error,
+        "duration_s": round(duration, 3),
+        "stdout": stdout.decode("utf-8", errors="replace"),
+        "stderr": stderr.decode("utf-8", errors="replace"),
+        "cold_eviction": evictions,
+        "procs_remaining": procs_after,
+        "cleanup": cleanup,
+        **metrics,
+    }
+
+
+def run_quiet(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            cmd, cwd=str(ROOT), text=True, capture_output=True, timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise UnsupportedError(f"failed to run {' '.join(cmd)}: {exc}") from exc
+
+
+def probe_cli_stream_weights(
+    executable: Path, label: str, subcommand: str | None = None,
+    required_flags: tuple[str, ...] = ("--stream-weights",),
+) -> str:
+    prefix = [str(executable)] + ([subcommand] if subcommand else [])
+    cp = run_quiet(prefix + ["--help"])
+    text = (cp.stdout or "") + (cp.stderr or "")
+    if cp.returncode == 0 and all(flag in text for flag in required_flags):
+        return text
+    # Verify flag acceptance even if a help screen omits an option: a
+    # successful --help parse after the flags proves acceptance without a model.
+    cp2 = run_quiet(prefix + list(required_flags) + ["--help"])
+    text2 = (cp2.stdout or "") + (cp2.stderr or "")
+    if cp2.returncode == 0 and "USAGE" in text2.upper():
+        return text2
+    raise UnsupportedError(
+        f"{label} does not accept required flags {list(required_flags)} "
+        f"(help rc={cp.returncode}, probe rc={cp2.returncode}): {tail(text or text2)}"
+    )
+
+
+def resolve_rustllm_bench(rustllm: Path, explicit: Path | None = None) -> Path:
+    if explicit is not None:
+        path = explicit.expanduser().resolve()
+    else:
+        suffix = ".exe" if os.name == "nt" else ""
+        path = rustllm.with_name("rustllm-bench" + suffix)
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise UnsupportedError(
+            f"rustllm-bench executable not found or not executable: {path} "
+            "(build --bin rustllm-bench or pass --rustllm-bench)"
+        )
+    return path
+
+
+def verify_kernel_enforcement(manager: CgroupManager, probe_dir: Path) -> dict:
+    """Prove memory.max+swap.max=0 are enforced and file cache is charged."""
+    probe_dir = Path(probe_dir)
+    probe_limit = 128 * 1024 * 1024
+    probe_file_bytes = 64 * 1024 * 1024
+    path = probe_dir / f".rustllm-mem-probe-{os.getpid()}-{uuid.uuid4().hex[:8]}.bin"
+    try:
+        chunk = b"\0" * (1024 * 1024)
+        with path.open("wb") as dst:
+            for _ in range(probe_file_bytes // len(chunk)):
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        # File cache is charged to the reading child cgroup.
+        reader = (
+            "import sys\n"
+            f"with open({str(path)!r}, 'rb') as f:\n"
+            "    while f.read(1 << 20):\n"
+            "        pass\n"
+        )
+        file_run = run_in_cgroup(
+            manager, "kernel-probe-file-cache", [sys.executable, "-S", "-c", reader],
+            timeout=120, cold_files=(path,), limit_bytes=probe_limit,
+            backing_devices=filesystem_device_candidates(path),
+        )
+        charged_file = file_run["memory_stat"].get("file", 0)
+        file_ok = (
+            file_run["exit_status"] == 0
+            and charged_file >= probe_file_bytes // 2
+            and file_run["peak_memory_bytes"] >= probe_file_bytes // 2
+        )
+        if not file_ok:
+            raise UnsupportedError(
+                "kernel file-cache enforcement probe failed: "
+                f"rc={file_run['exit_status']} peak={file_run['peak_memory_bytes']} "
+                f"file_stat={charged_file} expected>={probe_file_bytes // 2}"
+            )
+        # Tiny bounded OOM probe: 32 MiB cgroup cap, but if the kernel did not
+        # enforce it the child stops after touching 40 MiB (never allocates a
+        # large unbounded buffer) and exits non-zero without oom_kill.
+        oom_limit = 32 * 1024 * 1024
+        oom_guard = 40 * 1024 * 1024
+        oom_script = (
+            "import sys\n"
+            "chunks = []\n"
+            "size = 0\n"
+            f"while size < {oom_guard}:\n"
+            "    b = bytearray(1024 * 1024)\n"
+            "    for i in range(0, len(b), 4096):\n"
+            "        b[i] = 1\n"
+            "    chunks.append(b)\n"
+            "    size += len(b)\n"
+            "print('allocation unexpectedly survived', size)\n"
+            "sys.exit(3)\n"
+        )
+        oom_run = run_in_cgroup(
+            manager, "kernel-probe-oom", [sys.executable, "-S", "-c", oom_script],
+            timeout=120, limit_bytes=oom_limit,
+        )
+        oom_ok = (
+            oom_run["exit_status"] != 0
+            and oom_run["oom_killed"]
+            and oom_run["swap_current_bytes"] == 0
+            and oom_run["swap_max_bytes"] == 0
+        )
+        if not oom_ok:
+            raise UnsupportedError(
+                "kernel OOM/swap enforcement probe failed: "
+                f"rc={oom_run['exit_status']} oom_killed={oom_run['oom_killed']} "
+                f"peak={oom_run['peak_memory_bytes']} limit={oom_limit} "
+                f"swap_current={oom_run['swap_current_bytes']}"
+            )
+        return {
+            "passed": True,
+            "limit_bytes": probe_limit,
+            "file_cache_probe": {
+                "exit_status": file_run["exit_status"],
+                "peak_memory_bytes": file_run["peak_memory_bytes"],
+                "peak_over_configured_max_bytes": file_run["peak_over_configured_max_bytes"],
+                "file_stat_bytes": charged_file,
+                "probe_file_bytes": probe_file_bytes,
+                "cold_file_resident_pages": file_run["cold_eviction"][0]["resident_pages"],
+            },
+            "oom_probe": {
+                "configured_memory_max_bytes": oom_limit,
+                "bounded_touch_guard_bytes": oom_guard,
+                "exit_status": oom_run["exit_status"],
+                "oom": oom_run["oom"],
+                "oom_kill": oom_run["oom_kill"],
+                "oom_killed": oom_run["oom_killed"],
+                "peak_memory_bytes": oom_run["peak_memory_bytes"],
+                "peak_at_or_below_limit": oom_run["peak_at_or_below_limit"],
+                "peak_over_configured_max_bytes": oom_run["peak_over_configured_max_bytes"],
+                "swap_current_bytes": oom_run["swap_current_bytes"],
+                "swap_max_bytes": oom_run["swap_max_bytes"],
+            },
+        }
+    finally:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def build_run_cmd(
+    rustllm: Path, model: Path, prompt_file: Path, decode_tokens: int,
+    threads: int, ctx_size: int, *, stream: bool,
+) -> list[str]:
+    cmd = [
+        str(rustllm), "run", "-m", str(model), "--prompt-file", str(prompt_file),
+        "-n", str(decode_tokens), "-t", str(threads), "-c", str(ctx_size),
+        "--kv-cache", "f16", "--temp", "0", "--stats",
+    ]
+    cmd.append("--stream-weights" if stream else "--no-repack")
+    return cmd
+
+
+def build_logits_cmd(
+    rustllm: Path, model: Path, prompt_file: Path, threads: int, ctx_size: int,
+    output: Path, *, stream: bool,
+) -> list[str]:
+    cmd = [
+        str(rustllm), "logits", "-m", str(model), "--prompt-file", str(prompt_file),
+        "-t", str(threads), "-c", str(ctx_size), "--kv-cache", "f16", "-o", str(output),
+    ]
+    cmd.append("--stream-weights" if stream else "--no-repack")
+    return cmd
+
+
+def build_bench_cmd(
+    rustllm_bench: Path, model: Path, prompt_file: Path, prompt_text: str,
+    decode_tokens: int, threads: int, ctx_size: int, bench_help: str,
+) -> list[str]:
+    # Invoke the real rustllm-bench binary directly (rustllm bench only
+    # delegates). -n counts generated tokens, so request decode+1 to measure
+    # exactly decode_tokens forward passes.
+    cmd = [str(rustllm_bench), "-m", str(model)]
+    if "--prompt-file" in bench_help:
+        cmd.extend(["--prompt-file", str(prompt_file)])
+    else:
+        cmd.extend(["-p", prompt_text])
+    cmd.extend([
+        "-n", str(decode_tokens + 1), "-t", str(threads), "-c", str(ctx_size),
+        "--kv-cache", "f16", "--temp", "0", "--stream-weights",
+    ])
+    if "--no-warmup" in bench_help:
+        cmd.append("--no-warmup")
+    elif "--warmup" in bench_help:
+        cmd.extend(["--warmup", "0"])
+    if "--repeat" in bench_help:
+        cmd.extend(["--repeat", "1"])
+    if "--json" in bench_help:
+        cmd.append("--json")
+    return cmd
+
+
+def build_llama_bench_cmd(
+    llama_bench: Path, model: Path, prompt_tokens: int, decode_tokens: int, threads: int,
+) -> list[str]:
+    return [
+        str(llama_bench), "-m", str(model), "-p", str(prompt_tokens),
+        "-n", str(decode_tokens), "-t", str(threads), "-r", "1",
+        "-ngl", "0", "-o", "json",
+    ]
+
+
+def parse_llama_bench(stdout: str) -> dict:
+    start = stdout.find("[")
+    if start < 0:
+        raise MemoryBenchError(f"llama-bench output has no JSON array: {tail(stdout)}")
+    entries, _ = json.JSONDecoder().raw_decode(stdout[start:])
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise MemoryBenchError("llama-bench JSON is not an array of objects")
+    tests = []
+    for entry in entries:
+        tests.append({
+            "test": entry.get("test"),
+            "n_prompt": entry.get("n_prompt"),
+            "n_gen": entry.get("n_gen"),
+            "avg_ts": entry.get("avg_ts"),
+            "samples_ts": entry.get("samples_ts"),
+            "stddev_ts": entry.get("stddev_ts"),
+            "threads": entry.get("n_threads"),
+            "model_type": entry.get("model_type"),
+        })
+    return {"tests": tests}
+
+
+def validate_run_stats(
+    stats: dict, *, expected_prompt_tokens: int, decode_tokens: int, threads: int,
+) -> None:
+    checks = [
+        ("prompt_tokens", stats.get("prompt_tokens"), expected_prompt_tokens),
+        ("threads", stats.get("threads"), threads),
+        ("generated", stats.get("generated"), decode_tokens),
+        ("decode_tokens", stats.get("decode_tokens"), max(0, decode_tokens - 1)),
+    ]
+    mismatches = [
+        f"{name}={actual!r} (expected {expected!r})"
+        for name, actual, expected in checks if actual != expected
+    ]
+    if mismatches:
+        raise MemoryBenchError("rustllm run stats mismatch: " + ", ".join(mismatches))
+
+
+def parse_bench_json_required(stdout: str) -> dict:
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if not lines:
+        raise MemoryBenchError("rustllm-bench produced no JSON output")
+    try:
+        value = json.loads(lines[-1])
+    except json.JSONDecodeError as exc:
+        raise MemoryBenchError(f"rustllm-bench JSON required but last line is invalid: {exc}") from exc
+    if not isinstance(value, dict):
+        raise MemoryBenchError("rustllm-bench JSON output must be an object")
+    return value
+
+
+def validate_bench_json(
+    parsed: dict, *, expected_prompt_tokens: int, decode_tokens: int,
+    threads: int, ctx_size: int,
+) -> None:
+    checks = [
+        ("prompt_tokens", parsed.get("prompt_tokens"), expected_prompt_tokens),
+        ("threads", parsed.get("threads"), threads),
+        ("ctx_size", parsed.get("ctx_size"), ctx_size),
+        ("decode_tokens_requested", parsed.get("decode_tokens_requested"), decode_tokens + 1),
+        ("decode_tokens_measured", parsed.get("decode_tokens_measured"), decode_tokens),
+        ("generated_tokens", parsed.get("generated_tokens"), decode_tokens + 1),
+    ]
+    mismatches = [
+        f"{name}={actual!r} (expected {expected!r})"
+        for name, actual, expected in checks if actual != expected
+    ]
+    if parsed.get("stream_weights") is not True:
+        mismatches.append(f"stream_weights={parsed.get('stream_weights')!r} (expected True)")
+    if mismatches:
+        raise MemoryBenchError("rustllm-bench JSON mismatch: " + ", ".join(mismatches))
+
+
+def save_json(path: Path, value) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(value, indent=2, allow_nan=False) + "\n"
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def write_report(out: Path, summary: dict) -> None:
+    manifest = summary.get("manifest", {})
+    kernel = summary.get("kernel_probe", {})
+    lines = [
+        "# 4 GiB cgroup v2 memory benchmark (Qwen2.5-7B)",
+        "",
+        f"- Status: **{summary.get('status')}** (exit {summary.get('exit_code')})",
+        f"- Model: `{manifest.get('model', {}).get('path')}` — "
+        f"{manifest.get('model', {}).get('bytes')} bytes",
+        f"- Kernel: `{manifest.get('kernel', {}).get('kernel_release')}`; "
+        f"cgroup v2 mount `{manifest.get('kernel', {}).get('mount')}`",
+        f"- Enforcement: configured `memory.max={MEMORY_LIMIT_BYTES}` bytes (4 GiB), "
+        f"`memory.high=3968 MiB`, `memory.swap.max=0`; parent subtree_control reused read-only; "
+        f"fresh cgroup per run; targeted fadvise+mincore cold check before each run",
+        "- Peak accounting: `memory.peak` is reported exactly. `Peak<=cap` is a strict "
+        "byte comparison against configured `memory.max`; any transient overshoot is "
+        "reported in `Over cap B` and never relabeled as below the cap.",
+        f"- Kernel probe: file-cache charged={kernel.get('file_cache_probe', {}).get('file_stat_bytes')} bytes, "
+        f"OOM kill={kernel.get('oom_probe', {}).get('oom_killed')} "
+        f"(cap={kernel.get('oom_probe', {}).get('configured_memory_max_bytes')} B, "
+        f"peak={kernel.get('oom_probe', {}).get('peak_memory_bytes')} B, "
+        f"over={kernel.get('oom_probe', {}).get('peak_over_configured_max_bytes')} B, "
+        f"bounded_guard={kernel.get('oom_probe', {}).get('bounded_touch_guard_bytes')} B), "
+        f"swap={kernel.get('oom_probe', {}).get('swap_current_bytes')} bytes",
+        "",
+        "## Runs",
+        "",
+        "| Run | Exit | OOM | Peak MiB | Cap MiB | Peak<=cap | Over cap B | Swap B | Read MiB | Read device | Read source | Duration s | Prefill tok/s | TTFT ms | Decode tok/s | Generated |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|",
+    ]
+    cap_mib = MEMORY_LIMIT_BYTES / (1024.0 * 1024.0)
+    for case in summary.get("cases", []):
+        stats = case.get("run_stats") or {}
+        lines.append(
+            f"| {case.get('name')} | {case.get('exit_status')} | {case.get('oom_killed')} "
+            f"| {case.get('peak_memory_mib')} | {cap_mib:.1f} "
+            f"| {case.get('peak_at_or_below_limit')} | {case.get('peak_over_configured_max_bytes')} "
+            f"| {case.get('swap_current_bytes')} | {case.get('storage_read_mib')} "
+            f"| {case.get('storage_read_device')} | {case.get('storage_read_source')} "
+            f"| {case.get('duration_s')} | {stats.get('prefill_tok_s', 'n/a')} "
+            f"| {stats.get('ttft_ms', 'n/a')} | {stats.get('decode_tok_s', 'n/a')} "
+            f"| {stats.get('generated', 'n/a')} |"
+        )
+    parity = summary.get("parity", {})
+    text_parity = parity.get("text") or {}
+    logits_parity = parity.get("logits") or {}
+    lines.extend([
+        "",
+        "## Parity vs --no-repack baseline",
+        "",
+        f"- Greedy text exact match: **{text_parity.get('exact_match')}** "
+        f"(baseline {text_parity.get('baseline_bytes')} B, stream {text_parity.get('stream_bytes')} B)",
+        f"- Logits: cosine **{logits_parity.get('cosine')}**, max_abs "
+        f"**{logits_parity.get('max_abs')}**, top token "
+        f"{logits_parity.get('baseline_top')} vs {logits_parity.get('stream_top')}, "
+        f"passed **{logits_parity.get('passed')}**",
+        f"- Generated counts: baseline `{parity.get('generated', {}).get('baseline')}`, "
+        f"stream `{parity.get('generated', {}).get('stream')}`, requested "
+        f"`{parity.get('generated', {}).get('requested')}`",
+        "",
+        "## llama.cpp CPU (same 4 GiB cap, cold file)",
+        "",
+    ])
+    llama = summary.get("llama_bench") or {}
+    if llama.get("skipped"):
+        lines.append("- Skipped (no llama-bench supplied).")
+    else:
+        lines.append(
+            f"- Exit {llama.get('exit_status')}, OOM {llama.get('oom_killed')}, "
+            f"peak {llama.get('peak_memory_mib')} MiB (strict Peak<=cap "
+            f"{llama.get('peak_at_or_below_limit')}, over {llama.get('peak_over_configured_max_bytes')} B), "
+            f"storage read {llama.get('storage_read_mib')} MiB "
+            f"({llama.get('storage_read_device')} / {llama.get('storage_read_source')})"
+        )
+        tests = (llama.get("parsed") or {}).get("tests") or []
+        for test in tests:
+            lines.append(
+                f"- {test.get('test')}: avg {test.get('avg_ts')} tok/s "
+                f"(n_prompt={test.get('n_prompt')}, n_gen={test.get('n_gen')}, "
+                f"samples_ts={test.get('samples_ts')})"
+            )
+    if summary.get("warnings"):
+        lines.extend(["", "## Warnings", ""])
+        lines.extend(f"- {w}" for w in summary["warnings"])
+    if summary.get("errors"):
+        lines.extend(["", "## Errors", ""])
+        lines.extend(f"- {err}" for err in summary["errors"])
+    lines.extend([
+        "",
+        "Models are never uploaded. Artifacts contain only reports and logs.",
+        "",
+    ])
+    text = "\n".join(lines)
+    (out / "report.md").write_text(text, encoding="utf-8")
+
+
+def run_benchmark(args) -> int:
+    rustllm = Path(args.rustllm).expanduser().resolve()
+    if not rustllm.is_file() or not os.access(rustllm, os.X_OK):
+        raise UnsupportedError(f"rustllm executable not found or not executable: {rustllm}")
+    rustllm_bench = resolve_rustllm_bench(rustllm, args.rustllm_bench)
+    model = Path(args.model).expanduser().resolve(strict=True)
+    prompt_file = Path(args.prompt_file).expanduser().resolve(strict=True)
+    parity_prompt = Path(args.parity_prompt_file).expanduser().resolve(strict=True)
+    prompt_text = prompt_file.read_text(encoding="utf-8")
+    if not prompt_text:
+        raise MemoryBenchError(f"prompt file is empty: {prompt_file}")
+    expected_prompt_tokens = args.prompt_tokens
+    if expected_prompt_tokens is None or expected_prompt_tokens < 1:
+        raise MemoryBenchError("--prompt-tokens must be a positive expected prompt token count")
+    llama_bench = None
+    if args.llama_bench:
+        llama_bench = Path(args.llama_bench).expanduser().resolve()
+        if not llama_bench.is_file() or not os.access(llama_bench, os.X_OK):
+            raise UnsupportedError(f"llama-bench not found or not executable: {llama_bench}")
+    out = Path(args.out).expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    model_backing_devices = filesystem_device_candidates(model)
+
+    manifest = {
+        "schema": 1,
+        "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "platform": platform.platform(),
+        "model": {
+            "path": str(model), "bytes": model.stat().st_size,
+            "backing_device_candidates": model_backing_devices,
+        },
+        "prompts": {
+            "prompt": str(prompt_file),
+            "parity_prompt": str(parity_prompt),
+            "prompt_sha256": hashlib.sha256(prompt_file.read_bytes()).hexdigest(),
+            "parity_prompt_sha256": hashlib.sha256(parity_prompt.read_bytes()).hexdigest(),
+        },
+        "workload": {
+            "threads": args.threads,
+            "decode_tokens": args.decode_tokens,
+            "ctx_size": args.ctx_size,
+            "prompt_tokens_for_llama_bench": args.prompt_tokens,
+            "timeout_s": args.timeout,
+        },
+        "memory_limit_bytes": MEMORY_LIMIT_BYTES,
+        "memory_swap_max_bytes": 0,
+        "tools": {
+            "rustllm": str(rustllm),
+            "rustllm_bench": str(rustllm_bench),
+            "llama_bench": str(llama_bench) if llama_bench else None,
+        },
+    }
+    help_texts = {}
+    manager = CgroupManager()
+    cases: list[dict] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+    llama_case = None
+    parity = {"text": None, "logits": None, "generated": {}}
+    kernel_probe = {}
+    root_info = {}
+
+    try:
+        help_texts["run"] = probe_cli_stream_weights(rustllm, "rustllm run", "run")
+        help_texts["logits"] = probe_cli_stream_weights(rustllm, "rustllm logits", "logits")
+        help_texts["bench"] = probe_cli_stream_weights(
+            rustllm_bench, "rustllm-bench", None, ("--stream-weights", "--json"),
+        )
+        root_info = manager.prepare_root()
+        manifest["kernel"] = root_info
+        save_json(out / "manifest.json", manifest)
+        kernel_probe = verify_kernel_enforcement(manager, model.parent)
+        save_json(out / "kernel-probe.json", kernel_probe)
+
+        def execute(name: str, cmd: list[str], *, required: bool = True, cold_targets=(model,)) -> dict:
+            print(f"==> {name}: {' '.join(cmd)}", file=sys.stderr, flush=True)
+            result = run_in_cgroup(
+                manager, name, cmd, timeout=args.timeout, cold_files=tuple(cold_targets),
+                backing_devices=model_backing_devices,
+            )
+            result["required"] = required
+            result["ok"] = (
+                result["exit_status"] == 0 and not result["timed_out"]
+                and not result["oom_killed"] and result["swap_current_bytes"] == 0
+                and result["launch_error"] is None
+                and not result["procs_remaining"]
+            )
+            print(
+                f"<== {name}: rc={result['exit_status']} peak={result['peak_memory_mib']} MiB "
+                f"(<=cap={result['peak_at_or_below_limit']}, over={result['peak_over_configured_max_bytes']} B) "
+                f"oom_killed={result['oom_killed']} swap={result['swap_current_bytes']} B "
+                f"read={result['storage_read_mib']} MiB [{result['storage_read_device']} "
+                f"{result['storage_read_source']}] duration={result['duration_s']} s",
+                file=sys.stderr, flush=True,
+            )
+            return result
+
+        def store(case: dict) -> dict:
+            cases.append(case)
+            save_json(out / f"{case['name']}.json", case)
+            if case.get("required"):
+                if case.get("oom_killed"):
+                    errors.append(f"{case['name']}: required run OOM-killed")
+                if case.get("swap_current_bytes", 0) != 0:
+                    errors.append(
+                        f"{case['name']}: required run used nonzero swap "
+                        f"({case.get('swap_current_bytes')} bytes)"
+                    )
+                if not case.get("ok"):
+                    errors.append(
+                        f"{case['name']}: rc={case['exit_status']} timed_out={case['timed_out']} "
+                        f"oom_killed={case['oom_killed']} swap={case.get('swap_current_bytes')} "
+                        f"launch_error={case['launch_error']}"
+                    )
+            if case.get("storage_read_is_fallback"):
+                warnings.append(
+                    f"{case['name']}: storage read_bytes uses labeled fallback "
+                    f"{case['storage_read_source']}"
+                )
+            return case
+
+        baseline = store(execute(
+            "baseline-run-no-repack",
+            build_run_cmd(
+                rustllm, model, prompt_file, args.decode_tokens,
+                args.threads, args.ctx_size, stream=False,
+            ),
+        ))
+        stream_run = store(execute(
+            "stream-weights-run",
+            build_run_cmd(
+                rustllm, model, prompt_file, args.decode_tokens,
+                args.threads, args.ctx_size, stream=True,
+            ),
+        ))
+        bench_case = store(execute(
+            "stream-weights-bench",
+            build_bench_cmd(
+                rustllm_bench, model, prompt_file, prompt_text, args.decode_tokens,
+                args.threads, args.ctx_size, help_texts["bench"],
+            ),
+        ))
+        bench_case["parsed"] = None
+        if bench_case.get("ok"):
+            try:
+                bench_json = parse_bench_json_required(bench_case.get("stdout", ""))
+                validate_bench_json(
+                    bench_json, expected_prompt_tokens=expected_prompt_tokens,
+                    decode_tokens=args.decode_tokens, threads=args.threads,
+                    ctx_size=args.ctx_size,
+                )
+                bench_case["parsed"] = bench_json
+                bench_case["bench_stats"] = {
+                    key: bench_json.get(key)
+                    for key in (
+                        "prompt_tokens", "generated_tokens", "decode_tokens_measured",
+                        "decode_tokens_requested", "ttft_ms", "prefill_ms", "prefill_tok_s",
+                        "decode_tok_s", "peak_rss_mb", "stream_weights", "repack",
+                    )
+                }
+            except MemoryBenchError as exc:
+                bench_case["ok"] = False
+                bench_case["validation_error"] = str(exc)
+                errors.append(f"{bench_case['name']}: {exc}")
+        save_json(out / f"{bench_case['name']}.json", bench_case)
+
+        baseline_logits_path = out / "baseline-logits.bin"
+        stream_logits_path = out / "stream-logits.bin"
+        baseline_logits = store(execute(
+            "baseline-logits-no-repack",
+            build_logits_cmd(
+                rustllm, model, parity_prompt, args.threads, args.ctx_size,
+                baseline_logits_path, stream=False,
+            ),
+        ))
+        stream_logits = store(execute(
+            "stream-weights-logits",
+            build_logits_cmd(
+                rustllm, model, parity_prompt, args.threads, args.ctx_size,
+                stream_logits_path, stream=True,
+            ),
+        ))
+
+        for case in (baseline, stream_run):
+            if case.get("ok"):
+                try:
+                    stats = parse_rustllm_run_stats(case.get("stderr", ""))
+                    case["run_stats"] = stats
+                    validate_run_stats(
+                        stats, expected_prompt_tokens=expected_prompt_tokens,
+                        decode_tokens=args.decode_tokens, threads=args.threads,
+                    )
+                except MemoryBenchError as exc:
+                    case["ok"] = False
+                    case["validation_error"] = str(exc)
+                    errors.append(f"{case['name']}: {exc}")
+            else:
+                case["run_stats"] = None
+            save_json(out / f"{case['name']}.json", case)
+
+        base_stats = baseline.get("run_stats") or {}
+        stream_stats = stream_run.get("run_stats") or {}
+        parity["generated"] = {
+            "baseline": base_stats.get("generated"),
+            "stream": stream_stats.get("generated"),
+            "requested": args.decode_tokens,
+            "match": (
+                base_stats.get("generated") is not None
+                and base_stats.get("generated") == stream_stats.get("generated")
+                == args.decode_tokens
+            ),
+        }
+        if baseline.get("ok") and stream_run.get("ok"):
+            parity["text"] = compare_text(baseline.get("stdout", ""), stream_run.get("stdout", ""))
+        if baseline_logits.get("ok") and stream_logits.get("ok"):
+            if baseline_logits_path.is_file() and stream_logits_path.is_file():
+                try:
+                    parity["logits"] = compare_logits(baseline_logits_path, stream_logits_path)
+                except MemoryBenchError as exc:
+                    errors.append(f"logits parity: {exc}")
+            else:
+                errors.append("logits parity: output logits file missing")
+        for p in (baseline_logits_path, stream_logits_path):
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                pass
+
+        if llama_bench is not None:
+            llama_case = store(execute(
+                "llama-bench-cpu",
+                build_llama_bench_cmd(
+                    llama_bench, model, expected_prompt_tokens,
+                    args.decode_tokens, args.threads,
+                ),
+                required=False,
+            ))
+            if llama_case.get("ok"):
+                try:
+                    llama_case["parsed"] = parse_llama_bench(llama_case.get("stdout", ""))
+                except MemoryBenchError as exc:
+                    llama_case["parse_error"] = str(exc)
+            else:
+                llama_case["parsed"] = None
+            save_json(out / f"{llama_case['name']}.json", llama_case)
+
+        required_cases = [baseline, stream_run, bench_case, baseline_logits, stream_logits]
+        enforcement_ok = all(
+            c.get("swap_current_bytes") == 0
+            and c.get("enforcement", {}).get("memory_max_bytes") == MEMORY_LIMIT_BYTES
+            and c.get("enforcement", {}).get("memory_swap_max_bytes") == 0
+            and c.get("enforcement", {}).get("fresh_cgroup") is True
+            and len(c.get("cold_eviction", [])) == 1
+            and c["cold_eviction"][0].get("resident_pages") == 0
+            and c.get("storage_read_bytes", 0) > 0
+            for c in required_cases
+        )
+        all_peaks_within_cap = all(
+            c.get("peak_at_or_below_limit") is True for c in required_cases
+        )
+        if not all_peaks_within_cap:
+            overshoots = {
+                c["name"]: {
+                    "peak_memory_bytes": c.get("peak_memory_bytes"),
+                    "configured_memory_max_bytes": c.get("configured_memory_max_bytes"),
+                    "peak_over_configured_max_bytes": c.get("peak_over_configured_max_bytes"),
+                }
+                for c in required_cases if c.get("peak_at_or_below_limit") is not True
+            }
+            warnings.append(
+                "strict memory.peak exceeded configured memory.max for: "
+                + json.dumps(overshoots, sort_keys=True)
+            )
+        parity_ok = bool(
+            parity["text"] and parity["text"].get("exact_match")
+            and parity["logits"] and parity["logits"].get("passed")
+            and parity["generated"].get("match")
+        )
+        if not enforcement_ok:
+            errors.append("cgroup enforcement/cold-eviction verification failed for at least one run")
+        if not parity_ok and not any("parity" in e for e in errors):
+            errors.append("stream-weights parity vs --no-repack baseline failed or unavailable")
+        passed = (
+            all(c.get("ok") for c in required_cases)
+            and enforcement_ok
+            and all_peaks_within_cap
+            and parity_ok
+            and not errors
+        )
+        summary = {
+            "schema": 1,
+            "status": "passed" if passed else "failed",
+            "exit_code": 0 if passed else 1,
+            "manifest": manifest,
+            "kernel_probe": kernel_probe,
+            "cases": cases,
+            "parity": parity,
+            "llama_bench": llama_case or {"skipped": True},
+            "all_required_peaks_at_or_below_limit": all_peaks_within_cap,
+            "warnings": warnings,
+            "errors": errors,
+        }
+        save_json(out / "summary.json", summary)
+        write_report(out, summary)
+        return summary["exit_code"]
+    except UnsupportedError as exc:
+        failure = {
+            "schema": 1,
+            "status": "unsupported",
+            "exit_code": 2,
+            "manifest": manifest,
+            "kernel_probe": kernel_probe,
+            "cases": cases,
+            "parity": parity,
+            "llama_bench": llama_case or {"skipped": True},
+            "warnings": warnings,
+            "errors": errors + [str(exc)],
+        }
+        try:
+            save_json(out / "summary.json", failure)
+            write_report(out, failure)
+        except OSError:
+            pass
+        raise
+    except MemoryBenchError as exc:
+        failure = {
+            "schema": 1,
+            "status": "failed",
+            "exit_code": 1,
+            "manifest": manifest,
+            "kernel_probe": kernel_probe,
+            "cases": cases,
+            "parity": parity,
+            "llama_bench": llama_case or {"skipped": True},
+            "warnings": warnings,
+            "errors": errors + [str(exc)],
+        }
+        try:
+            save_json(out / "summary.json", failure)
+            write_report(out, failure)
+        except OSError:
+            pass
+        raise
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-m", "--model", required=True, type=Path)
+    parser.add_argument("--rustllm", default=str(ROOT / "target/release/rustllm"))
+    parser.add_argument("--rustllm-bench", type=Path, default=None)
+    parser.add_argument("--llama-bench", default=None)
+    parser.add_argument("--prompt-file", required=True, type=Path)
+    parser.add_argument("--parity-prompt-file", type=Path, default=None)
+    parser.add_argument("--prompt-tokens", type=int, required=True)
+    parser.add_argument("--decode-tokens", type=int, default=16)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--ctx-size", type=int, default=2048)
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
+    parser.add_argument("-o", "--out", required=True, type=Path)
+    args = parser.parse_args(argv)
+    if args.parity_prompt_file is None:
+        args.parity_prompt_file = args.prompt_file
+    for name in ("decode_tokens", "threads", "ctx_size", "timeout"):
+        if getattr(args, name) < 1:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
+    if args.prompt_tokens < 1:
+        parser.error("--prompt-tokens must be positive")
+    try:
+        return run_benchmark(args)
+    except UnsupportedError as exc:
+        print(f"memory-limit: unsupported: {exc}", file=sys.stderr)
+        return 2
+    except MemoryBenchError as exc:
+        print(f"memory-limit: failed: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as exc:
+        print(f"memory-limit: error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
