@@ -479,10 +479,6 @@ fn iq4_nl_fixture_dequant_and_row_matvec_match_ggml() {
     assert!(TensorType::IQ4_NL.supports_matvec());
     assert_eq!(core::mem::size_of::<rustllm_core::BlockIQ4NL>(), 18);
 
-    let mut decoded = vec![0.0f32; 96];
-    dequantize_raw(TensorType::IQ4_NL, &RAW, &mut decoded).unwrap();
-    assert_eq!(decoded, EXPECTED);
-
     let blocks = [
         rustllm_core::BlockIQ4NL {
             d: 0x3800,
@@ -497,15 +493,19 @@ fn iq4_nl_fixture_dequant_and_row_matvec_match_ggml() {
             qs: [0x21, 0x56, 0x8b, 0xb0, 0xe5, 0x1a, 0x4f, 0x74, 0xa9, 0xde, 0x03, 0x38, 0x6d, 0x92, 0xc7, 0xfc],
         },
     ];
+    let aligned_bytes: &[u8] = bytemuck::cast_slice(&blocks);
+    assert_eq!(aligned_bytes, RAW);
+    let mut decoded = vec![0.0f32; 96];
+    dequantize_raw(TensorType::IQ4_NL, aligned_bytes, &mut decoded).unwrap();
+    assert_eq!(decoded, EXPECTED);
+
     let mut scalar_decoded = vec![0.0f32; 96];
     scalar::dequantize_iq4_nl(&blocks, &mut scalar_decoded);
     assert_eq!(scalar_decoded, EXPECTED);
 
     // Two rows of 64 columns: [block0, block1] and [block2, block0].
-    let mut matrix = Vec::with_capacity(72);
-    matrix.extend_from_slice(&RAW[..36]);
-    matrix.extend_from_slice(&RAW[36..]);
-    matrix.extend_from_slice(&RAW[..18]);
+    let matrix_blocks = [blocks[0], blocks[1], blocks[2], blocks[0]];
+    let matrix: &[u8] = bytemuck::cast_slice(&matrix_blocks);
     let x: Vec<f32> = [0.25f32, -0.5, 1.0, 1.5, -0.75, 2.0, -1.0, 0.125]
         .into_iter()
         .cycle()
