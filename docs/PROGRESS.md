@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Q07 — complete one sparse-attention block (Qwen Sparse Attention + QSA indexer); start by reading `docs/qwen4/FIXTURES.md` (qsa), `crates/kernels/src/qwen4_qsa.rs`, and comparing selected indices/stages to the Q03 fixture before integrating.
+NEXT: Q08 — implement Qwen4 residual streams and mixer (hyper-connections); start by reading `docs/qwen4/FIXTURES.md` (gated_residual), `LOAD_ONLY.md`, and comparing a deterministic two-block fixture before integrating.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -188,4 +188,31 @@ Remaining risk or blocker:
 - GDN block currently consumes FP32 borrowed weights; Q11/I01 must dequantize/wrap Q8_0 (attn_qkv_gate, ssm_out), BF16 (ssm_beta_alpha) and F32 tensors without per-token allocation. Quantized tolerance is separate.
 - Output gated norm is fixed to sigmoid (matches Qwen4 config); SiLU fallback not exposed. Workspace must be sized to max prefill token count; incremental decode reuses it. State rollback/speculation, engine scheduling and budget accounting remain Q11/I01.
 NEXT: Q07 — read docs/qwen4/{FIXTURES.md,GDN_BLOCK.md}, crates/kernels/src/qwen4_qsa.rs and the Q03 qsa fixture; implement cached group summaries, tail handling, causal selection, Q/K norm/rotary, grouped KV gather, stable softmax, gate and projection behind opt-in feature, matching Q03 selected indices and outputs before/at/after group boundaries and budget overflow.
+```
+
+```text
+Task / status / date: Q07 — complete one sparse-attention block (Qwen Sparse Attention + QSA indexer) / DONE / 2026-12-31
+Base commit and branch: 401380e (Q06 commit) / qwen4-q01-checkpoint
+Files changed: crates/kernels/src/qwen4_qsa.rs, crates/kernels/tests/qsa_block.rs, crates/kernels/tests/qsa_block_zero_alloc.rs, crates/kernels/Cargo.toml, docs/qwen4/QSA_BLOCK.md, docs/qwen4/COMPATIBILITY.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Q03 qsa fixture source revision 312d00aad03056da5ae56c1302b5db594b92e711, sha256 a57f7fc977a2bd64dcbdf733afce1d03463621b840fdef2ae3af34ea1d5b9d62 (unchanged).
+- Tiny fixture config: hidden 8, 2 Q / 1 KV head, head_dim 8, rotary_dim 2, indexer 2 heads / 1 shared key head, indexer_dim 4, group 4, budget 4, T=13; width 7; state 1024 B.
+- Real Qwen4 full-attention config: hidden 2048, 16 Q / 2 KV, head_dim 256, rotary_dim 64, indexer 4/1/128, group 4, budget 2048, max_seq 2048 -> width 2051; state = KV 8,388,608 B + indexer 266,240 B = 8,654,848 B per layer/sequence.
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-kernels --release --features gdn,qwen4-qsa -> lib 31 passed; gdn_block 1 passed; gdn_block_zero_alloc 1 passed; qsa_block 1 passed; qsa_block_zero_alloc 1 passed; 0 failed.
+- cargo clippy --locked -p rustllm-kernels --features gdn,qwen4-qsa --all-targets -- -D warnings -> clean.
+- python3 -m unittest discover -s scripts -p 'test_*.py' -q -> 21 tests OK.
+- cargo test --locked --workspace --release (default features) -> EXIT=0, no FAILED lines.
+- cargo clippy --locked --workspace --all-targets -- -D warnings -> EXIT=0.
+- cargo build --locked --release -p rustllm-cli -> stripped AArch64 761,240 bytes (limit 920,000), unchanged; x86_64 size NOT remeasured locally (qwen4-qsa feature off by default).
+- Skips/not run: no engine/model integration; FP32 weights only (real Q8_0/BF16 tensors not wrapped); single-sequence no-padding/no-packed-jump only; official Transformers upstream execution not available; x86_64 binary not rebuilt.
+Expected vs observed; first discrepancy if any:
+- First parity run of qsa_block passed all fixture checks (selected indices exact; full/prefix/continuation/boundary outputs and reconstructed dense attention weights within fixture tolerance; no future leakage) with no mathematical discrepancy.
+- Zero-allocation test first panicked at "sequence exceeds max_seq/state capacity" because the warmup prefix was left in the state before the measured prefix call; fixed test setup to reset state after warmup before counting. Not a kernel bug.
+- Clippy fixed `r % 2 == 0` to `is_multiple_of(2)` and simplified a width assertion.
+Remaining risk or blocker:
+- Single sequence, no padding/packed masks/static-cache negative prefix; tail/group behavior matches Q03 for no-padding. Padding/packed support remains future work.
+- FP32 borrowed weights only; Q8_0 (attention projections), BF16 (indexer projections), F32 norms must be wrapped in Q11/I01 without per-token allocation. Scalar projection/scores loops are correctness-first, not SIMD optimized. State rollback/speculation, F16/Q8 KV cache and engine scheduling remain Q11/I01.
+- Workspace keeps O(heads * selection_width) attention scratch and O(T * width) selected-index scratch only; no context-squared attention matrix. Retained KV state is provisioned for full max_seq history (8 MiB/layer at 2K real).
+NEXT: Q08 — read docs/qwen4/{FIXTURES.md,QSA_BLOCK.md}, crates/core/src/{config,model}.rs and the Q03 gated_residual fixture; implement exact Qwen4 hyper-connection norm/down/up/inject and final mixer, verify two-block joins, and keep generation disabled until integration.
 ```

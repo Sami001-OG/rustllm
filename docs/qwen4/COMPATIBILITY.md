@@ -15,6 +15,8 @@ This document identifies the exact artifact, the independent reference sources, 
 
 > **Q06 update:** the complete FP32 Gated DeltaNet block (projections, causal conv, gates, grouped recurrence/state, gated norm, output projection) is implemented behind `rustllm-kernels/gdn`; see [`GDN_BLOCK.md`](GDN_BLOCK.md). Engine/model integration remains pending.
 
+> **Q07 update:** the complete single-sequence FP32 Qwen Sparse Attention + indexer block (cached KV/group/tail state, deterministic selection, sparse attention, gate, projection) is implemented behind `rustllm-kernels/qwen4-qsa`; see [`QSA_BLOCK.md`](QSA_BLOCK.md). Engine/model integration remains pending.
+
 ## 1. Pinned sources
 
 | Item | Pinned value |

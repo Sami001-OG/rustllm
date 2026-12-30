@@ -946,3 +946,688 @@ mod tests {
         let _ = select_compression_indices(config, &scores, &mask);
     }
 }
+
+// ===========================================================================
+// Complete single-layer QSA block with cached indexer/group and KV state (Q07)
+// ===========================================================================
+
+/// Complete sparse-attention block configuration (single sequence, text-only
+/// MRoPE positions, no padding). Qwen4-35B-A3B full-attention dimensions:
+/// hidden 2048, 16 query heads, 2 KV heads, head_dim 256, rotary_dim 64,
+/// indexer 4 heads / 1 shared key head / dim 128, compression 4, budget 2048.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QsaBlockConfig {
+    pub hidden_size: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub rope_theta: f32,
+    pub rms_eps: f32,
+    pub indexer_heads: usize,
+    pub indexer_kv_heads: usize,
+    pub indexer_head_dim: usize,
+    pub group_size: usize,
+    pub token_budget: usize,
+    pub max_seq: usize,
+}
+
+impl QsaBlockConfig {
+    pub fn validate(self) {
+        assert!(self.hidden_size > 0, "hidden_size must be positive");
+        assert!(self.num_heads > 0, "num_heads must be positive");
+        assert!(self.num_kv_heads > 0, "num_kv_heads must be positive");
+        assert!(
+            self.num_heads.is_multiple_of(self.num_kv_heads),
+            "num_heads must be divisible by num_kv_heads"
+        );
+        assert!(self.head_dim > 0, "head_dim must be positive");
+        assert!(
+            self.rotary_dim.is_multiple_of(2),
+            "rotary_dim must be even"
+        );
+        assert!(self.rotary_dim > 0, "rotary_dim must be positive");
+        assert!(
+            self.rotary_dim <= self.head_dim && self.rotary_dim <= self.indexer_head_dim,
+            "rotary_dim must fit in both attention and indexer head dimensions"
+        );
+        assert!(
+            self.rope_theta.is_finite() && self.rope_theta > 0.0,
+            "rope_theta must be finite and positive"
+        );
+        assert!(
+            self.rms_eps.is_finite() && self.rms_eps >= 0.0,
+            "rms_eps must be finite and non-negative"
+        );
+        assert!(self.indexer_heads > 0, "indexer_heads must be positive");
+        assert_eq!(
+            self.indexer_kv_heads, 1,
+            "Qwen4 QSA indexer uses exactly one shared key head"
+        );
+        assert!(self.indexer_head_dim > 0, "indexer_head_dim must be positive");
+        assert!(self.group_size > 0, "group_size must be positive");
+        assert!(self.token_budget >= self.group_size, "token_budget must be >= group_size");
+        assert!(
+            self.token_budget.is_multiple_of(self.group_size),
+            "token_budget must be divisible by group_size"
+        );
+        assert!(self.max_seq > 0, "max_seq must be positive");
+    }
+
+    /// Number of selected-index slots per query (budget + group_size - 1 tail).
+    pub fn selection_width(self) -> usize {
+        self.validate();
+        self.token_budget + self.group_size - 1
+    }
+
+    pub fn group_budget(self) -> usize {
+        self.token_budget / self.group_size
+    }
+
+    pub fn max_groups(self) -> usize {
+        self.max_seq.div_ceil(self.group_size)
+    }
+
+    pub fn kv_cache_bytes(self) -> usize {
+        self.max_seq * self.num_kv_heads * self.head_dim * 2 * core::mem::size_of::<f32>()
+    }
+
+    pub fn indexer_state_bytes(self) -> usize {
+        let groups = self.max_groups() * self.indexer_head_dim;
+        let tail = self.group_size * (self.indexer_head_dim + 2 * self.rotary_dim);
+        (groups + tail) * core::mem::size_of::<f32>()
+    }
+}
+
+/// Borrowed FP32 block weights in the Q03 fixture / HF linear convention
+/// (output-major matrices `[out_features, in_features]`; norm weights are
+/// stored zero-based and applied as `1 + weight`).
+pub struct QsaBlockWeights<'a> {
+    pub q_proj: &'a [f32],
+    pub k_proj: &'a [f32],
+    pub v_proj: &'a [f32],
+    pub o_proj: &'a [f32],
+    pub q_norm: &'a [f32],
+    pub k_norm: &'a [f32],
+    pub indexer_qk_proj: &'a [f32],
+    pub indexer_q_norm: &'a [f32],
+    pub indexer_k_norm: &'a [f32],
+}
+
+/// Persistent single-sequence state:
+/// * full-history RoPE'd keys and values for every token (budgeted for the
+///   actual retained history, not only selected positions);
+/// * compressed indexer keys for completed groups;
+/// * raw indexer key + RoPE coefficients for the partial tail group.
+pub struct QsaBlockState {
+    config: QsaBlockConfig,
+    /// `[max_seq, num_kv_heads, head_dim]`
+    kv_keys: Vec<f32>,
+    kv_values: Vec<f32>,
+    /// `[max_groups, indexer_head_dim]` completed group summaries.
+    group_keys: Vec<f32>,
+    /// `[group_size, indexer_head_dim]` raw tail keys.
+    tail_keys: Vec<f32>,
+    /// `[group_size, rotary_dim]` per-slot RoPE coefficients for tail tokens.
+    tail_cos: Vec<f32>,
+    tail_sin: Vec<f32>,
+    len: usize,
+    num_groups: usize,
+    tail_len: usize,
+}
+
+impl QsaBlockState {
+    pub fn new(config: QsaBlockConfig) -> Self {
+        config.validate();
+        let max_seq = config.max_seq;
+        let kv_len = max_seq * config.num_kv_heads * config.head_dim;
+        let groups = config.max_groups();
+        let g = config.group_size;
+        Self {
+            config,
+            kv_keys: vec![0.0; kv_len],
+            kv_values: vec![0.0; kv_len],
+            group_keys: vec![0.0; groups * config.indexer_head_dim],
+            tail_keys: vec![0.0; g * config.indexer_head_dim],
+            tail_cos: vec![0.0; g * config.rotary_dim],
+            tail_sin: vec![0.0; g * config.rotary_dim],
+            len: 0,
+            num_groups: 0,
+            tail_len: 0,
+        }
+    }
+
+    pub fn config(&self) -> QsaBlockConfig {
+        self.config
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn num_complete_groups(&self) -> usize {
+        self.num_groups
+    }
+
+    #[inline]
+    pub fn tail_len(&self) -> usize {
+        self.tail_len
+    }
+
+    /// Reset sequence position, KV history, indexer groups and tail. Buffers
+    /// stay allocated; no allocation occurs.
+    pub fn reset(&mut self) {
+        self.kv_keys.fill(0.0);
+        self.kv_values.fill(0.0);
+        self.group_keys.fill(0.0);
+        self.tail_keys.fill(0.0);
+        self.tail_cos.fill(0.0);
+        self.tail_sin.fill(0.0);
+        self.len = 0;
+        self.num_groups = 0;
+        self.tail_len = 0;
+    }
+
+    /// Total persistent state bytes: retained KV history + indexer group/tail.
+    pub fn state_bytes(&self) -> usize {
+        (self.kv_keys.len()
+            + self.kv_values.len()
+            + self.group_keys.len()
+            + self.tail_keys.len()
+            + self.tail_cos.len()
+            + self.tail_sin.len())
+            * core::mem::size_of::<f32>()
+    }
+}
+
+/// Preallocated trial scratch for one QSA block. Attention work is proportional
+/// to the selected budget (`width = token_budget + group_size - 1`), not to a
+/// context-squared matrix: there is no `[T, T]` or `[heads, T, T]` buffer.
+pub struct QsaBlockWorkspace {
+    config: QsaBlockConfig,
+    max_tokens: usize,
+    inv_freq: Vec<f32>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    k_out: Vec<f32>,
+    v_out: Vec<f32>,
+    q_proj_out: Vec<f32>,
+    idx_out: Vec<f32>,
+    last_query_rope: Vec<f32>,
+    last_key_rope: Vec<f32>,
+    last_value: Vec<f32>,
+    last_gate: Vec<f32>,
+    last_indexer_q: Vec<f32>,
+    mean: Vec<f32>,
+    scores: Vec<f32>,
+    group_order: Vec<usize>,
+    used_groups: Vec<bool>,
+    selected_indices: Vec<i32>,
+    attention_weights: Vec<f32>,
+    attention_output: Vec<f32>,
+    gated_output: Vec<f32>,
+}
+
+impl QsaBlockWorkspace {
+    pub fn new(config: QsaBlockConfig, max_tokens: usize) -> Self {
+        config.validate();
+        let t = max_tokens.max(1);
+        let width = config.selection_width();
+        let half = config.rotary_dim / 2;
+        let inv_freq = (0..half)
+            .map(|i| {
+                let exp = (2 * i) as f32 / config.rotary_dim as f32;
+                (config.rope_theta.powf(exp)).recip()
+            })
+            .collect();
+        let q_out = 2 * config.num_heads * config.head_dim;
+        let kv_out = config.num_kv_heads * config.head_dim;
+        let idx_out = (config.indexer_heads + config.indexer_kv_heads) * config.indexer_head_dim;
+        Self {
+            config,
+            max_tokens,
+            inv_freq,
+            cos: vec![0.0; config.rotary_dim],
+            sin: vec![0.0; config.rotary_dim],
+            k_out: vec![0.0; kv_out],
+            v_out: vec![0.0; kv_out],
+            q_proj_out: vec![0.0; q_out],
+            idx_out: vec![0.0; idx_out],
+            last_query_rope: vec![0.0; config.num_heads * config.head_dim],
+            last_key_rope: vec![0.0; kv_out],
+            last_value: vec![0.0; kv_out],
+            last_gate: vec![0.0; config.num_heads * config.head_dim],
+            last_indexer_q: vec![0.0; config.indexer_heads * config.indexer_head_dim],
+            mean: vec![0.0; config.indexer_head_dim],
+            scores: vec![0.0; config.max_groups()],
+            group_order: vec![0; config.group_budget()],
+            used_groups: vec![false; config.max_groups()],
+            selected_indices: vec![-1; t * width],
+            attention_weights: vec![0.0; config.num_heads * width],
+            attention_output: vec![0.0; config.num_heads * config.head_dim],
+            gated_output: vec![0.0; config.num_heads * config.head_dim],
+        }
+    }
+
+    pub fn config(&self) -> QsaBlockConfig {
+        self.config
+    }
+
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
+    pub fn scratch_bytes(&self) -> usize {
+        let elems = self.inv_freq.len()
+            + self.cos.len()
+            + self.sin.len()
+            + self.k_out.len()
+            + self.v_out.len()
+            + self.q_proj_out.len()
+            + self.idx_out.len()
+            + self.last_query_rope.len()
+            + self.last_key_rope.len()
+            + self.last_value.len()
+            + self.last_gate.len()
+            + self.last_indexer_q.len()
+            + self.mean.len()
+            + self.scores.len()
+            + self.group_order.len()
+            + self.used_groups.len()
+            + self.selected_indices.len()
+            + self.attention_weights.len()
+            + self.attention_output.len()
+            + self.gated_output.len();
+        elems * core::mem::size_of::<f32>()
+    }
+}
+
+/// Borrowed stage outputs of a QSA block forward. `selected_indices` is
+/// `[T, selection_width]`; `output` is `[T, hidden_size]`; the `last_*` slices
+/// hold the last processed token: query/key/value/gate/indexer_q/attention
+/// output are `[heads, dim]` flattened, and `last_attention_weights` is
+/// `[num_heads, selection_width]` (selected-slot order, zero for invalid slots).
+pub struct QsaBlockStages<'a> {
+    pub selected_indices: &'a [i32],
+    pub output: &'a [f32],
+    pub last_query_rope: &'a [f32],
+    pub last_key_rope: &'a [f32],
+    pub last_value: &'a [f32],
+    pub last_gate: &'a [f32],
+    pub last_indexer_q: &'a [f32],
+    pub last_attention_weights: &'a [f32],
+    pub last_attention_output: &'a [f32],
+}
+
+#[inline]
+fn qsa_sigmoid(x: f32) -> f32 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+fn qsa_linear(x: &[f32], weight: &[f32], out: &mut [f32], rows_out: usize, cols: usize) {
+    assert_eq!(x.len(), cols, "linear input length");
+    assert_eq!(weight.len(), rows_out * cols, "linear weight length");
+    assert_eq!(out.len(), rows_out, "linear output length");
+    for o in 0..rows_out {
+        let w = &weight[o * cols..(o + 1) * cols];
+        let mut acc = 0.0f32;
+        for i in 0..cols {
+            acc += w[i] * x[i];
+        }
+        out[o] = acc;
+    }
+}
+
+fn qsa_rms_norm_in_place(x: &mut [f32], weight: &[f32], eps: f32) {
+    assert_eq!(x.len(), weight.len(), "RMSNorm row/weight length");
+    let mut sum = 0.0f32;
+    for &v in x.iter() {
+        sum += v * v;
+    }
+    let inv = (sum / x.len() as f32 + eps).sqrt().recip();
+    for (v, &w) in x.iter_mut().zip(weight) {
+        *v = *v * inv * (1.0 + w);
+    }
+}
+
+fn qsa_rope_in_place(x: &mut [f32], cos: &[f32], sin: &[f32]) {
+    let r = cos.len();
+    assert_eq!(sin.len(), r, "cos/sin length");
+    assert!(r.is_multiple_of(2) && r <= x.len(), "rotary dimensions");
+    let half = r / 2;
+    for i in 0..half {
+        let x1 = x[i];
+        let x2 = x[i + half];
+        x[i] = x1 * cos[i] - x2 * sin[i];
+        x[i + half] = x2 * cos[i + half] + x1 * sin[i + half];
+    }
+}
+
+fn qsa_fill_rope(
+    position: usize,
+    inv_freq: &[f32],
+    cos: &mut [f32],
+    sin: &mut [f32],
+) {
+    let half = inv_freq.len();
+    let pos = position as f32;
+    for i in 0..half {
+        let angle = pos * inv_freq[i];
+        let (s, c) = angle.sin_cos();
+        cos[i] = c;
+        cos[i + half] = c;
+        sin[i] = s;
+        sin[i + half] = s;
+    }
+}
+
+/// Run one complete Qwen Sparse Attention block on `tokens = hidden.len() /
+/// hidden_size` consecutive tokens, using `state.len()` as the first position.
+/// Writes `[tokens, hidden_size]` into `out`, updates the cached KV history,
+/// completed indexer group summaries and partial tail. No heap allocation.
+pub fn qsa_block_forward<'a>(
+    state: &mut QsaBlockState,
+    workspace: &'a mut QsaBlockWorkspace,
+    weights: &QsaBlockWeights<'_>,
+    hidden: &[f32],
+    out: &'a mut [f32],
+) -> QsaBlockStages<'a> {
+    let config = state.config;
+    config.validate();
+    assert_eq!(config, workspace.config, "QSA workspace/state config mismatch");
+    let h = config.hidden_size;
+    let tokens = hidden.len() / h;
+    assert_eq!(hidden.len(), tokens * h, "hidden length must be a multiple of hidden_size");
+    assert!(tokens <= workspace.max_tokens, "tokens exceed workspace capacity");
+    assert!(state.len + tokens <= config.max_seq, "sequence exceeds max_seq/state capacity");
+    assert_eq!(out.len(), tokens * h, "output length mismatch");
+    let hq = config.num_heads;
+    let hkv = config.num_kv_heads;
+    let d = config.head_dim;
+    let rd = config.rotary_dim;
+    let idxh = config.indexer_heads;
+    let idxd = config.indexer_head_dim;
+    let gs = config.group_size;
+    let budget = config.token_budget;
+    let width = config.selection_width();
+    let kb = config.group_budget();
+    let rep = hq / hkv;
+
+    assert_eq!(weights.q_proj.len(), 2 * hq * d * h, "q_proj length");
+    assert_eq!(weights.k_proj.len(), hkv * d * h, "k_proj length");
+    assert_eq!(weights.v_proj.len(), hkv * d * h, "v_proj length");
+    assert_eq!(weights.o_proj.len(), h * hq * d, "o_proj length");
+    assert_eq!(weights.q_norm.len(), d, "q_norm length");
+    assert_eq!(weights.k_norm.len(), d, "k_norm length");
+    assert_eq!(
+        weights.indexer_qk_proj.len(),
+        (idxh + config.indexer_kv_heads) * idxd * h,
+        "indexer_qk_proj length"
+    );
+    assert_eq!(weights.indexer_q_norm.len(), idxd, "indexer_q_norm length");
+    assert_eq!(weights.indexer_k_norm.len(), idxd, "indexer_k_norm length");
+
+    if tokens == 0 {
+        return QsaBlockStages {
+            selected_indices: &workspace.selected_indices[..0],
+            output: &out[..0],
+            last_query_rope: &workspace.last_query_rope[..0],
+            last_key_rope: &workspace.last_key_rope[..0],
+            last_value: &workspace.last_value[..0],
+            last_gate: &workspace.last_gate[..0],
+            last_indexer_q: &workspace.last_indexer_q[..0],
+            last_attention_weights: &workspace.attention_weights[..0],
+            last_attention_output: &workspace.attention_output[..0],
+        };
+    }
+
+    let inv_sqrt_idxd = 1.0f32 / (idxd as f32).sqrt();
+    let inv_sqrt_d = 1.0f32 / (d as f32).sqrt();
+
+    for local_t in 0..tokens {
+        // `state.len` is the next token position and advances after each token.
+        let t = state.len;
+        let x = &hidden[local_t * h..(local_t + 1) * h];
+        let pos = t;
+
+        // RoPE coefficients for this token (text-only: all MRoPE grids equal).
+        qsa_fill_rope(pos, &workspace.inv_freq, &mut workspace.cos, &mut workspace.sin);
+
+        // Attention q/k/v projections. q_proj is shaped [heads, 2*head_dim]:
+        // first D rows per head are query, next D rows are the sigmoid gate.
+        qsa_linear(x, weights.q_proj, &mut workspace.q_proj_out, 2 * hq * d, h);
+        qsa_linear(x, weights.k_proj, &mut workspace.k_out, hkv * d, h);
+        qsa_linear(x, weights.v_proj, &mut workspace.v_out, hkv * d, h);
+        for head in 0..hq {
+            let q_src = &workspace.q_proj_out[head * 2 * d..head * 2 * d + d];
+            let q_dst = &mut workspace.last_query_rope[head * d..(head + 1) * d];
+            q_dst.copy_from_slice(q_src);
+            qsa_rms_norm_in_place(q_dst, weights.q_norm, config.rms_eps);
+            qsa_rope_in_place(q_dst, &workspace.cos, &workspace.sin);
+            let g_src = &workspace.q_proj_out[head * 2 * d + d..head * 2 * d + 2 * d];
+            workspace.last_gate[head * d..(head + 1) * d].copy_from_slice(g_src);
+        }
+        for head in 0..hkv {
+            let k_dst = &mut workspace.last_key_rope[head * d..(head + 1) * d];
+            k_dst.copy_from_slice(&workspace.k_out[head * d..(head + 1) * d]);
+            qsa_rms_norm_in_place(k_dst, weights.k_norm, config.rms_eps);
+            qsa_rope_in_place(k_dst, &workspace.cos, &workspace.sin);
+        }
+        for i in 0..hkv * d {
+            workspace.last_value[i] = workspace.v_out[i];
+        }
+
+        // Append this token's K/V to the retained full-history cache.
+        let kv_base = t * hkv * d;
+        state.kv_keys[kv_base..kv_base + hkv * d]
+            .copy_from_slice(&workspace.last_key_rope[..hkv * d]);
+        state.kv_values[kv_base..kv_base + hkv * d]
+            .copy_from_slice(&workspace.last_value[..hkv * d]);
+
+        // Indexer projection: qk = [q (idxh*idxd) | k (idxd, shared)].
+        qsa_linear(
+            x,
+            weights.indexer_qk_proj,
+            &mut workspace.idx_out,
+            (idxh + config.indexer_kv_heads) * idxd,
+            h,
+        );
+        for h_i in 0..idxh {
+            let dst = &mut workspace.last_indexer_q[h_i * idxd..(h_i + 1) * idxd];
+            dst.copy_from_slice(&workspace.idx_out[h_i * idxd..(h_i + 1) * idxd]);
+            qsa_rms_norm_in_place(dst, weights.indexer_q_norm, config.rms_eps);
+            qsa_rope_in_place(dst, &workspace.cos, &workspace.sin);
+        }
+        let raw_k = &workspace.idx_out[idxh * idxd..(idxh + 1) * idxd];
+
+        // Append raw index key + RoPE coefficients to the partial group tail.
+        let s = state.tail_len;
+        assert!(s < gs, "tail length invariant");
+        state.tail_keys[s * idxd..(s + 1) * idxd].copy_from_slice(raw_k);
+        state.tail_cos[s * rd..(s + 1) * rd].copy_from_slice(&workspace.cos);
+        state.tail_sin[s * rd..(s + 1) * rd].copy_from_slice(&workspace.sin);
+        state.tail_len += 1;
+        if state.tail_len == gs {
+            // Pool raw keys by arithmetic mean -> k_layernorm -> partial RoPE
+            // with the group's first slot cos/sin -> completed group summary.
+            for val in workspace.mean.iter_mut() {
+                *val = 0.0;
+            }
+            for slot in 0..gs {
+                let row = &state.tail_keys[slot * idxd..(slot + 1) * idxd];
+                for d_i in 0..idxd {
+                    workspace.mean[d_i] += row[d_i];
+                }
+            }
+            for val in workspace.mean.iter_mut() {
+                *val /= gs as f32;
+            }
+            qsa_rms_norm_in_place(&mut workspace.mean, weights.indexer_k_norm, config.rms_eps);
+            let g_cos = &state.tail_cos[..rd];
+            let g_sin = &state.tail_sin[..rd];
+            qsa_rope_in_place(&mut workspace.mean, g_cos, g_sin);
+            let g_idx = state.num_groups;
+            assert!(g_idx < config.max_groups(), "indexer group capacity");
+            state.group_keys[g_idx * idxd..(g_idx + 1) * idxd].copy_from_slice(&workspace.mean);
+            state.num_groups += 1;
+            state.tail_len = 0;
+        }
+        state.len = t + 1;
+        let valid_count = state.len;
+        let complete_groups = state.num_groups;
+        assert_eq!(complete_groups, valid_count / gs, "group count invariant");
+
+        // Indexer scores against visible complete groups; deterministic top-k.
+        for g_idx in 0..complete_groups {
+            let key_row = &state.group_keys[g_idx * idxd..(g_idx + 1) * idxd];
+            let mut sum_relu = 0.0f32;
+            for h_i in 0..idxh {
+                let q_row = &workspace.last_indexer_q[h_i * idxd..(h_i + 1) * idxd];
+                let mut dot = 0.0f32;
+                for d_i in 0..idxd {
+                    dot += q_row[d_i] * key_row[d_i];
+                }
+                sum_relu += dot.max(0.0);
+            }
+            workspace.scores[g_idx] = sum_relu * inv_sqrt_idxd;
+        }
+        for used in workspace.used_groups[..complete_groups].iter_mut() {
+            *used = false;
+        }
+        let take = kb.min(complete_groups);
+        for j in 0..take {
+            let mut best = f32::NEG_INFINITY;
+            let mut best_g = usize::MAX;
+            for g_idx in 0..complete_groups {
+                if !workspace.used_groups[g_idx] && workspace.scores[g_idx] > best {
+                    best = workspace.scores[g_idx];
+                    best_g = g_idx;
+                }
+            }
+            if best_g == usize::MAX {
+                workspace.group_order[j] = usize::MAX;
+            } else {
+                workspace.used_groups[best_g] = true;
+                workspace.group_order[j] = best_g;
+            }
+        }
+        let row = &mut workspace.selected_indices[local_t * width..(local_t + 1) * width];
+        for v in row.iter_mut() {
+            *v = -1;
+        }
+        for j in 0..take {
+            let grp = workspace.group_order[j];
+            if grp == usize::MAX {
+                continue;
+            }
+            for offset in 0..gs {
+                let slot = j * gs + offset;
+                if slot < budget {
+                    row[slot] = (grp * gs + offset) as i32;
+                }
+            }
+        }
+        let tail_base = complete_groups * gs;
+        for offset in 0..gs - 1 {
+            let rank = tail_base + offset;
+            if rank < valid_count {
+                row[budget + offset] = rank as i32;
+            }
+        }
+
+        // Sparse attention for the current query token over selected positions
+        // only. Storage/work is O(heads * selection_width), never O(T^2).
+        let mut max_logit = f32::NEG_INFINITY;
+        for h_i in 0..hq {
+            let q_row = &workspace.last_query_rope[h_i * d..(h_i + 1) * d];
+            let kh = h_i / rep;
+            for slot in 0..width {
+                let idx = row[slot];
+                let w_off = h_i * width + slot;
+                if idx < 0 {
+                    workspace.attention_weights[w_off] = f32::NEG_INFINITY;
+                    continue;
+                }
+                let key_row = &state.kv_keys[(idx as usize * hkv + kh) * d
+                    ..(idx as usize * hkv + kh + 1) * d];
+                let mut dot = 0.0f32;
+                for d_i in 0..d {
+                    dot += q_row[d_i] * key_row[d_i];
+                }
+                let logit = dot * inv_sqrt_d;
+                workspace.attention_weights[w_off] = logit;
+                if logit > max_logit {
+                    max_logit = logit;
+                }
+            }
+        }
+        for h_i in 0..hq {
+            let mut sum = 0.0f32;
+            for slot in 0..width {
+                let w = &mut workspace.attention_weights[h_i * width + slot];
+                if *w == f32::NEG_INFINITY {
+                    *w = 0.0;
+                } else {
+                    let e = (*w - max_logit).exp();
+                    *w = e;
+                    sum += e;
+                }
+            }
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            for slot in 0..width {
+                workspace.attention_weights[h_i * width + slot] *= inv;
+            }
+        }
+        for h_i in 0..hq {
+            let dst = &mut workspace.attention_output[h_i * d..(h_i + 1) * d];
+            for d_i in 0..d {
+                let mut acc = 0.0f32;
+                let kh = h_i / rep;
+                for slot in 0..width {
+                    let idx = row[slot];
+                    if idx < 0 {
+                        continue;
+                    }
+                    let w = workspace.attention_weights[h_i * width + slot];
+                    let v = state.kv_values[(idx as usize * hkv + kh) * d + d_i];
+                    acc += w * v;
+                }
+                dst[d_i] = acc;
+            }
+        }
+        // Output gate (sigmoid) and projection.
+        for h_i in 0..hq {
+            for d_i in 0..d {
+                let off = h_i * d + d_i;
+                workspace.gated_output[off] =
+                    workspace.attention_output[off] * qsa_sigmoid(workspace.last_gate[off]);
+            }
+        }
+        let ot = &mut out[local_t * h..(local_t + 1) * h];
+        qsa_linear(&workspace.gated_output, weights.o_proj, ot, h, hq * d);
+    }
+
+    QsaBlockStages {
+        selected_indices: &workspace.selected_indices[..tokens * width],
+        output: &out[..tokens * h],
+        last_query_rope: &workspace.last_query_rope[..hq * d],
+        last_key_rope: &workspace.last_key_rope[..hkv * d],
+        last_value: &workspace.last_value[..hkv * d],
+        last_gate: &workspace.last_gate[..hq * d],
+        last_indexer_q: &workspace.last_indexer_q[..idxh * idxd],
+        last_attention_weights: &workspace.attention_weights[..hq * width],
+        last_attention_output: &workspace.attention_output[..hq * d],
+    }
+}

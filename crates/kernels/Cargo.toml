@@ -21,6 +21,14 @@ gdn = []
 qwen4-qsa = []
 
 [[test]]
+name = "qsa_block"
+required-features = ["qwen4-qsa"]
+
+[[test]]
+name = "qsa_block_zero_alloc"
+required-features = ["qwen4-qsa"]
+
+[[test]]
 name = "gdn_block"
 required-features = ["gdn"]
 
