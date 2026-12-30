@@ -52,7 +52,7 @@ on:
           - "128"
           - "256"
       memory_benchmark:
-        description: "Opt-in 4 GiB cgroup v2 memory benchmark (pins the selected profile and workload; skips the standard comparison)"
+        description: "Opt-in cgroup v2 memory benchmark (pins the selected profile and workload; skips the standard comparison)"
         type: choice
         required: true
         default: "off"
@@ -60,6 +60,7 @@ on:
           - "off"
           - "qwen2.5-7b-4gib"
           - "olmoe-2gib"
+          - "olmoe-1gib"
 
 permissions:
   contents: read
@@ -587,7 +588,9 @@ jobs:
                 --parity-output logs/parity-prompt.txt \
                 --env | tee logs/prompt-context.env | tee -a "$GITHUB_ENV"
               ;;
-            olmoe-2gib)
+            olmoe-2gib|olmoe-1gib)
+              # Both OLMoE caps reuse the pinned OLMoE-1B-7B fetch (sha/size
+              # keyed by olmoe-2gib) and the exact same prompt workload.
               echo "MODEL_PROFILE=olmoe-2gib" >> "$GITHUB_ENV"
               printf '%s' 'The capital of France is' > logs/prompt.txt
               cp logs/prompt.txt logs/parity-prompt.txt
@@ -724,9 +727,20 @@ jobs:
             --timeout 1800
             -o results/memory-limit
           )
-          if [[ "$PROFILE" == olmoe-2gib ]]; then
-            bench_args+=(--profile olmoe)
-          fi
+          case "$PROFILE" in
+            qwen2.5-7b-4gib)
+              ;;
+            olmoe-2gib)
+              bench_args+=(--profile olmoe)
+              ;;
+            olmoe-1gib)
+              bench_args+=(--profile olmoe-1gib)
+              ;;
+            *)
+              echo "unsupported memory benchmark profile: $PROFILE" >&2
+              exit 1
+              ;;
+          esac
           python3 bench/memory_limit.py "${bench_args[@]}" 2>&1 | tee logs/memory-limit.log
 
       - name: Publish memory-limit report

@@ -1088,6 +1088,21 @@ MoE heap cache on all three CLI runs, and the same per-run cgroup checks
 positive storage read and positive wall time). Qwen's 4 GiB profile and its
 `--max-ram 4096` behavior are unchanged.
 
+`bench/memory_limit.py --profile olmoe-1gib` applies the same pinned OLMoE
+model, exact prompt workload and case set under a hard 1 GiB cap
+(`memory.max=1073741824`, `memory.high=896 MiB`, `memory.swap.max=0`) with the
+required fourth CLI run budgeted at
+`--stream-weights --max-ram 1024 --moe-cache-mb 0`. It reuses the pinned
+OLMoE-1B-7B fetch digest/size and requires zero MoE heap cache on all three CLI
+runs and bench, exact greedy/logits parity, cold eviction, positive storage
+reads, zero swap/OOM and strict `memory.peak <= 1 GiB` for every required run.
+The budgeted rustllm run is a strict gate member, so a planner fit rejection or
+budget-run failure fails the gate honestly; matched `llama-run` failures/OOMs
+under the cap are still recorded without failing the gate by themselves.
+Select `memory_benchmark=olmoe-1gib` in `large-model.yml` to run this profile;
+the workflow maps it to the existing `olmoe-2gib` pinned fetch (same SHA-256
+and byte size) and passes `--profile olmoe-1gib`.
+
 The `memory-limit` workflow job now uses a matched real-prompt CPU llama.cpp
 case in place of synthetic `llama-bench`: it builds pinned llama.cpp shared
 libraries and the [`tools/llama_run.cpp`](tools/llama_run.cpp) helper with

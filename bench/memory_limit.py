@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Opt-in cold cgroup v2 memory benchmark for Qwen2.5-7B and the OLMoE 2 GiB gate.
+"""Opt-in cold cgroup v2 memory benchmark for Qwen2.5-7B and OLMoE gates.
 
 The default `--profile qwen` runs every engine invocation (`rustllm
 run/logits/bench`, optional matched `llama-run`, and optional `llama-bench`)
 in its own freshly created cgroup v2 with a hard 4 GiB `memory.max`,
 `memory.high` 128 MiB below it, and `memory.swap.max=0`.  `--profile olmoe`
-applies the same enforcement with a hard 2 GiB cap and defaults to the
-verified 5-token prompt / 8 decode tokens / context 256 / 4 threads workload.
-Both profiles include a fourth cold capped CLI run with
-`--stream-weights --max-ram <budget>` (4096 MiB for Qwen, 2048 MiB for
-OLMoE) alongside the baseline, streaming, bench, logits and optional
-llama.cpp runs; OLMoE additionally requires its zero-heap-cache invariant on
-all three CLI runs.  The model file is explicitly evicted with
-POSIX_FADV_DONTNEED and verified
+applies the same enforcement with a hard 2 GiB cap and `--profile olmoe-1gib`
+with a hard 1 GiB cap (`memory.high` 896 MiB); both OLMoE profiles default to
+the verified 5-token prompt / 8 decode tokens / context 256 / 4 threads
+workload.  Every profile includes a fourth cold capped CLI run with
+`--stream-weights --max-ram <budget>` (4096 MiB for Qwen, 2048/1024 MiB for
+the OLMoE gates) alongside the no-repack baseline, unbudgeted streaming,
+bench, logits and optional llama.cpp runs; OLMoE profiles additionally
+require their zero-heap-cache invariant on all three CLI runs and bench.
+The model file is explicitly evicted with POSIX_FADV_DONTNEED and verified
 non-resident via mincore immediately before each run, so peak memory, OOM
 events, swap and block-device read bytes are unambiguous.  The kernel's
 file-cache and OOM enforcement are probed in small fresh cgroups before any
@@ -79,6 +80,7 @@ PROFILES = {
         "include_max_ram_run": True,
         "expected_prompt_ids": None,
         "moe_cache_mb": None,
+        "require_zero_moe_cache": False,
     },
     "olmoe": {
         "label": "OLMoE-1B-7B gate",
@@ -91,6 +93,20 @@ PROFILES = {
         "include_max_ram_run": True,
         "expected_prompt_ids": (510, 5347, 273, 6181, 310),
         "moe_cache_mb": 0,
+        "require_zero_moe_cache": True,
+    },
+    "olmoe-1gib": {
+        "label": "OLMoE-1B-7B 1 GiB gate",
+        "memory_limit_bytes": 1024 * 1024 ** 2,
+        "budget_max_ram_mb": 1024,
+        "default_prompt_tokens": 5,
+        "default_decode_tokens": 8,
+        "default_ctx_size": 256,
+        "default_threads": 4,
+        "include_max_ram_run": True,
+        "expected_prompt_ids": (510, 5347, 273, 6181, 310),
+        "moe_cache_mb": 0,
+        "require_zero_moe_cache": True,
     },
 }
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
@@ -1516,7 +1532,7 @@ def write_report(out: Path, summary: dict) -> None:
             f"stream `{parity.get('generated', {}).get('stream')}`, requested "
             f"`{parity.get('generated', {}).get('requested')}`"
         )
-    if profile_name == "olmoe" and budget_max_ram_mb is not None:
+    if profile.get("require_zero_moe_cache") and budget_max_ram_mb is not None:
         by_name = {c.get("name"): c for c in summary.get("cases", [])}
         budget_case = by_name.get(f"stream-weights-max-ram-{budget_max_ram_mb}-run")
         if budget_case is not None:
@@ -1641,7 +1657,7 @@ def run_benchmark(args) -> int:
     budget_max_ram_mb = profile["budget_max_ram_mb"]
     include_budget_run = profile["include_max_ram_run"]
     moe_cache_mb = profile.get("moe_cache_mb")
-    require_zero_moe_cache = profile_name == "olmoe"
+    require_zero_moe_cache = bool(profile.get("require_zero_moe_cache"))
     rustllm = Path(args.rustllm).expanduser().resolve()
     if not rustllm.is_file() or not os.access(rustllm, os.X_OK):
         raise UnsupportedError(f"rustllm executable not found or not executable: {rustllm}")
