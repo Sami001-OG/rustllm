@@ -641,6 +641,31 @@ pub(crate) fn select_cold_layers(layer_bytes: &[u64], retained_bytes: u64) -> Ve
     cold
 }
 
+fn stream_cache_plan(
+    cfg: &ModelConfig,
+    inv: &Inventory,
+    budget: &BudgetConfig,
+    repack: PlannedRepack,
+    usable_cpu: u64,
+    planned_cpu_bytes: u64,
+    fits_cpu: bool,
+) -> (u64, usize) {
+    if !(budget.stream_weights
+        && budget.max_ram_bytes.is_some()
+        && repack == PlannedRepack::Stream
+        && cfg.n_expert == 0
+        && fits_cpu)
+    {
+        return (0, 0);
+    }
+    // Headroom covers non-layer weights + one active layer (`weights_peak`),
+    // KV cache, scratch, and runtime overhead (`planned_cpu_bytes`).
+    let retained = usable_cpu.saturating_sub(planned_cpu_bytes);
+    let cold = select_cold_layers(&inv.per_layer_raw_bytes, retained);
+    let cold_layers = cold.iter().filter(|&&c| c).count();
+    (retained, cold_layers)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct MemFit {
     dtype: KvCacheDtype,
@@ -989,21 +1014,15 @@ fn plan_inventory(
         .saturating_add(chosen_fit.scratch_bytes)
         .saturating_add(overhead);
     let fits_cpu = planned_cpu_bytes <= usable_cpu;
-    let (stream_cache_bytes, stream_cold_layers) = if budget.stream_weights
-        && budget.max_ram_bytes.is_some()
-        && chosen_repack == PlannedRepack::Stream
-        && cfg.n_expert == 0
-        && fits_cpu
-    {
-        // Headroom covers non-layer weights + one active layer (`weights_peak`),
-        // KV cache, scratch, and runtime overhead (`planned_cpu_bytes`).
-        let retained = usable_cpu.saturating_sub(planned_cpu_bytes);
-        let cold = select_cold_layers(&inv.per_layer_raw_bytes, retained);
-        let cold_layers = cold.iter().filter(|&&c| c).count();
-        (retained, cold_layers)
-    } else {
-        (0, 0)
-    };
+    let (stream_cache_bytes, stream_cold_layers) = stream_cache_plan(
+        cfg,
+        inv,
+        budget,
+        chosen_repack,
+        usable_cpu,
+        planned_cpu_bytes,
+        fits_cpu,
+    );
     // Update chosen fit total to include GPU-adjusted CPU footprint for
     // reporting consistency (ctx/kv stay the full-model plan).
     chosen_fit.total_bytes = planned_cpu_bytes;
@@ -1091,46 +1110,69 @@ pub fn plan_model_path_with_draft(
     policy: AlignmentPolicy,
     budget: &BudgetConfig,
 ) -> Result<MemoryPlan, CoreError> {
-    let mut plan = plan_model_path(target_path, policy, budget)?;
+    let (target_cfg, target_inv, mut plan) =
+        plan_model_path_with_inventory(target_path, policy, budget)?;
     let draft_gguf = GgufFile::open(draft_path, policy)?;
     let draft_cfg = ModelConfig::from_gguf(&draft_gguf)?;
     let draft_inv = build_inventory(&draft_cfg, &draft_gguf);
+    apply_draft_plan(
+        &target_cfg,
+        &target_inv,
+        &draft_cfg,
+        &draft_inv,
+        budget,
+        &mut plan,
+    )?;
+    Ok(plan)
+}
+
+fn apply_draft_plan(
+    target_cfg: &ModelConfig,
+    target_inv: &Inventory,
+    draft_cfg: &ModelConfig,
+    draft_inv: &Inventory,
+    budget: &BudgetConfig,
+    plan: &mut MemoryPlan,
+) -> Result<(), CoreError> {
     let ctx = plan.planned_ctx.max(1);
-    let draft_kv = kv_cache_bytes(&draft_cfg, plan.kv_dtype, ctx).ok_or_else(|| {
+    let draft_kv = kv_cache_bytes(draft_cfg, plan.kv_dtype, ctx).ok_or_else(|| {
         CoreError::Config(format!(
             "draft model cannot use planned KV dtype {:?} at context {ctx}",
             plan.kv_dtype
         ))
     })?;
     let draft_scratch =
-        Scratch::estimate_bytes(&draft_cfg, ctx, budget.prefill_batch.max(1)) as u64;
+        Scratch::estimate_bytes(draft_cfg, ctx, budget.prefill_batch.max(1)) as u64;
     let draft_repack = match plan.repack {
         PlannedRepack::Off | PlannedRepack::Stream => plan.repack,
         _ => PlannedRepack::InMemory,
     };
-    let draft_weights = cpu_weights_peak(&draft_inv, draft_repack, 0);
+    let draft_weights = cpu_weights_peak(draft_inv, draft_repack, 0);
     let draft_bytes = draft_weights
         .saturating_add(draft_kv)
         .saturating_add(draft_scratch)
-        .saturating_add(runtime_overhead_bytes(&draft_cfg));
+        .saturating_add(runtime_overhead_bytes(draft_cfg));
     plan.draft_model_bytes = draft_bytes;
     plan.planned_cpu_bytes = plan.planned_cpu_bytes.saturating_add(draft_bytes);
     plan.fits_cpu = plan.planned_cpu_bytes <= plan.usable_cpu_budget_bytes;
-    if plan.repack == PlannedRepack::Stream && budget.max_ram_bytes.is_some() {
-        plan.stream_cache_bytes = if plan.fits_cpu {
-            plan.usable_cpu_budget_bytes
-                .saturating_sub(plan.planned_cpu_bytes)
-        } else {
-            0
-        };
-    }
+    let (cache_bytes, cold_layers) = stream_cache_plan(
+        target_cfg,
+        target_inv,
+        budget,
+        plan.repack,
+        plan.usable_cpu_budget_bytes,
+        plan.planned_cpu_bytes,
+        plan.fits_cpu,
+    );
+    plan.stream_cache_bytes = cache_bytes;
+    plan.stream_cold_layers = cold_layers;
     if !plan.fits_cpu {
         plan.warnings.push(format!(
             "draft model adds {:.1} MiB at context {ctx}; combined plan exceeds usable CPU budget",
             draft_bytes as f64 / MIB as f64
         ));
     }
-    Ok(plan)
+    Ok(())
 }
 
 /// Plan memory for a model with explicit live/GPU readings (deterministic
@@ -1143,21 +1185,23 @@ pub fn plan_model_with(
     sys: SystemMemory,
     gpu: Option<GpuMemoryInfo>,
 ) -> MemoryPlan {
-    let (sidecar_valid, sidecar_file_bytes) = {
-        let pack_path = default_pack_path(path);
-        let valid = try_map_pack_file(&pack_path, path, gguf)
-            .ok()
-            .flatten()
-            .is_some();
-        let bytes = if valid {
-            std::fs::metadata(&pack_path).map(|m| m.len()).unwrap_or(0)
-        } else {
-            0
-        };
-        (valid, bytes)
-    };
+    let (sidecar_valid, sidecar_file_bytes) = sidecar_plan_state(path, gguf);
     let inv = build_inventory(cfg, gguf);
     plan_inventory(cfg, &inv, budget, sys, gpu, sidecar_valid, sidecar_file_bytes)
+}
+
+fn sidecar_plan_state(path: &Path, gguf: &GgufFile) -> (bool, u64) {
+    let pack_path = default_pack_path(path);
+    let valid = try_map_pack_file(&pack_path, path, gguf)
+        .ok()
+        .flatten()
+        .is_some();
+    let bytes = if valid {
+        std::fs::metadata(&pack_path).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    (valid, bytes)
 }
 
 /// Plan memory for a model path using live system RAM and GPU readings.
@@ -1178,10 +1222,30 @@ pub fn plan_model_path(
     policy: AlignmentPolicy,
     budget: &BudgetConfig,
 ) -> Result<MemoryPlan, CoreError> {
-    let path = path.as_ref();
+    Ok(plan_model_path_with_inventory(path.as_ref(), policy, budget)?.2)
+}
+
+fn plan_model_path_with_inventory(
+    path: &Path,
+    policy: AlignmentPolicy,
+    budget: &BudgetConfig,
+) -> Result<(ModelConfig, Inventory, MemoryPlan), CoreError> {
     let gguf = GgufFile::open(path, policy)?;
     let cfg = ModelConfig::from_gguf(&gguf)?;
-    Ok(plan_model(&cfg, &gguf, path, budget))
+    let (sidecar_valid, sidecar_file_bytes) = sidecar_plan_state(path, &gguf);
+    let inv = build_inventory(&cfg, &gguf);
+    let sys = query_system_memory();
+    let gpu = query_gpu_vram();
+    let plan = plan_inventory(
+        &cfg,
+        &inv,
+        budget,
+        sys,
+        gpu,
+        sidecar_valid,
+        sidecar_file_bytes,
+    );
+    Ok((cfg, inv, plan))
 }
 
 #[cfg(test)]
@@ -1435,6 +1499,76 @@ mod tests {
         // Defaults remain non-streaming and the old planner choice is intact.
         let default = plan_inventory(&cfg, &inv, &BudgetConfig::default(), sys(4096), None, false, 0);
         assert_ne!(default.repack, PlannedRepack::Stream);
+    }
+
+    #[test]
+    fn draft_plan_recomputes_stream_cache_and_cold_layers() {
+        let cfg = mini_cfg();
+        let inv = mini_inventory(&cfg);
+        let budget = BudgetConfig {
+            requested_ctx: 128,
+            prefill_batch: 4,
+            stream_weights: true,
+            max_ram_bytes: Some(450 * MIB),
+            ..Default::default()
+        };
+        let mut plan = plan_inventory(&cfg, &inv, &budget, sys(4096), None, false, 0);
+        let target_cache = plan.stream_cache_bytes;
+        let target_cold = plan.stream_cold_layers;
+        assert!(target_cold > 0);
+        apply_draft_plan(&cfg, &inv, &cfg, &inv, &budget, &mut plan).unwrap();
+        assert!(plan.fits_cpu);
+        assert!(plan.stream_cache_bytes < target_cache);
+        assert_eq!(
+            plan.stream_cache_bytes,
+            plan.usable_cpu_budget_bytes - plan.planned_cpu_bytes
+        );
+        let expected_cold = select_cold_layers(&inv.per_layer_raw_bytes, plan.stream_cache_bytes)
+            .iter()
+            .filter(|&&c| c)
+            .count();
+        assert!(expected_cold > target_cold);
+        assert_eq!(plan.stream_cold_layers, expected_cold);
+
+        // A tight combined budget clears both stale cache and cold-layer state.
+        let tight_budget = BudgetConfig {
+            max_ram_bytes: Some(300 * MIB),
+            ..budget
+        };
+        let mut tight = plan_inventory(&cfg, &inv, &tight_budget, sys(4096), None, false, 0);
+        assert!(tight.fits_cpu && tight.stream_cold_layers > 0);
+        apply_draft_plan(&cfg, &inv, &cfg, &inv, &tight_budget, &mut tight).unwrap();
+        assert!(!tight.fits_cpu);
+        assert_eq!(tight.stream_cache_bytes, 0);
+        assert_eq!(tight.stream_cold_layers, 0);
+    }
+
+    #[test]
+    fn draft_plan_does_not_grant_stream_cache_to_moe_target() {
+        let mut cfg = mini_cfg();
+        cfg.n_expert = 2;
+        cfg.n_expert_used = 1;
+        let mut inv = mini_inventory(&cfg);
+        inv.moe = Some(MoeInventory {
+            experts_per_layer: 2,
+            used_per_token: 1,
+            expert_instances_total: 8,
+            bytes_per_expert: 4 * MIB,
+        });
+        let budget = BudgetConfig {
+            requested_ctx: 128,
+            prefill_batch: 4,
+            stream_weights: true,
+            max_ram_bytes: Some(450 * MIB),
+            ..Default::default()
+        };
+        let mut plan = plan_inventory(&cfg, &inv, &budget, sys(4096), None, false, 0);
+        assert_eq!(plan.stream_cache_bytes, 0);
+        assert_eq!(plan.stream_cold_layers, 0);
+        apply_draft_plan(&cfg, &inv, &cfg, &inv, &budget, &mut plan).unwrap();
+        assert!(plan.fits_cpu);
+        assert_eq!(plan.stream_cache_bytes, 0);
+        assert_eq!(plan.stream_cold_layers, 0);
     }
 
     #[test]

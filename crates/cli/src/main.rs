@@ -1341,10 +1341,15 @@ fn cmd_run(a: &Args) -> Result<(), String> {
         }
     }
     let mut draft_engine = if let Some(dm) = &draft_model {
-        Some(
+        let mut draft =
             gpu::build_engine(dm, engine_cfg.clone(), None, 0, threads, false)
-                .map_err(|e| format!("draft engine: {e}"))?,
-        )
+                .map_err(|e| format!("draft engine: {e}"))?;
+        if a.stream_weights && a.max_ram_mb.is_some() && model.config().n_expert == 0 {
+            draft
+                .configure_stream_file_cache_budget(0)
+                .map_err(err_string)?;
+        }
+        Some(draft)
     } else {
         None
     };
