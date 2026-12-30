@@ -111,6 +111,7 @@ class CgroupParsingTest(unittest.TestCase):
             self.assertEqual(metrics["swap_current_bytes"], 0)
             self.assertEqual(metrics["storage_read_bytes"], 1048576)
             self.assertEqual(metrics["storage_read_mib"], 1.0)
+            self.assertEqual(metrics["storage_read_gib"], 0.001)
             self.assertEqual(metrics["storage_read_device"], "252:0")
             self.assertEqual(metrics["storage_read_source"], "backing_device:252:0")
             self.assertEqual(metrics["io_stat"]["devices"]["259:1"]["rbytes"], 100)
@@ -254,6 +255,15 @@ class StatsAndParityTest(unittest.TestCase):
         self.assertIn("--stats", base)
         self.assertIn("--temp", base)
 
+        budget = ml.build_run_cmd(
+            rustllm, model, prompt, 16, 4, 2048, stream=True, max_ram_mb=4096,
+        )
+        self.assertIn("--stream-weights", budget)
+        self.assertEqual(budget.count("--max-ram"), 1)
+        idx = budget.index("--max-ram")
+        self.assertEqual(budget[idx + 1], "4096")
+        self.assertEqual(budget[:idx] + budget[idx + 2:], stream)
+
         base_logits = ml.build_logits_cmd(rustllm, model, prompt, 4, 2048, Path("/out/a.bin"), stream=False)
         stream_logits = ml.build_logits_cmd(rustllm, model, prompt, 4, 2048, Path("/out/b.bin"), stream=True)
         self.assertIn("--no-repack", base_logits)
@@ -292,6 +302,51 @@ class StatsAndParityTest(unittest.TestCase):
         self.assertIn("-o", llama)
         self.assertEqual(llama[llama.index("-o") + 1], "json")
         self.assertEqual(llama[llama.index("-ngl") + 1], "0")
+
+    def test_report_exposes_vmhwm_wall_read_gib_and_budget_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = {
+                "status": "passed",
+                "exit_code": 0,
+                "manifest": {
+                    "model": {"path": "/tmp/model.gguf", "bytes": 123},
+                    "kernel": {"kernel_release": "test", "mount": "/sys/fs/cgroup"},
+                },
+                "kernel_probe": {},
+                "cases": [{
+                    "name": "stream-weights-max-ram-4096-run",
+                    "exit_status": 0, "oom_killed": False,
+                    "peak_memory_mib": 3968.9, "peak_at_or_below_limit": True,
+                    "peak_over_configured_max_bytes": 0,
+                    "swap_current_bytes": 0,
+                    "storage_read_mib": 63663.957, "storage_read_gib": 62.172,
+                    "storage_read_device": "259:0",
+                    "storage_read_source": "single_device_fallback",
+                    "duration_s": 161.43,
+                    "run_stats": {
+                        "vm_hwm_mib": 590.3, "prefill_tok_s": 2.0,
+                        "ttft_ms": 10299.0, "decode_tok_s": 0.1, "generated": 16,
+                    },
+                }],
+                "parity": {
+                    "text": {"exact_match": True, "baseline_bytes": 17, "stream_bytes": 17},
+                    "text_budget": {"exact_match": True, "baseline_bytes": 17, "stream_bytes": 17},
+                    "logits": {"passed": True, "cosine": 1.0, "max_abs": 0.0,
+                               "baseline_top": 220, "stream_top": 220},
+                    "generated": {"baseline": 16, "stream": 16, "budget": 16, "requested": 16},
+                },
+                "llama_bench": {"skipped": True},
+                "warnings": [], "errors": [],
+            }
+            out = Path(tmp)
+            ml.write_report(out, summary)
+            report = (out / "report.md").read_text(encoding="utf-8")
+            self.assertIn("VmHWM MiB", report)
+            self.assertIn("Read GiB", report)
+            self.assertIn("Wall s", report)
+            self.assertIn("62.172", report)
+            self.assertIn("--max-ram 4096", report)
+            self.assertIn("budget `16`", report)
 
     def test_validate_run_stats_enforces_prompt_and_generated_counts(self):
         stats = {

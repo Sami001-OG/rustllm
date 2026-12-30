@@ -40,6 +40,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 MEMORY_LIMIT_BYTES = 4 * 1024 ** 3
+BUDGET_MAX_RAM_MB = 4096
 LOGIT_COSINE_MIN = 0.99
 DEFAULT_TIMEOUT = 1800
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
@@ -285,6 +286,7 @@ def read_cgroup_metrics(
         "storage_read_bytes": selected["storage_read_bytes"],
         "storage_write_bytes": selected["storage_write_bytes"],
         "storage_read_mib": round(selected["storage_read_bytes"] / (1024.0 * 1024.0), 3),
+        "storage_read_gib": round(selected["storage_read_bytes"] / (1024.0 ** 3), 3),
         "storage_read_device": selected["storage_read_device"],
         "storage_read_source": selected["storage_read_source"],
         "storage_read_backing_devices": selected["storage_read_backing_devices"],
@@ -860,13 +862,15 @@ def verify_kernel_enforcement(manager: CgroupManager, probe_dir: Path) -> dict:
 
 def build_run_cmd(
     rustllm: Path, model: Path, prompt_file: Path, decode_tokens: int,
-    threads: int, ctx_size: int, *, stream: bool,
+    threads: int, ctx_size: int, *, stream: bool, max_ram_mb: int | None = None,
 ) -> list[str]:
     cmd = [
         str(rustllm), "run", "-m", str(model), "--prompt-file", str(prompt_file),
         "-n", str(decode_tokens), "-t", str(threads), "-c", str(ctx_size),
         "--kv-cache", "f16", "--temp", "0", "--stats",
     ]
+    if max_ram_mb is not None:
+        cmd.extend(["--max-ram", str(max_ram_mb)])
     cmd.append("--stream-weights" if stream else "--no-repack")
     return cmd
 
@@ -1029,24 +1033,27 @@ def write_report(out: Path, summary: dict) -> None:
         "",
         "## Runs",
         "",
-        "| Run | Exit | OOM | Peak MiB | Cap MiB | Peak<=cap | Over cap B | Swap B | Read MiB | Read device | Read source | Duration s | Prefill tok/s | TTFT ms | Decode tok/s | Generated |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|",
+        "| Run | Exit | OOM | VmHWM MiB | Peak MiB | Cap MiB | Peak<=cap | Over cap B | Swap B | Read MiB | Read GiB | Read device | Read source | Wall s | Prefill tok/s | TTFT ms | Decode tok/s | Generated |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|",
     ]
     cap_mib = MEMORY_LIMIT_BYTES / (1024.0 * 1024.0)
     for case in summary.get("cases", []):
         stats = case.get("run_stats") or {}
+        vm_hwm = stats.get("vm_hwm_mib")
+        vm_hwm_text = "n/a" if vm_hwm is None else vm_hwm
         lines.append(
             f"| {case.get('name')} | {case.get('exit_status')} | {case.get('oom_killed')} "
-            f"| {case.get('peak_memory_mib')} | {cap_mib:.1f} "
+            f"| {vm_hwm_text} | {case.get('peak_memory_mib')} | {cap_mib:.1f} "
             f"| {case.get('peak_at_or_below_limit')} | {case.get('peak_over_configured_max_bytes')} "
             f"| {case.get('swap_current_bytes')} | {case.get('storage_read_mib')} "
-            f"| {case.get('storage_read_device')} | {case.get('storage_read_source')} "
-            f"| {case.get('duration_s')} | {stats.get('prefill_tok_s', 'n/a')} "
-            f"| {stats.get('ttft_ms', 'n/a')} | {stats.get('decode_tok_s', 'n/a')} "
-            f"| {stats.get('generated', 'n/a')} |"
+            f"| {case.get('storage_read_gib')} | {case.get('storage_read_device')} "
+            f"| {case.get('storage_read_source')} | {case.get('duration_s')} "
+            f"| {stats.get('prefill_tok_s', 'n/a')} | {stats.get('ttft_ms', 'n/a')} "
+            f"| {stats.get('decode_tok_s', 'n/a')} | {stats.get('generated', 'n/a')} |"
         )
     parity = summary.get("parity", {})
     text_parity = parity.get("text") or {}
+    text_budget = parity.get("text_budget") or {}
     logits_parity = parity.get("logits") or {}
     lines.extend([
         "",
@@ -1054,12 +1061,16 @@ def write_report(out: Path, summary: dict) -> None:
         "",
         f"- Greedy text exact match: **{text_parity.get('exact_match')}** "
         f"(baseline {text_parity.get('baseline_bytes')} B, stream {text_parity.get('stream_bytes')} B)",
+        f"- Greedy text exact match (baseline vs --stream-weights --max-ram {BUDGET_MAX_RAM_MB}): "
+        f"**{text_budget.get('exact_match')}** "
+        f"(baseline {text_budget.get('baseline_bytes')} B, budget {text_budget.get('stream_bytes')} B)",
         f"- Logits: cosine **{logits_parity.get('cosine')}**, max_abs "
         f"**{logits_parity.get('max_abs')}**, top token "
         f"{logits_parity.get('baseline_top')} vs {logits_parity.get('stream_top')}, "
         f"passed **{logits_parity.get('passed')}**",
         f"- Generated counts: baseline `{parity.get('generated', {}).get('baseline')}`, "
-        f"stream `{parity.get('generated', {}).get('stream')}`, requested "
+        f"stream `{parity.get('generated', {}).get('stream')}`, "
+        f"budget `{parity.get('generated', {}).get('budget')}`, requested "
         f"`{parity.get('generated', {}).get('requested')}`",
         "",
         "## llama.cpp CPU (same 4 GiB cap, cold file)",
@@ -1073,7 +1084,7 @@ def write_report(out: Path, summary: dict) -> None:
             f"- Exit {llama.get('exit_status')}, OOM {llama.get('oom_killed')}, "
             f"peak {llama.get('peak_memory_mib')} MiB (strict Peak<=cap "
             f"{llama.get('peak_at_or_below_limit')}, over {llama.get('peak_over_configured_max_bytes')} B), "
-            f"storage read {llama.get('storage_read_mib')} MiB "
+            f"storage read {llama.get('storage_read_mib')} MiB / {llama.get('storage_read_gib')} GiB "
             f"({llama.get('storage_read_device')} / {llama.get('storage_read_source')})"
         )
         tests = (llama.get("parsed") or {}).get("tests") or []
@@ -1140,6 +1151,7 @@ def run_benchmark(args) -> int:
             "decode_tokens": args.decode_tokens,
             "ctx_size": args.ctx_size,
             "prompt_tokens_for_llama_bench": args.prompt_tokens,
+            "budget_run_max_ram_mb": BUDGET_MAX_RAM_MB,
             "timeout_s": args.timeout,
         },
         "memory_limit_bytes": MEMORY_LIMIT_BYTES,
@@ -1189,8 +1201,9 @@ def run_benchmark(args) -> int:
                 f"<== {name}: rc={result['exit_status']} peak={result['peak_memory_mib']} MiB "
                 f"(<=cap={result['peak_at_or_below_limit']}, over={result['peak_over_configured_max_bytes']} B) "
                 f"oom_killed={result['oom_killed']} swap={result['swap_current_bytes']} B "
-                f"read={result['storage_read_mib']} MiB [{result['storage_read_device']} "
-                f"{result['storage_read_source']}] duration={result['duration_s']} s",
+                f"read={result['storage_read_mib']} MiB ({result['storage_read_gib']} GiB) "
+                f"[{result['storage_read_device']} "
+                f"{result['storage_read_source']}] wall={result['duration_s']} s",
                 file=sys.stderr, flush=True,
             )
             return result
@@ -1231,6 +1244,14 @@ def run_benchmark(args) -> int:
             build_run_cmd(
                 rustllm, model, prompt_file, args.decode_tokens,
                 args.threads, args.ctx_size, stream=True,
+            ),
+        ))
+        budget_run = store(execute(
+            f"stream-weights-max-ram-{BUDGET_MAX_RAM_MB}-run",
+            build_run_cmd(
+                rustllm, model, prompt_file, args.decode_tokens,
+                args.threads, args.ctx_size, stream=True,
+                max_ram_mb=BUDGET_MAX_RAM_MB,
             ),
         ))
         bench_case = store(execute(
@@ -1281,7 +1302,7 @@ def run_benchmark(args) -> int:
             ),
         ))
 
-        for case in (baseline, stream_run):
+        for case in (baseline, stream_run, budget_run):
             if case.get("ok"):
                 try:
                     stats = parse_rustllm_run_stats(case.get("stderr", ""))
@@ -1300,18 +1321,29 @@ def run_benchmark(args) -> int:
 
         base_stats = baseline.get("run_stats") or {}
         stream_stats = stream_run.get("run_stats") or {}
+        budget_stats = budget_run.get("run_stats") or {}
+        generated_counts = [
+            base_stats.get("generated"),
+            stream_stats.get("generated"),
+            budget_stats.get("generated"),
+        ]
         parity["generated"] = {
-            "baseline": base_stats.get("generated"),
-            "stream": stream_stats.get("generated"),
+            "baseline": generated_counts[0],
+            "stream": generated_counts[1],
+            "budget": generated_counts[2],
             "requested": args.decode_tokens,
             "match": (
-                base_stats.get("generated") is not None
-                and base_stats.get("generated") == stream_stats.get("generated")
-                == args.decode_tokens
+                all(count is not None for count in generated_counts)
+                and len(set(generated_counts)) == 1
+                and generated_counts[0] == args.decode_tokens
             ),
         }
         if baseline.get("ok") and stream_run.get("ok"):
             parity["text"] = compare_text(baseline.get("stdout", ""), stream_run.get("stdout", ""))
+        if baseline.get("ok") and budget_run.get("ok"):
+            parity["text_budget"] = compare_text(
+                baseline.get("stdout", ""), budget_run.get("stdout", ""),
+            )
         if baseline_logits.get("ok") and stream_logits.get("ok"):
             if baseline_logits_path.is_file() and stream_logits_path.is_file():
                 try:
@@ -1344,7 +1376,10 @@ def run_benchmark(args) -> int:
                 llama_case["parsed"] = None
             save_json(out / f"{llama_case['name']}.json", llama_case)
 
-        required_cases = [baseline, stream_run, bench_case, baseline_logits, stream_logits]
+        required_cases = [
+            baseline, stream_run, budget_run, bench_case,
+            baseline_logits, stream_logits,
+        ]
         enforcement_ok = all(
             c.get("swap_current_bytes") == 0
             and c.get("enforcement", {}).get("memory_max_bytes") == MEMORY_LIMIT_BYTES
@@ -1373,6 +1408,7 @@ def run_benchmark(args) -> int:
             )
         parity_ok = bool(
             parity["text"] and parity["text"].get("exact_match")
+            and parity.get("text_budget") and parity["text_budget"].get("exact_match")
             and parity["logits"] and parity["logits"].get("passed")
             and parity["generated"].get("match")
         )
