@@ -459,7 +459,11 @@ class StatsAndParityTest(unittest.TestCase):
         # Qwen default commands are unchanged (no cache override); OLMoE profile
         # explicitly disables the heap MoE cache for baseline and stream runs/logits.
         self.assertIsNone(ml.PROFILES["qwen"].get("moe_cache_mb"))
+        self.assertEqual(ml.PROFILES["qwen"]["budget_max_ram_mb"], 4096)
+        self.assertIs(ml.PROFILES["qwen"]["include_max_ram_run"], True)
         self.assertEqual(ml.PROFILES["olmoe"].get("moe_cache_mb"), 0)
+        self.assertEqual(ml.PROFILES["olmoe"]["budget_max_ram_mb"], 2048)
+        self.assertIs(ml.PROFILES["olmoe"]["include_max_ram_run"], True)
         self.assertNotIn("--moe-cache-mb", base)
         self.assertNotIn("--moe-cache-mb", base_logits)
         olmoe_base = ml.build_run_cmd(
@@ -468,9 +472,21 @@ class StatsAndParityTest(unittest.TestCase):
         olmoe_stream = ml.build_run_cmd(
             rustllm, model, prompt, 8, 4, 256, stream=True, moe_cache_mb=0,
         )
-        for cmd in (olmoe_base, olmoe_stream):
+        olmoe_budget = ml.build_run_cmd(
+            rustllm, model, prompt, 8, 4, 256, stream=True,
+            max_ram_mb=ml.PROFILES["olmoe"]["budget_max_ram_mb"], moe_cache_mb=0,
+        )
+        for cmd in (olmoe_base, olmoe_stream, olmoe_budget):
             self.assertEqual(cmd.count("--moe-cache-mb"), 1)
             self.assertEqual(cmd[cmd.index("--moe-cache-mb") + 1], "0")
+        self.assertIn("--stream-weights", olmoe_budget)
+        self.assertEqual(olmoe_budget.count("--max-ram"), 1)
+        budget_idx = olmoe_budget.index("--max-ram")
+        self.assertEqual(olmoe_budget[budget_idx + 1], "2048")
+        self.assertEqual(
+            olmoe_budget[:budget_idx] + olmoe_budget[budget_idx + 2:],
+            olmoe_stream,
+        )
         olmoe_base_logits = ml.build_logits_cmd(
             rustllm, model, prompt, 4, 256, Path("/out/c.bin"), stream=False,
             token_ids=[510, 5347, 273, 6181, 310], moe_cache_mb=0,
@@ -632,7 +648,7 @@ class StatsAndParityTest(unittest.TestCase):
             self.assertIn("budget `16`", report)
             self.assertIn("595.77 (bench peak_rss_mb surrogate)", report)
 
-    def test_report_describes_olmoe_2gib_gate_without_budget_run(self):
+    def test_report_describes_olmoe_2gib_gate_with_budget_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             limit = 2 * 1024 ** 3
             summary = {
@@ -644,7 +660,7 @@ class StatsAndParityTest(unittest.TestCase):
                     "memory_high_bytes": limit - 128 * 1024 ** 2,
                     "model": {"path": "/tmp/olmoe.gguf", "bytes": 4213512672},
                     "kernel": {"kernel_release": "test", "mount": "/sys/fs/cgroup"},
-                    "workload": {"budget_run_max_ram_mb": None},
+                    "workload": {"budget_run_max_ram_mb": 2048},
                 },
                 "kernel_probe": {},
                 "cases": [{
@@ -660,13 +676,46 @@ class StatsAndParityTest(unittest.TestCase):
                     "run_stats": {
                         "vm_hwm_mib": 700.0, "prefill_tok_s": 2.0,
                         "ttft_ms": 2500.0, "decode_tok_s": 1.5, "generated": 8,
+                        "moe_cache_capacity": 0, "moe_cache_bytes_mib": 0.0,
+                    },
+                }, {
+                    "name": "baseline-run-no-repack",
+                    "exit_status": 0, "oom_killed": False,
+                    "peak_memory_mib": 2048.0, "peak_at_or_below_limit": True,
+                    "peak_over_configured_max_bytes": 0,
+                    "swap_current_bytes": 0,
+                    "storage_read_mib": 100.0, "storage_read_gib": 0.1,
+                    "storage_read_device": "259:0",
+                    "storage_read_source": "backing_device:259:0",
+                    "duration_s": 10.0,
+                    "run_stats": {
+                        "vm_hwm_mib": 1871.2, "prefill_tok_s": 1.0,
+                        "ttft_ms": 4800.0, "decode_tok_s": 2.3, "generated": 8,
+                        "moe_cache_capacity": 0, "moe_cache_bytes_mib": 0.0,
+                    },
+                }, {
+                    "name": "stream-weights-max-ram-2048-run",
+                    "exit_status": 0, "oom": False, "oom_killed": False,
+                    "peak_memory_mib": 1920.5, "peak_at_or_below_limit": True,
+                    "peak_over_configured_max_bytes": 0,
+                    "swap_current_bytes": 0,
+                    "cold_eviction": [{"resident_pages": 0}],
+                    "storage_read_mib": 2100.25, "storage_read_gib": 2.051,
+                    "storage_read_device": "259:0",
+                    "storage_read_source": "backing_device:259:0",
+                    "duration_s": 6.75,
+                    "run_stats": {
+                        "vm_hwm_mib": 143.0, "prefill_tok_s": 1.2,
+                        "ttft_ms": 4100.0, "decode_tok_s": 2.5, "generated": 8,
+                        "moe_cache_capacity": 0, "moe_cache_bytes_mib": 0.0,
                     },
                 }],
                 "parity": {
                     "text": {"exact_match": True, "baseline_bytes": 17, "stream_bytes": 17},
+                    "text_budget": {"exact_match": True, "baseline_bytes": 17, "stream_bytes": 17},
                     "logits": {"passed": True, "cosine": 1.0, "max_abs": 0.0,
                                "baseline_top": 7785, "stream_top": 7785},
-                    "generated": {"baseline": 8, "stream": 8, "budget": None, "requested": 8},
+                    "generated": {"baseline": 8, "stream": 8, "budget": 8, "requested": 8},
                 },
                 "llama_bench": {"skipped": True},
                 "warnings": [], "errors": [],
@@ -677,9 +726,23 @@ class StatsAndParityTest(unittest.TestCase):
             self.assertIn("# 2 GiB cgroup v2 memory benchmark (OLMoE-1B-7B gate)", report)
             self.assertIn(f"`memory.max={limit}` bytes (2 GiB)", report)
             self.assertIn("`memory.high=1920 MiB`", report)
-            self.assertIn("omitted for this profile", report)
-            self.assertIn("baseline `8`, stream `8`", report)
-            self.assertNotIn("--max-ram 2048", report)
+            self.assertNotIn("omitted for this profile", report)
+            self.assertIn("baseline `8`, stream `8`, budget `8`", report)
+            self.assertIn("--stream-weights --max-ram 2048", report)
+            self.assertIn("stream-weights-max-ram-2048-run", report)
+            self.assertIn(
+                "Budget run cgroup parity: exit `0`, OOM event `False`, OOM kill `False`, "
+                "peak `1920.5` MiB (Peak<=cap `True`, over `0` B), swap `0` B, "
+                "cold resident pages `0`, read `2100.25` MiB / `2.051` GiB "
+                "(259:0 / backing_device:259:0), wall `6.75` s",
+                report,
+            )
+            self.assertIn(
+                "Zero MoE heap cache: baseline `capacity 0 experts (0.0 MiB)`, "
+                "stream `capacity 0 experts (0.0 MiB)`, "
+                "budget `capacity 0 experts (0.0 MiB)`",
+                report,
+            )
 
     def test_olmoe_profile_cli_defaults_and_overrides(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1099,7 +1162,10 @@ class LlamaRunFlowTest(unittest.TestCase):
             def fake_run(manager, name, cmd, *, timeout, cold_files=(), backing_devices=(), **kwargs):
                 calls.append((name, list(cmd)))
                 result = self._result(name, list(cmd))
-                if name in ("baseline-run-no-repack", "stream-weights-run"):
+                if name in (
+                    "baseline-run-no-repack", "stream-weights-run",
+                    "stream-weights-max-ram-2048-run",
+                ):
                     result["stdout"] = self.BASELINE_TEXT
                     result["stderr"] = run_stderr
                     if name == "baseline-run-no-repack" and scenario == "baseline_aux_fail":
@@ -1107,6 +1173,48 @@ class LlamaRunFlowTest(unittest.TestCase):
                             "capacity 0 experts (0.0 MiB)",
                             "capacity 16 experts (2.0 MiB)",
                         )
+                    if name == "stream-weights-max-ram-2048-run":
+                        if scenario == "budget_bad_cache":
+                            result["stderr"] = run_stderr.replace(
+                                "capacity 0 experts (0.0 MiB)",
+                                "capacity 16 experts (2.0 MiB)",
+                            )
+                        elif scenario == "budget_text_mismatch":
+                            result["stdout"] = "London.\n"
+                        elif scenario == "budget_count_mismatch":
+                            result["stderr"] = run_stderr.replace(
+                                "decode 7 tok in 7.0 ms (1.0 tok/s) | generated 8",
+                                "decode 6 tok in 7.0 ms (1.0 tok/s) | generated 7",
+                            )
+                        elif scenario == "budget_oom":
+                            result.update({
+                                "exit_status": -9, "exit_code": -9, "signal": 9,
+                                "oom": True, "oom_killed": True, "oom_kill": 1,
+                                "stdout": "", "stderr": "killed",
+                            })
+                        elif scenario == "budget_swap":
+                            result.update({
+                                "swap_current_bytes": 4096,
+                                "exit_status": 1, "exit_code": 1,
+                            })
+                        elif scenario == "budget_cold":
+                            result["cold_eviction"] = [{"resident_pages": 1}]
+                        elif scenario == "budget_read_zero":
+                            result.update({
+                                "storage_read_bytes": 0,
+                                "storage_read_mib": 0.0, "storage_read_gib": 0.0,
+                            })
+                        elif scenario == "budget_peak_over":
+                            over_peak = self.LIMIT + 1024 * 1024
+                            result.update({
+                                "peak_memory_bytes": over_peak,
+                                "peak_memory_mib": round(over_peak / (1024.0 * 1024.0), 3),
+                                "peak_at_or_below_limit": False,
+                                "peak_over_configured_max_bytes": 1024 * 1024,
+                                "peak_minus_configured_max_bytes": 1024 * 1024,
+                            })
+                        elif scenario == "budget_wall_zero":
+                            result["duration_s"] = 0.0
                 elif name == "stream-weights-bench":
                     result["stdout"] = json.dumps(bench_json) + "\n"
                 elif "logits" in name:
@@ -1193,6 +1301,51 @@ class LlamaRunFlowTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(summary["status"], "passed")
         self.assertEqual(summary["errors"], [])
+        self.assertEqual(
+            [name for name, _ in calls],
+            [
+                "baseline-run-no-repack",
+                "stream-weights-run",
+                "stream-weights-max-ram-2048-run",
+                "stream-weights-bench",
+                "baseline-logits-no-repack",
+                "stream-weights-logits",
+                "llama-run-cpu",
+            ],
+        )
+        self.assertEqual(summary["manifest"]["workload"]["budget_run_max_ram_mb"], 2048)
+        self.assertEqual(summary["parity"]["generated"]["budget"], 8)
+        self.assertTrue(summary["parity"]["generated"]["match"])
+        self.assertTrue(summary["parity"]["text_budget"]["exact_match"])
+        budget_case = next(
+            c for c in summary["cases"]
+            if c["name"] == "stream-weights-max-ram-2048-run"
+        )
+        self.assertTrue(budget_case["required"])
+        self.assertTrue(budget_case["ok"])
+        self.assertFalse(budget_case["oom_killed"])
+        self.assertEqual(budget_case["swap_current_bytes"], 0)
+        self.assertEqual(budget_case["peak_over_configured_max_bytes"], 0)
+        self.assertEqual(budget_case["cold_eviction"][0]["resident_pages"], 0)
+        self.assertGreater(budget_case["storage_read_bytes"], 0)
+        self.assertGreater(budget_case["duration_s"], 0)
+        self.assertEqual(budget_case["run_stats"]["moe_cache_capacity"], 0)
+        self.assertEqual(budget_case["run_stats"]["moe_cache_bytes_mib"], 0.0)
+        budget_call = next(
+            cmd for name, cmd in calls if name == "stream-weights-max-ram-2048-run"
+        )
+        expected_budget = ml.build_run_cmd(
+            Path(summary["manifest"]["tools"]["rustllm"]), model.resolve(),
+            Path(summary["manifest"]["prompts"]["prompt"]),
+            8, 4, 256, stream=True, max_ram_mb=2048, moe_cache_mb=0,
+        )
+        self.assertEqual(budget_call, expected_budget)
+        self.assertIn("--stream-weights", budget_call)
+        self.assertEqual(budget_call[budget_call.index("--max-ram") + 1], "2048")
+        self.assertEqual(budget_call[budget_call.index("--moe-cache-mb") + 1], "0")
+        self.assertIn("--stream-weights --max-ram 2048", report)
+        self.assertIn("baseline `8`, stream `8`, budget `8`", report)
+        self.assertIn("Budget run cgroup parity", report)
         case = summary["llama_run"]
         self.assertEqual(case["status"], "passed")
         self.assertFalse(case["required"])
@@ -1277,6 +1430,42 @@ class LlamaRunFlowTest(unittest.TestCase):
         self.assertTrue(case["validation_passed"])
         self.assertTrue(case["text_parity"]["exact_match"])
         self.assertFalse(any("llama-run-cpu" in e for e in summary["errors"]))
+
+
+    def test_olmoe_budget_run_gate_failures_are_enforced(self):
+        scenarios = {
+            "budget_bad_cache": "moe_cache_capacity",
+            "budget_text_mismatch": "parity",
+            "budget_count_mismatch": "stats mismatch",
+            "budget_oom": "OOM",
+            "budget_swap": "swap",
+            "budget_cold": "cold-eviction",
+            "budget_read_zero": "cold-eviction",
+            "budget_peak_over": "memory.peak",
+            "budget_wall_zero": "cold-eviction",
+        }
+        for scenario, expected_error in scenarios.items():
+            with self.subTest(scenario=scenario):
+                rc, summary, calls, llama_run, model, report, case_file_exists = \
+                    self._run_scenario(scenario)
+                self.assertEqual(rc, 1)
+                self.assertEqual(summary["status"], "failed")
+                self.assertTrue(
+                    any(
+                        expected_error in msg
+                        for msg in summary["errors"] + summary["warnings"]
+                    ),
+                    (summary["errors"], summary["warnings"]),
+                )
+                if scenario == "budget_text_mismatch":
+                    self.assertFalse(summary["parity"]["text_budget"]["exact_match"])
+                if scenario == "budget_count_mismatch":
+                    self.assertFalse(summary["parity"]["generated"]["match"])
+                    budget_case = next(
+                        c for c in summary["cases"]
+                        if c["name"] == "stream-weights-max-ram-2048-run"
+                    )
+                    self.assertFalse(budget_case["ok"])
 
 
 class CliSupportTest(unittest.TestCase):

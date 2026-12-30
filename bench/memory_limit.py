@@ -7,7 +7,12 @@ in its own freshly created cgroup v2 with a hard 4 GiB `memory.max`,
 `memory.high` 128 MiB below it, and `memory.swap.max=0`.  `--profile olmoe`
 applies the same enforcement with a hard 2 GiB cap and defaults to the
 verified 5-token prompt / 8 decode tokens / context 256 / 4 threads workload.
-The model file is explicitly evicted with POSIX_FADV_DONTNEED and verified
+Both profiles include a fourth cold capped CLI run with
+`--stream-weights --max-ram <budget>` (4096 MiB for Qwen, 2048 MiB for
+OLMoE) alongside the baseline, streaming, bench, logits and optional
+llama.cpp runs; OLMoE additionally requires its zero-heap-cache invariant on
+all three CLI runs.  The model file is explicitly evicted with
+POSIX_FADV_DONTNEED and verified
 non-resident via mincore immediately before each run, so peak memory, OOM
 events, swap and block-device read bytes are unambiguous.  The kernel's
 file-cache and OOM enforcement are probed in small fresh cgroups before any
@@ -78,12 +83,12 @@ PROFILES = {
     "olmoe": {
         "label": "OLMoE-1B-7B gate",
         "memory_limit_bytes": 2 * 1024 ** 3,
-        "budget_max_ram_mb": None,
+        "budget_max_ram_mb": 2048,
         "default_prompt_tokens": 5,
         "default_decode_tokens": 8,
         "default_ctx_size": 256,
         "default_threads": 4,
-        "include_max_ram_run": False,
+        "include_max_ram_run": True,
         "expected_prompt_ids": (510, 5347, 273, 6181, 310),
         "moe_cache_mb": 0,
     },
@@ -1511,6 +1516,41 @@ def write_report(out: Path, summary: dict) -> None:
             f"stream `{parity.get('generated', {}).get('stream')}`, requested "
             f"`{parity.get('generated', {}).get('requested')}`"
         )
+    if profile_name == "olmoe" and budget_max_ram_mb is not None:
+        by_name = {c.get("name"): c for c in summary.get("cases", [])}
+        budget_case = by_name.get(f"stream-weights-max-ram-{budget_max_ram_mb}-run")
+        if budget_case is not None:
+            cold = budget_case.get("cold_eviction") or [{}]
+            cold_pages = cold[0].get("resident_pages", "n/a")
+            parity_lines.append(
+                f"- Budget run cgroup parity: exit `{budget_case.get('exit_status')}`, "
+                f"OOM event `{budget_case.get('oom')}`, "
+                f"OOM kill `{budget_case.get('oom_killed')}`, "
+                f"peak `{budget_case.get('peak_memory_mib')}` MiB "
+                f"(Peak<=cap `{budget_case.get('peak_at_or_below_limit')}`, "
+                f"over `{budget_case.get('peak_over_configured_max_bytes')}` B), "
+                f"swap `{budget_case.get('swap_current_bytes')}` B, "
+                f"cold resident pages `{cold_pages}`, "
+                f"read `{budget_case.get('storage_read_mib')}` MiB / "
+                f"`{budget_case.get('storage_read_gib')}` GiB "
+                f"({budget_case.get('storage_read_device')} / "
+                f"{budget_case.get('storage_read_source')}), "
+                f"wall `{budget_case.get('duration_s')}` s"
+            )
+            cache_parts = []
+            for label, case_name in (
+                ("baseline", "baseline-run-no-repack"),
+                ("stream", "stream-weights-run"),
+                ("budget", f"stream-weights-max-ram-{budget_max_ram_mb}-run"),
+            ):
+                stats = (by_name.get(case_name) or {}).get("run_stats") or {}
+                cache_parts.append(
+                    f"{label} `capacity {stats.get('moe_cache_capacity', 'n/a')} experts "
+                    f"({stats.get('moe_cache_bytes_mib', 'n/a')} MiB)`"
+                )
+            parity_lines.append(
+                "- Zero MoE heap cache: " + ", ".join(cache_parts)
+            )
     lines.extend(parity_lines + [
         "",
         f"## llama.cpp CPU matched real prompt (same {cap_gib:g} GiB cap, cold file)",
@@ -1739,6 +1779,8 @@ def run_benchmark(args) -> int:
             if case.get("required"):
                 if case.get("oom_killed"):
                     errors.append(f"{case['name']}: required run OOM-killed")
+                if case.get("oom"):
+                    errors.append(f"{case['name']}: required run recorded OOM event")
                 if case.get("swap_current_bytes", 0) != 0:
                     errors.append(
                         f"{case['name']}: required run used nonzero swap "
@@ -1993,6 +2035,12 @@ def run_benchmark(args) -> int:
         ] + ([budget_run] if budget_run is not None else [])
         enforcement_ok = all(
             c.get("swap_current_bytes") == 0
+            and c.get("oom") is False
+            and c.get("oom_killed") is False
+            and isinstance(c.get("duration_s"), (int, float))
+            and not isinstance(c.get("duration_s"), bool)
+            and math.isfinite(c.get("duration_s", -1))
+            and c.get("duration_s") > 0
             and c.get("enforcement", {}).get("memory_max_bytes") == limit_bytes
             and c.get("enforcement", {}).get("memory_high_bytes") == expected_high_bytes
             and c.get("enforcement", {}).get("memory_swap_max_bytes") == 0

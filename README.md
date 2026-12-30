@@ -1070,6 +1070,15 @@ decoded **2.4 tok/s** versus 1.728 tok/s. Its prefill/TTFT was slower
 cache, and llama.cpp process VmHWM was not captured. This is one cold run on
 one shared host, not a universal throughput claim.
 
+`bench/memory_limit.py --profile olmoe` also runs a fourth cold capped CLI
+comparison with `--stream-weights --max-ram 2048 --moe-cache-mb 0` alongside
+the no-repack baseline, unbudgeted stream, bench, logits and matched llama.cpp
+helper. The gate requires exact greedy text and generated-count parity, zero
+MoE heap cache on all three CLI runs, and the same per-run cgroup checks
+(strict `memory.peak <= 2 GiB`, zero swap, no OOM, zero cold resident pages,
+positive storage read and positive wall time). Qwen's 4 GiB profile and its
+`--max-ram 4096` behavior are unchanged.
+
 The `memory-limit` workflow job now uses a matched real-prompt CPU llama.cpp
 case in place of synthetic `llama-bench`: it builds pinned llama.cpp shared
 libraries and the [`tools/llama_run.cpp`](tools/llama_run.cpp) helper with
