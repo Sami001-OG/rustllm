@@ -124,6 +124,11 @@ impl TensorInfo {
 /// An mmap-backed GGUF v3 file with parsed metadata and zero-copy tensor views.
 pub struct GgufFile {
     mmap: Mmap,
+    /// Retained read-only FD for Stream-mode `posix_fadvise` range eviction.
+    /// `memmap2::Mmap` keeps the mapping alive independently of the FD, but
+    /// fadvise needs a live descriptor, so Stream loads keep the original File.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    file: Option<File>,
     version: u32,
     kvs: HashMap<String, RawKv>,
     tensors: Vec<TensorInfo>,
@@ -132,6 +137,7 @@ pub struct GgufFile {
     data_offset: usize,
     cacheline_aligned: bool,
     policy: AlignmentPolicy,
+    page_size: usize,
 }
 
 struct Reader<'a> {
@@ -268,6 +274,26 @@ fn align_up(value: usize, alignment: usize) -> Option<usize> {
     value.checked_add(alignment - 1).map(|v| v & !(alignment - 1))
 }
 
+#[inline]
+fn align_down(value: usize, alignment: usize) -> usize {
+    debug_assert!(alignment.is_power_of_two());
+    value & !(alignment - 1)
+}
+
+/// OS page size for aligned `madvise` ranges (queried once per mapping).
+#[inline]
+fn os_page_size() -> usize {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and takes no pointers.
+        let v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if v > 0 && (v as usize).is_power_of_two() {
+            return v as usize;
+        }
+    }
+    4096
+}
+
 fn is_integer_type(ty: ValueType) -> bool {
     matches!(
         ty,
@@ -313,6 +339,22 @@ impl GgufFile {
         // is owned by `GgufFile`, so it outlives all tensor views.
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         Self::from_mmap(mmap, policy)
+    }
+
+    /// Like [`GgufFile::open`] but keeps the read-only file descriptor alive
+    /// alongside the mapping so Stream mode can issue range-targeted
+    /// `posix_fadvise(POSIX_FADV_DONTNEED)` calls.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn open_stream(
+        path: impl AsRef<Path>,
+        policy: AlignmentPolicy,
+    ) -> Result<Self, GgufError> {
+        let file = File::open(path.as_ref())?;
+        // SAFETY: same read-only mmap contract as `open`.
+        let mmap = unsafe { MmapOptions::new().map(&file)? };
+        let mut gguf = Self::from_mmap(mmap, policy)?;
+        gguf.file = Some(file);
+        Ok(gguf)
     }
 
     pub fn from_mmap(mmap: Mmap, policy: AlignmentPolicy) -> Result<Self, GgufError> {
@@ -541,6 +583,8 @@ impl GgufFile {
         let cacheline_aligned = all_offsets_64;
         Ok(Self {
             mmap,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            file: None,
             version,
             kvs,
             tensors,
@@ -549,6 +593,7 @@ impl GgufFile {
             data_offset,
             cacheline_aligned,
             policy,
+            page_size: os_page_size(),
         })
     }
 
@@ -589,6 +634,25 @@ impl GgufFile {
         self.mmap.as_ptr() as usize
     }
 
+    /// Largest full-page subrange `(mapping_offset, length)` contained inside
+    /// `[offset, offset + len)`; partial edge pages are excluded so adjacent
+    /// tensor or metadata bytes are never touched.
+    pub(crate) fn full_page_subrange(&self, offset: usize, len: usize) -> Option<(usize, usize)> {
+        let page = self.page_size;
+        let end = offset.checked_add(len)?;
+        if end > self.mmap.len() {
+            return None;
+        }
+        let base = self.base_addr();
+        let map_end = base.checked_add(self.mmap.len())?;
+        let aligned_start = align_up(base.checked_add(offset)?, page)?;
+        let aligned_end = align_down(base.checked_add(end)?, page);
+        if aligned_end <= aligned_start || aligned_start < base || aligned_end > map_end {
+            return None;
+        }
+        Some((aligned_start - base, aligned_end - aligned_start))
+    }
+
     pub fn tensor_infos(&self) -> &[TensorInfo] {
         &self.tensors
     }
@@ -607,6 +671,97 @@ impl GgufFile {
 
     pub fn tensors(&self) -> impl Iterator<Item = TensorView<'_>> + '_ {
         self.tensors.iter().map(move |info| TensorView { file: self, info })
+    }
+
+    /// Drop resident mapping pages for a pre-aligned, validated range using
+    /// `MADV_DONTNEED` (Linux/Android). Only mapping residency is dropped; the
+    /// kernel file page cache is not evicted, and any read refaults identical
+    /// bytes from the read-only file mapping. No allocation; failures leave
+    /// pages resident rather than failing inference.
+    #[inline]
+    pub(crate) fn advise_discard_aligned(&self, offset: usize, len: usize) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if len == 0 {
+                return;
+            }
+            let page = self.page_size;
+            let Some(end) = offset.checked_add(len) else {
+                return;
+            };
+            if end > self.mmap.len()
+                || !offset.is_multiple_of(page)
+                || !len.is_multiple_of(page)
+            {
+                return;
+            }
+            let Some(addr) = self.base_addr().checked_add(offset) else {
+                return;
+            };
+            if !addr.is_multiple_of(page) {
+                return;
+            }
+            // SAFETY: `addr` is page-aligned, `len` is a positive multiple of
+            // the OS page size, and the range lies inside this read-only
+            // file-backed mapping. DONTNEED drops clean PTEs; later reads
+            // refault identical contents, so immutable slices stay valid.
+            unsafe {
+                let _ = libc::madvise(addr as *mut libc::c_void, len, libc::MADV_DONTNEED);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = (offset, len);
+        }
+    }
+
+    /// Evict clean file-cache pages for a pre-aligned, validated range of this
+    /// model file only via `posix_fadvise(POSIX_FADV_DONTNEED)` (Linux/Android).
+    /// No-op when the mapping has no retained FD (non-Stream loads). Never
+    /// touches other files or global caches; no allocation.
+    #[inline]
+    pub(crate) fn advise_file_cache_dontneed(&self, offset: usize, len: usize) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::unix::io::AsRawFd;
+            let Some(file) = self.file.as_ref() else {
+                return;
+            };
+            if len == 0 {
+                return;
+            }
+            let page = self.page_size;
+            let Some(end) = offset.checked_add(len) else {
+                return;
+            };
+            if end > self.mmap.len()
+                || !offset.is_multiple_of(page)
+                || !len.is_multiple_of(page)
+            {
+                return;
+            }
+            let (Ok(off), Ok(slen)) = (
+                libc::off_t::try_from(offset),
+                libc::off_t::try_from(len),
+            ) else {
+                return;
+            };
+            // SAFETY: `file` is the open read-only descriptor backing this
+            // mapping; the range is page-aligned and wholly inside the file.
+            // fadvise returns an error code directly (does not set errno).
+            unsafe {
+                let _ = libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    off,
+                    slen,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = (offset, len);
+        }
     }
 
     /// Advise the OS that the pages backing tensor `name` are no longer needed
@@ -1025,6 +1180,9 @@ impl<'a> TensorView<'a> {
     }
     pub fn as_q3_k(&self) -> Result<&'a [BlockQ3_K], TensorError> {
         self.as_blocks::<BlockQ3_K>(TensorType::Q3_K)
+    }
+    pub fn as_iq4_nl(&self) -> Result<&'a [BlockIQ4NL], TensorError> {
+        self.as_blocks::<BlockIQ4NL>(TensorType::IQ4_NL)
     }
     pub fn as_iq4_xs(&self) -> Result<&'a [BlockIQ4XS], TensorError> {
         self.as_blocks::<BlockIQ4XS>(TensorType::IQ4_XS)

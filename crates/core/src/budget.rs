@@ -76,6 +76,9 @@ pub enum PlannedRepack {
     InMemory,
     /// Keep raw GGUF matrix rows zero-copy (no packing).
     Off,
+    /// Keep weights file-backed and stream them with an estimated resident
+    /// working set (advisory `madvise`/page-cache behavior, not a hard cap).
+    Stream,
 }
 
 impl fmt::Display for PlannedRepack {
@@ -84,6 +87,7 @@ impl fmt::Display for PlannedRepack {
             Self::Sidecar => write!(f, "sidecar"),
             Self::InMemory => write!(f, "in-memory"),
             Self::Off => write!(f, "off (zero-copy mmap)"),
+            Self::Stream => write!(f, "stream (advisory; cgroup for hard cap)"),
         }
     }
 }
@@ -117,6 +121,10 @@ pub struct BudgetConfig {
     pub gpu_layers: GpuLayersMode,
     /// Whether weight repacking (offline sidecar / in-memory) is allowed.
     pub repack_allowed: bool,
+    /// Opt-in CPU streaming-weight layout. Only an estimated working set is
+    /// counted as resident weights; residency is advisory unless the OS/cgroup
+    /// enforces a hard memory limit.
+    pub stream_weights: bool,
     /// True when a GPU backend crate/device is active (future phases).
     pub gpu_backend_active: bool,
     /// Free VRAM reported by a GPU backend; if None, `query_gpu_vram()` or
@@ -137,6 +145,7 @@ impl Default for BudgetConfig {
             max_vram_bytes: None,
             gpu_layers: GpuLayersMode::Auto,
             repack_allowed: true,
+            stream_weights: false,
             gpu_backend_active: false,
             gpu_free_vram_bytes: None,
             safety_fraction: DEFAULT_SAFETY_FRACTION,
@@ -172,8 +181,16 @@ pub struct MemoryPlan {
     pub sidecar_file_bytes: u64,
     pub repack: PlannedRepack,
     /// Peak resident weight bytes for the chosen layout (raw mmap rows plus
-    /// in-memory packed copy when applicable).
+    /// in-memory packed copy when applicable; estimated stream working set
+    /// when streaming).
     pub weights_peak_bytes: u64,
+    /// Retained hot file-cache budget for adaptive Stream mode when an
+    /// explicit `max_ram_bytes` cap is supplied (0 otherwise; unchanged when
+    /// no explicit budget is provided).
+    pub stream_cache_bytes: u64,
+    /// Number of dense layers estimated as cold (evicted from file cache)
+    /// by the adaptive Stream file-cache selection.
+    pub stream_cold_layers: usize,
     pub requested_ctx: usize,
     pub planned_ctx: usize,
     pub ctx_reduced: bool,
@@ -573,11 +590,21 @@ fn detect_moe(cfg: &ModelConfig, gguf: &GgufFile) -> Option<MoeInventory> {
 }
 
 /// Peak resident weight bytes for the CPU-resident layers `pinned..n_layers`
-/// under a repacking layout.
+/// under a repacking layout. Streaming keeps all non-layer weights plus one
+/// active transformer layer resident (`MADV_DONTNEED` drops completed layers);
+/// that working set is an advisory planning estimate, not an enforced cap.
 fn cpu_weights_peak(inv: &Inventory, repack: PlannedRepack, pinned_layers: usize) -> u64 {
     let skip = pinned_layers.min(inv.per_layer_raw_bytes.len());
     let raw_layers: u64 = inv.per_layer_raw_bytes[skip..].iter().sum();
     let raw_cpu = inv.base_raw_bytes.saturating_add(raw_layers);
+    if repack == PlannedRepack::Stream {
+        let max_layer = inv.per_layer_raw_bytes[skip..]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        return inv.base_raw_bytes.saturating_add(max_layer).min(raw_cpu);
+    }
     if inv.packed_tensors == 0 {
         return raw_cpu;
     }
@@ -592,7 +619,51 @@ fn cpu_weights_peak(inv: &Inventory, repack: PlannedRepack, pinned_layers: usize
             let nonpacked_raw = raw_cpu.saturating_sub(packed_raw_cpu);
             nonpacked_raw.saturating_add(packed_cpu).max(raw_cpu)
         }
+        PlannedRepack::Stream => raw_cpu,
     }
+}
+
+/// Choose a bounded cold subset of dense layers for adaptive Stream page-cache
+/// retention: greedily keep layers hot while their total weight bytes fit in
+/// `retained_bytes`; every other layer is marked cold and will be evicted with
+/// range-targeted `posix_fadvise(DONTNEED)` after its MADV_DONTNEED.
+pub(crate) fn select_cold_layers(layer_bytes: &[u64], retained_bytes: u64) -> Vec<bool> {
+    let mut remaining = retained_bytes;
+    let mut cold = Vec::with_capacity(layer_bytes.len());
+    for &bytes in layer_bytes {
+        if bytes > remaining {
+            cold.push(true);
+        } else {
+            remaining -= bytes;
+            cold.push(false);
+        }
+    }
+    cold
+}
+
+fn stream_cache_plan(
+    cfg: &ModelConfig,
+    inv: &Inventory,
+    budget: &BudgetConfig,
+    repack: PlannedRepack,
+    usable_cpu: u64,
+    planned_cpu_bytes: u64,
+    fits_cpu: bool,
+) -> (u64, usize) {
+    if !(budget.stream_weights
+        && budget.max_ram_bytes.is_some()
+        && repack == PlannedRepack::Stream
+        && cfg.n_expert == 0
+        && fits_cpu)
+    {
+        return (0, 0);
+    }
+    // Headroom covers non-layer weights + one active layer (`weights_peak`),
+    // KV cache, scratch, and runtime overhead (`planned_cpu_bytes`).
+    let retained = usable_cpu.saturating_sub(planned_cpu_bytes);
+    let cold = select_cold_layers(&inv.per_layer_raw_bytes, retained);
+    let cold_layers = cold.iter().filter(|&&c| c).count();
+    (retained, cold_layers)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -718,7 +789,7 @@ fn repack_rank(r: PlannedRepack) -> u8 {
     match r {
         PlannedRepack::Sidecar => 0,
         PlannedRepack::InMemory => 1,
-        PlannedRepack::Off => 2,
+        PlannedRepack::Stream | PlannedRepack::Off => 2,
     }
 }
 
@@ -768,7 +839,9 @@ fn plan_inventory(
         requested_ctx
     };
 
-    let candidates: Vec<PlannedRepack> = if !budget.repack_allowed {
+    let candidates: Vec<PlannedRepack> = if budget.stream_weights {
+        vec![PlannedRepack::Stream]
+    } else if !budget.repack_allowed {
         vec![PlannedRepack::Off]
     } else if sidecar_valid {
         vec![PlannedRepack::Sidecar]
@@ -833,19 +906,26 @@ fn plan_inventory(
     }
 
     // ---- GPU / hybrid layer split ----------------------------------------
+    // Stream mode is CPU-only: never offload/pin layers or subtract weights
+    // from the CPU footprint even if a GPU backend/VRAM budget is present.
     let live_gpu = budget.gpu_free_vram_bytes.or_else(|| gpu.map(|g| g.free_bytes));
-    let gpu_planned = budget.gpu_backend_active || live_gpu.is_some() || budget.max_vram_bytes.is_some();
-    let gpu_usable_vram = match (live_gpu, budget.max_vram_bytes) {
-        (Some(free), Some(cap)) => {
-            let reserve = safety_reserve_bytes(free, budget.safety_fraction, budget.safety_min_bytes);
-            free.saturating_sub(reserve).min(cap)
+    let gpu_planned = !budget.stream_weights
+        && (budget.gpu_backend_active || live_gpu.is_some() || budget.max_vram_bytes.is_some());
+    let gpu_usable_vram = if budget.stream_weights {
+        0
+    } else {
+        match (live_gpu, budget.max_vram_bytes) {
+            (Some(free), Some(cap)) => {
+                let reserve = safety_reserve_bytes(free, budget.safety_fraction, budget.safety_min_bytes);
+                free.saturating_sub(reserve).min(cap)
+            }
+            (Some(free), None) => {
+                let reserve = safety_reserve_bytes(free, budget.safety_fraction, budget.safety_min_bytes);
+                free.saturating_sub(reserve)
+            }
+            (None, Some(cap)) => cap,
+            (None, None) => 0,
         }
-        (Some(free), None) => {
-            let reserve = safety_reserve_bytes(free, budget.safety_fraction, budget.safety_min_bytes);
-            free.saturating_sub(reserve)
-        }
-        (None, Some(cap)) => cap,
-        (None, None) => 0,
     };
     if budget.max_vram_bytes.is_some() && !budget.gpu_backend_active {
         warnings.push(
@@ -909,7 +989,7 @@ fn plan_inventory(
     // Only an active GPU backend actually removes layer weights/KV from the
     // CPU resident set; `--max-vram` without a GPU backend is a projection
     // and must not make a non-fitting CPU model look like it fits.
-    let cpu_offloaded_layers = if budget.gpu_backend_active {
+    let cpu_offloaded_layers = if budget.gpu_backend_active && !budget.stream_weights {
         gpu_layers_pinned
     } else {
         0
@@ -934,6 +1014,15 @@ fn plan_inventory(
         .saturating_add(chosen_fit.scratch_bytes)
         .saturating_add(overhead);
     let fits_cpu = planned_cpu_bytes <= usable_cpu;
+    let (stream_cache_bytes, stream_cold_layers) = stream_cache_plan(
+        cfg,
+        inv,
+        budget,
+        chosen_repack,
+        usable_cpu,
+        planned_cpu_bytes,
+        fits_cpu,
+    );
     // Update chosen fit total to include GPU-adjusted CPU footprint for
     // reporting consistency (ctx/kv stay the full-model plan).
     chosen_fit.total_bytes = planned_cpu_bytes;
@@ -941,7 +1030,9 @@ fn plan_inventory(
     // ---- MoE hot-expert cache plan ---------------------------------------
     let moe = inv.moe.as_ref().map(|m| {
         let remaining = usable_cpu.saturating_sub(planned_cpu_bytes);
-        let slots = if m.bytes_per_expert > 0 {
+        let slots = if chosen_repack == PlannedRepack::Stream {
+            0
+        } else if m.bytes_per_expert > 0 {
             (remaining / m.bytes_per_expert) as usize
         } else {
             0
@@ -976,6 +1067,8 @@ fn plan_inventory(
         sidecar_file_bytes,
         repack: chosen_repack,
         weights_peak_bytes: weights_peak,
+        stream_cache_bytes,
+        stream_cold_layers,
         requested_ctx,
         planned_ctx: chosen_fit.ctx,
         ctx_reduced: chosen_fit.ctx < ctx_cap,
@@ -986,9 +1079,13 @@ fn plan_inventory(
         runtime_overhead_bytes: overhead,
         planned_cpu_bytes,
         fits_cpu,
-        gpu_backend_active: budget.gpu_backend_active,
+        gpu_backend_active: budget.gpu_backend_active && !budget.stream_weights,
         gpu_planned,
-        gpu_available_vram_bytes: live_gpu.or(budget.max_vram_bytes),
+        gpu_available_vram_bytes: if budget.stream_weights {
+            None
+        } else {
+            live_gpu.or(budget.max_vram_bytes)
+        },
         gpu_usable_vram_bytes: gpu_usable_vram,
         gpu_layers_requested: budget.gpu_layers,
         gpu_layers_total,
@@ -1013,38 +1110,69 @@ pub fn plan_model_path_with_draft(
     policy: AlignmentPolicy,
     budget: &BudgetConfig,
 ) -> Result<MemoryPlan, CoreError> {
-    let mut plan = plan_model_path(target_path, policy, budget)?;
+    let (target_cfg, target_inv, mut plan) =
+        plan_model_path_with_inventory(target_path, policy, budget)?;
     let draft_gguf = GgufFile::open(draft_path, policy)?;
     let draft_cfg = ModelConfig::from_gguf(&draft_gguf)?;
     let draft_inv = build_inventory(&draft_cfg, &draft_gguf);
+    apply_draft_plan(
+        &target_cfg,
+        &target_inv,
+        &draft_cfg,
+        &draft_inv,
+        budget,
+        &mut plan,
+    )?;
+    Ok(plan)
+}
+
+fn apply_draft_plan(
+    target_cfg: &ModelConfig,
+    target_inv: &Inventory,
+    draft_cfg: &ModelConfig,
+    draft_inv: &Inventory,
+    budget: &BudgetConfig,
+    plan: &mut MemoryPlan,
+) -> Result<(), CoreError> {
     let ctx = plan.planned_ctx.max(1);
-    let draft_kv = kv_cache_bytes(&draft_cfg, plan.kv_dtype, ctx).ok_or_else(|| {
+    let draft_kv = kv_cache_bytes(draft_cfg, plan.kv_dtype, ctx).ok_or_else(|| {
         CoreError::Config(format!(
             "draft model cannot use planned KV dtype {:?} at context {ctx}",
             plan.kv_dtype
         ))
     })?;
     let draft_scratch =
-        Scratch::estimate_bytes(&draft_cfg, ctx, budget.prefill_batch.max(1)) as u64;
+        Scratch::estimate_bytes(draft_cfg, ctx, budget.prefill_batch.max(1)) as u64;
     let draft_repack = match plan.repack {
-        PlannedRepack::Off => PlannedRepack::Off,
+        PlannedRepack::Off | PlannedRepack::Stream => plan.repack,
         _ => PlannedRepack::InMemory,
     };
-    let draft_weights = cpu_weights_peak(&draft_inv, draft_repack, 0);
+    let draft_weights = cpu_weights_peak(draft_inv, draft_repack, 0);
     let draft_bytes = draft_weights
         .saturating_add(draft_kv)
         .saturating_add(draft_scratch)
-        .saturating_add(runtime_overhead_bytes(&draft_cfg));
+        .saturating_add(runtime_overhead_bytes(draft_cfg));
     plan.draft_model_bytes = draft_bytes;
     plan.planned_cpu_bytes = plan.planned_cpu_bytes.saturating_add(draft_bytes);
     plan.fits_cpu = plan.planned_cpu_bytes <= plan.usable_cpu_budget_bytes;
+    let (cache_bytes, cold_layers) = stream_cache_plan(
+        target_cfg,
+        target_inv,
+        budget,
+        plan.repack,
+        plan.usable_cpu_budget_bytes,
+        plan.planned_cpu_bytes,
+        plan.fits_cpu,
+    );
+    plan.stream_cache_bytes = cache_bytes;
+    plan.stream_cold_layers = cold_layers;
     if !plan.fits_cpu {
         plan.warnings.push(format!(
             "draft model adds {:.1} MiB at context {ctx}; combined plan exceeds usable CPU budget",
             draft_bytes as f64 / MIB as f64
         ));
     }
-    Ok(plan)
+    Ok(())
 }
 
 /// Plan memory for a model with explicit live/GPU readings (deterministic
@@ -1057,21 +1185,23 @@ pub fn plan_model_with(
     sys: SystemMemory,
     gpu: Option<GpuMemoryInfo>,
 ) -> MemoryPlan {
-    let (sidecar_valid, sidecar_file_bytes) = {
-        let pack_path = default_pack_path(path);
-        let valid = try_map_pack_file(&pack_path, path, gguf)
-            .ok()
-            .flatten()
-            .is_some();
-        let bytes = if valid {
-            std::fs::metadata(&pack_path).map(|m| m.len()).unwrap_or(0)
-        } else {
-            0
-        };
-        (valid, bytes)
-    };
+    let (sidecar_valid, sidecar_file_bytes) = sidecar_plan_state(path, gguf);
     let inv = build_inventory(cfg, gguf);
     plan_inventory(cfg, &inv, budget, sys, gpu, sidecar_valid, sidecar_file_bytes)
+}
+
+fn sidecar_plan_state(path: &Path, gguf: &GgufFile) -> (bool, u64) {
+    let pack_path = default_pack_path(path);
+    let valid = try_map_pack_file(&pack_path, path, gguf)
+        .ok()
+        .flatten()
+        .is_some();
+    let bytes = if valid {
+        std::fs::metadata(&pack_path).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    (valid, bytes)
 }
 
 /// Plan memory for a model path using live system RAM and GPU readings.
@@ -1092,10 +1222,30 @@ pub fn plan_model_path(
     policy: AlignmentPolicy,
     budget: &BudgetConfig,
 ) -> Result<MemoryPlan, CoreError> {
-    let path = path.as_ref();
+    Ok(plan_model_path_with_inventory(path.as_ref(), policy, budget)?.2)
+}
+
+fn plan_model_path_with_inventory(
+    path: &Path,
+    policy: AlignmentPolicy,
+    budget: &BudgetConfig,
+) -> Result<(ModelConfig, Inventory, MemoryPlan), CoreError> {
     let gguf = GgufFile::open(path, policy)?;
     let cfg = ModelConfig::from_gguf(&gguf)?;
-    Ok(plan_model(&cfg, &gguf, path, budget))
+    let (sidecar_valid, sidecar_file_bytes) = sidecar_plan_state(path, &gguf);
+    let inv = build_inventory(&cfg, &gguf);
+    let sys = query_system_memory();
+    let gpu = query_gpu_vram();
+    let plan = plan_inventory(
+        &cfg,
+        &inv,
+        budget,
+        sys,
+        gpu,
+        sidecar_valid,
+        sidecar_file_bytes,
+    );
+    Ok((cfg, inv, plan))
 }
 
 #[cfg(test)]
@@ -1280,6 +1430,176 @@ mod tests {
         let p_fixed = plan_inventory(&cfg, &inv, &budget_fixed, sys(4096), None, false, 0);
         assert_eq!(p_fixed.gpu_layers_pinned, 2);
         assert!(p_fixed.warnings.iter().any(|w| w.contains("requested 4 GPU layers")));
+    }
+
+    #[test]
+    fn cold_layer_selection_is_bounded() {
+        assert_eq!(select_cold_layers(&[10, 10, 10], 30), vec![false, false, false]);
+        assert_eq!(select_cold_layers(&[10, 10, 10], 25), vec![false, false, true]);
+        assert_eq!(select_cold_layers(&[10, 10, 10], 20), vec![false, false, true]);
+        assert_eq!(select_cold_layers(&[10, 10, 10], 0), vec![true, true, true]);
+        assert_eq!(select_cold_layers(&[80, 20, 80], 100), vec![false, false, true]);
+    }
+
+    #[test]
+    fn streaming_plan_accounts_working_set_and_rejects_too_tight_budget() {
+        let cfg = mini_cfg();
+        let inv = mini_inventory(&cfg);
+        let budget = BudgetConfig {
+            requested_ctx: 128,
+            prefill_batch: 4,
+            stream_weights: true,
+            max_ram_bytes: Some(200 * MIB),
+            ..Default::default()
+        };
+        let plan = plan_inventory(&cfg, &inv, &budget, sys(4096), None, false, 0);
+        assert_eq!(plan.repack, PlannedRepack::Stream);
+        assert_eq!(plan.weights_peak_bytes, 160 * MIB);
+        assert!(plan.fits_cpu);
+        assert!(PlannedRepack::Stream.to_string().contains("cgroup"));
+        // Explicit max-ram reserves working-set headroom (non-layer + active
+        // layer + KV + scratch + overhead) before retaining hot file cache.
+        assert_eq!(
+            plan.stream_cache_bytes,
+            plan.usable_cpu_budget_bytes - plan.planned_cpu_bytes
+        );
+        assert_eq!(plan.stream_cold_layers, 4, "200 MiB leaves no room for layer cache");
+        // A larger explicit cap keeps a bounded prefix of layers hot.
+        let roomy = BudgetConfig {
+            max_ram_bytes: Some(450 * MIB),
+            ..budget.clone()
+        };
+        let p_roomy = plan_inventory(&cfg, &inv, &roomy, sys(4096), None, false, 0);
+        assert_eq!(
+            p_roomy.stream_cache_bytes,
+            p_roomy.usable_cpu_budget_bytes - p_roomy.planned_cpu_bytes
+        );
+        assert!(
+            p_roomy.stream_cold_layers > 0
+                && p_roomy.stream_cold_layers < cfg.n_layers,
+            "expected a bounded mixed cold subset, got {}",
+            p_roomy.stream_cold_layers
+        );
+        // Without explicit max-ram the adaptive cache is disabled/unchanged.
+        let stream_no_cap = BudgetConfig {
+            max_ram_bytes: None,
+            ..budget.clone()
+        };
+        let p_no_cap = plan_inventory(&cfg, &inv, &stream_no_cap, sys(4096), None, false, 0);
+        assert_eq!(p_no_cap.stream_cache_bytes, 0);
+        assert_eq!(p_no_cap.stream_cold_layers, 0);
+        // Inevitable KV + scratch + overhead + working set can still exceed an
+        // explicit budget and must be rejected.
+        let tiny = BudgetConfig {
+            max_ram_bytes: Some(150 * MIB),
+            ..budget
+        };
+        let rejected = plan_inventory(&cfg, &inv, &tiny, sys(4096), None, false, 0);
+        assert!(!rejected.fits_cpu);
+        // Defaults remain non-streaming and the old planner choice is intact.
+        let default = plan_inventory(&cfg, &inv, &BudgetConfig::default(), sys(4096), None, false, 0);
+        assert_ne!(default.repack, PlannedRepack::Stream);
+    }
+
+    #[test]
+    fn draft_plan_recomputes_stream_cache_and_cold_layers() {
+        let cfg = mini_cfg();
+        let inv = mini_inventory(&cfg);
+        let budget = BudgetConfig {
+            requested_ctx: 128,
+            prefill_batch: 4,
+            stream_weights: true,
+            max_ram_bytes: Some(450 * MIB),
+            ..Default::default()
+        };
+        let mut plan = plan_inventory(&cfg, &inv, &budget, sys(4096), None, false, 0);
+        let target_cache = plan.stream_cache_bytes;
+        let target_cold = plan.stream_cold_layers;
+        assert!(target_cold > 0);
+        apply_draft_plan(&cfg, &inv, &cfg, &inv, &budget, &mut plan).unwrap();
+        assert!(plan.fits_cpu);
+        assert!(plan.stream_cache_bytes < target_cache);
+        assert_eq!(
+            plan.stream_cache_bytes,
+            plan.usable_cpu_budget_bytes - plan.planned_cpu_bytes
+        );
+        let expected_cold = select_cold_layers(&inv.per_layer_raw_bytes, plan.stream_cache_bytes)
+            .iter()
+            .filter(|&&c| c)
+            .count();
+        assert!(expected_cold > target_cold);
+        assert_eq!(plan.stream_cold_layers, expected_cold);
+
+        // A tight combined budget clears both stale cache and cold-layer state.
+        let tight_budget = BudgetConfig {
+            max_ram_bytes: Some(300 * MIB),
+            ..budget
+        };
+        let mut tight = plan_inventory(&cfg, &inv, &tight_budget, sys(4096), None, false, 0);
+        assert!(tight.fits_cpu && tight.stream_cold_layers > 0);
+        apply_draft_plan(&cfg, &inv, &cfg, &inv, &tight_budget, &mut tight).unwrap();
+        assert!(!tight.fits_cpu);
+        assert_eq!(tight.stream_cache_bytes, 0);
+        assert_eq!(tight.stream_cold_layers, 0);
+    }
+
+    #[test]
+    fn draft_plan_does_not_grant_stream_cache_to_moe_target() {
+        let mut cfg = mini_cfg();
+        cfg.n_expert = 2;
+        cfg.n_expert_used = 1;
+        let mut inv = mini_inventory(&cfg);
+        inv.moe = Some(MoeInventory {
+            experts_per_layer: 2,
+            used_per_token: 1,
+            expert_instances_total: 8,
+            bytes_per_expert: 4 * MIB,
+        });
+        let budget = BudgetConfig {
+            requested_ctx: 128,
+            prefill_batch: 4,
+            stream_weights: true,
+            max_ram_bytes: Some(450 * MIB),
+            ..Default::default()
+        };
+        let mut plan = plan_inventory(&cfg, &inv, &budget, sys(4096), None, false, 0);
+        assert_eq!(plan.stream_cache_bytes, 0);
+        assert_eq!(plan.stream_cold_layers, 0);
+        apply_draft_plan(&cfg, &inv, &cfg, &inv, &budget, &mut plan).unwrap();
+        assert!(plan.fits_cpu);
+        assert_eq!(plan.stream_cache_bytes, 0);
+        assert_eq!(plan.stream_cold_layers, 0);
+    }
+
+    #[test]
+    fn streaming_plan_ignores_active_gpu_and_keeps_cpu_footprint() {
+        let cfg = mini_cfg();
+        let inv = mini_inventory(&cfg);
+        let budget = BudgetConfig {
+            requested_ctx: 128,
+            prefill_batch: 4,
+            stream_weights: true,
+            max_ram_bytes: Some(200 * MIB),
+            gpu_backend_active: true,
+            gpu_free_vram_bytes: Some(1024 * MIB),
+            max_vram_bytes: Some(512 * MIB),
+            gpu_layers: GpuLayersMode::Fixed(4),
+            ..Default::default()
+        };
+        let plan = plan_inventory(&cfg, &inv, &budget, sys(4096), None, false, 0);
+        assert_eq!(plan.repack, PlannedRepack::Stream);
+        assert!(!plan.gpu_planned);
+        assert!(!plan.gpu_backend_active);
+        assert_eq!(plan.gpu_usable_vram_bytes, 0);
+        assert!(plan.gpu_available_vram_bytes.is_none());
+        assert_eq!(plan.gpu_layers_pinned, 0);
+        assert_eq!(plan.gpu_weights_bytes, 0);
+        assert_eq!(plan.gpu_kv_bytes, 0);
+        assert_eq!(plan.gpu_layer_bytes_total, 0);
+        // All layers remain in the CPU streaming working set (base 80 + max
+        // layer 80 MiB); an offloaded-layer bug would shrink this to 80 MiB.
+        assert_eq!(plan.weights_peak_bytes, 160 * MIB);
+        assert!(plan.fits_cpu);
     }
 
     #[test]

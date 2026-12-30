@@ -6,8 +6,8 @@
 //! benchmark driver.
 
 use rustllm_core::{
-    sample_token, AlignmentPolicy, Engine, EngineConfig, KvCacheDtype, Model, RepackMode, Rng,
-    SampleParams, SamplingScratch, DEFAULT_MOE_CACHE_BYTES,
+    sample_token, AlignmentPolicy, BudgetConfig, Engine, EngineConfig, KvCacheDtype, Model,
+    PlannedRepack, RepackMode, Rng, SampleParams, SamplingScratch, DEFAULT_MOE_CACHE_BYTES,
 };
 use rustllm_kernels::KernelBackend;
 use rustllm_tokenizer::Tokenizer;
@@ -24,6 +24,8 @@ struct Args {
     backend: KernelBackend,
     prefill_batch: usize,
     no_repack: bool,
+    stream_weights: bool,
+    max_ram_mb: Option<u64>,
     warmup: usize,
     repeat: usize,
     no_warmup: bool,
@@ -49,6 +51,8 @@ impl Default for Args {
             backend: KernelBackend::Auto,
             prefill_batch: 32,
             no_repack: false,
+            stream_weights: false,
+            max_ram_mb: None,
             warmup: 24,
             repeat: 3,
             no_warmup: false,
@@ -92,6 +96,13 @@ fn parse_args() -> Result<Args, String> {
             }
             "-m" | "--model" => a.model = Some(next(&raw, &mut i, &cur)?),
             "-p" | "--prompt" => a.prompt = Some(next(&raw, &mut i, &cur)?),
+            "--prompt-file" => {
+                let path = next(&raw, &mut i, &cur)?;
+                a.prompt = Some(
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| format!("failed to read prompt file `{path}`: {e}"))?,
+                );
+            }
             "-n" | "--tokens" | "--n-predict" => {
                 a.n_predict = next(&raw, &mut i, &cur)?.parse().map_err(|_| "bad --tokens".to_string())?
             }
@@ -110,6 +121,16 @@ fn parse_args() -> Result<Args, String> {
             "--repeat" => a.repeat = next(&raw, &mut i, &cur)?.parse().map_err(|_| "bad --repeat".to_string())?,
             "--no-warmup" => a.no_warmup = true,
             "--no-repack" => a.no_repack = true,
+            "--stream-weights" => a.stream_weights = true,
+            "--max-ram" => {
+                let mb: u64 = next(&raw, &mut i, &cur)?
+                    .parse()
+                    .map_err(|_| "bad --max-ram".to_string())?;
+                if mb == 0 {
+                    return Err("--max-ram must be greater than zero".into());
+                }
+                a.max_ram_mb = Some(mb);
+            }
             "--moe-cache-mb" => {
                 a.moe_cache_mb = Some(
                     next(&raw, &mut i, &cur)?
@@ -137,7 +158,8 @@ USAGE: rustllm-bench -m MODEL -p PROMPT [options]
 
 OPTIONS:
   -m, --model PATH        GGUF model (required)
-  -p, --prompt TEXT       Prompt (required)
+  -p, --prompt TEXT       Prompt (required unless --prompt-file)
+      --prompt-file PATH  Read prompt from file
   -n, --tokens N          Tokens to generate / decode (default 64)
   -c, --ctx-size N        KV cache capacity (default 2048)
   -t, --threads N         Threads including caller (default: big-core count)
@@ -145,6 +167,9 @@ OPTIONS:
       --backend TYPE      auto (default), neon, neon-base, scalar, f32
       --prefill-batch N   Max tokens per batched prefill chunk (default 32)
       --no-repack         Keep Q4_K weights zero-copy (disable load-time repacking)
+      --stream-weights    CPU streamed weights: file-backed mmap with per-layer
+                          MADV_DONTNEED (advisory residency; cgroup for hard cap)
+      --max-ram MB        Cap usable CPU memory budget (MiB); plans/validates layout
       --moe-cache-mb MB   MoE hot-expert cache budget (default 64; 0 = stream)
       --warmup N          Warmup decode tokens per warmup pass (default 24)
       --no-warmup         Skip warmup (reports cold TTFT on the first pass)
@@ -299,8 +324,51 @@ fn run(args: Args) -> Result<(), String> {
     let faults0 = proc_faults();
     let rss0 = vm_rss_kb();
 
+    let plan = if args.stream_weights || args.max_ram_mb.is_some() {
+        let budget = BudgetConfig {
+            requested_ctx: args.ctx_size,
+            prefill_batch: args.prefill_batch,
+            max_ram_bytes: args.max_ram_mb.map(|m| m.saturating_mul(1024 * 1024)),
+            repack_allowed: !args.no_repack,
+            stream_weights: args.stream_weights,
+            ..Default::default()
+        };
+        let p = rustllm_core::plan_model_path(model_path, AlignmentPolicy::Gguf, &budget)
+            .map_err(|e| e.to_string())?;
+        if !p.fits_cpu {
+            return Err(format!(
+                "model does not fit the CPU memory budget (planned {:.1} MiB > usable {:.1} MiB)",
+                p.planned_cpu_bytes as f64 / (1024.0 * 1024.0),
+                p.usable_cpu_budget_bytes as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        Some(p)
+    } else {
+        None
+    };
+    let engine_ctx = plan
+        .as_ref()
+        .map(|p| p.planned_ctx.max(1))
+        .unwrap_or(args.ctx_size);
+    let engine_kv = plan
+        .as_ref()
+        .map(|p| p.kv_dtype)
+        .unwrap_or(args.kv_cache);
+
     let t_load = Instant::now();
-    let repack = if args.no_repack { RepackMode::Off } else { RepackMode::Auto };
+    let repack = if args.stream_weights {
+        RepackMode::Stream
+    } else if let Some(p) = &plan {
+        match p.repack {
+            PlannedRepack::Off => RepackMode::Off,
+            PlannedRepack::Sidecar | PlannedRepack::InMemory => RepackMode::Auto,
+            PlannedRepack::Stream => RepackMode::Stream,
+        }
+    } else if args.no_repack {
+        RepackMode::Off
+    } else {
+        RepackMode::Auto
+    };
     let model =
         Model::load_with_repack(model_path, AlignmentPolicy::Gguf, repack).map_err(|e| e.to_string())?;
     let tokenizer = Tokenizer::from_gguf(model.gguf()).map_err(|e| e.to_string())?;
@@ -317,12 +385,12 @@ fn run(args: Args) -> Result<(), String> {
     if prompt_ids.is_empty() {
         return Err("prompt produced zero tokens".into());
     }
-    if prompt_ids.len() + args.n_predict > args.ctx_size {
+    if prompt_ids.len() + args.n_predict > engine_ctx {
         return Err(format!(
             "prompt ({} tokens) + decode ({} tokens) exceeds ctx {}",
             prompt_ids.len(),
             args.n_predict,
-            args.ctx_size
+            engine_ctx
         ));
     }
 
@@ -330,19 +398,29 @@ fn run(args: Args) -> Result<(), String> {
     let mut engine = Engine::new(
         &model,
         EngineConfig {
-            max_seq: args.ctx_size,
-            kv_dtype: args.kv_cache,
+            max_seq: engine_ctx,
+            kv_dtype: engine_kv,
             backend: args.backend,
             threads: args.threads.max(1),
             prefill_batch: args.prefill_batch,
             rope_layout_override: None,
-            moe_cache_bytes: args
-                .moe_cache_mb
-                .map(|m| usize::try_from(m.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX))
-                .unwrap_or(DEFAULT_MOE_CACHE_BYTES),
+            moe_cache_bytes: if plan.as_ref().is_some_and(|p| p.repack == PlannedRepack::Stream) {
+                0
+            } else {
+                args.moe_cache_mb
+                    .map(|m| usize::try_from(m.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX))
+                    .unwrap_or(DEFAULT_MOE_CACHE_BYTES)
+            },
         },
     )
     .map_err(|e| e.to_string())?;
+    if args.stream_weights && args.max_ram_mb.is_some() {
+        if let Some(p) = &plan {
+            engine
+                .configure_stream_file_cache_budget(p.stream_cache_bytes)
+                .map_err(|e| e.to_string())?;
+        }
+    }
     let engine_init_ms = t_engine.elapsed().as_secs_f64() * 1000.0;
 
     let vocab = tokenizer.vocab_size();
@@ -464,6 +542,18 @@ fn run(args: Args) -> Result<(), String> {
         .unwrap_or_default();
 
     if args.json {
+        let plan_json = match &plan {
+            Some(p) => format!(
+                ",\"stream_weights\":{},\"repack\":\"{}\",\"stream_file_bytes\":{},\"stream_working_bytes\":{},\"planned_cpu_bytes\":{},\"usable_cpu_bytes\":{}",
+                p.repack == PlannedRepack::Stream,
+                p.repack,
+                p.model_tensor_bytes,
+                p.weights_peak_bytes,
+                p.planned_cpu_bytes,
+                p.usable_cpu_budget_bytes
+            ),
+            None => String::new(),
+        };
         let json = format!(
             concat!(
                 "{{",
@@ -506,7 +596,7 @@ fn run(args: Args) -> Result<(), String> {
                 "\"major_page_faults\":{},",
                 "\"repeat\":{},",
                 "\"warmup\":\"{}\",",
-                "\"preview\":\"{}\"",
+                "\"preview\":\"{}\"{}",
                 "}}"
             ),
             json_escape(&model_name),
@@ -520,7 +610,7 @@ fn run(args: Args) -> Result<(), String> {
             args.n_predict,
             decoded,
             generated,
-            args.ctx_size,
+            engine_ctx,
             engine.threads(),
             engine.resolved().simd,
             engine.backend(),
@@ -548,6 +638,7 @@ fn run(args: Args) -> Result<(), String> {
             reps,
             warmup_info,
             json_escape(&preview),
+            plan_json,
         );
         println!("{json}");
         if let Some(path) = &args.output {
@@ -559,6 +650,16 @@ fn run(args: Args) -> Result<(), String> {
         println!("  engine binary: {:.1} KiB", bin_size as f64 / 1024.0);
         println!("  backend:       {:?} / simd {:?}, threads={}", engine.backend(), engine.resolved().simd, engine.threads());
         println!("  kv cache:      {:?} ({:.2} MiB), scratch {:.2} MiB", engine.kv_dtype(), engine.kv_cache_bytes() as f64 / 1048576.0, engine.scratch_bytes() as f64 / 1048576.0);
+        if let Some(p) = &plan {
+            println!(
+                "  memory budget: {} (planned {:.1} MiB / usable {:.1} MiB; stream working {:.1} MiB, file-backed {:.1} MiB; advisory, cgroup for hard cap)",
+                p.repack,
+                p.planned_cpu_bytes as f64 / 1048576.0,
+                p.usable_cpu_budget_bytes as f64 / 1048576.0,
+                p.weights_peak_bytes as f64 / 1048576.0,
+                p.model_tensor_bytes as f64 / 1048576.0
+            );
+        }
         println!("  load:          {:.1} ms (engine init {:.1} ms)", load_ms, engine_init_ms);
         println!("  prompt:        {} tokens, generate {} tokens (measured decode {}), {} passes {}", prompt_ids.len(), generated, decoded, reps, warmup_info);
         println!("  TTFT:          {:.2} ms", ttft_med);

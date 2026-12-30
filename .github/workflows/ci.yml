@@ -38,7 +38,7 @@ jobs:
           fi
           SIZE=$(stat -c%s target/release/rustllm)
           echo "Linux x86_64 default stripped binary bytes: $SIZE"
-          test "$SIZE" -lt 1000000
+          test "$SIZE" -le 960000
       - name: Generate synthetic GGUF fixture
         run: python3 scripts/make_synthetic_gguf.py "$RUNNER_TEMP/synthetic.gguf"
       - name: Headless Vulkan feature tests and graceful no-GPU fallback
@@ -86,7 +86,7 @@ jobs:
           }
           $size = (Get-Item target/release/rustllm.exe).Length
           Write-Host "Windows x86_64 default stripped binary bytes: $size"
-          if ($size -ge 1000000) { throw "CPU binary size $size >= 1,000,000 bytes" }
+          if ($size -gt 960000) { throw "CPU binary size $size > 960,000 bytes" }
       - name: Generate synthetic GGUF fixture
         run: python scripts/make_synthetic_gguf.py "$env:RUNNER_TEMP\synthetic.gguf"
       - name: Headless Vulkan feature tests and graceful no-GPU fallback
@@ -149,7 +149,7 @@ jobs:
           codesign --force --sign - target/release/rustllm
           SIZE=$(stat -f%z target/release/rustllm)
           echo "macOS arm64 default stripped binary bytes: $SIZE"
-          test "$SIZE" -lt 1000000
+          test "$SIZE" -le 920000
       - name: Build and test Metal backend feature
         shell: bash
         run: |
@@ -208,6 +208,6 @@ jobs:
           fi
           SIZE=$(stat -c%s target/aarch64-linux-android/release/rustllm)
           echo "Android arm64 default stripped binary bytes: $SIZE"
-          test "$SIZE" -lt 1000000
+          test "$SIZE" -le 920000
           cargo build --release -p rustllm-cli --target aarch64-linux-android --features vulkan
           test -f target/aarch64-linux-android/release/rustllm

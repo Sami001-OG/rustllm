@@ -176,7 +176,7 @@ crates/
 bench/        multi-engine benchmark + logit-parity Python drivers & reports
 bindings/     generated Kotlin + Swift UniFFI bindings
 scripts/      Android NDK, iOS, llama.cpp reference, UniFFI binding scripts
-tools/        C++ llama.cpp logit dumpers used for parity verification
+tools/        C++ llama.cpp logit dumpers and matched llama-run memory-trial helper
 GAPS.md       audit register: every gap found, fixes, evidence, and open items
 models/       local GGUF model(s) (not committed; Qwen2.5-0.5B Q4_K_M ≈ 380 MiB kept locally)
 ```
@@ -198,6 +198,9 @@ cargo build --release
 # Sampling: --temp 0.7 --top-k 40 --top-p 0.95 --min-p 0.05 --seed 42
 # Penalties: --repeat-penalty 1.1 --repeat-last-n 64 --presence-penalty 0.1 --frequency-penalty 0.05
 # Low-RSS / strict zero-copy: add --no-repack (disables load-time Q4_K/Q6_K/Q5_0 packing)
+# Linux/Android CPU: estimate and stream a model with a 4096 MiB planning budget
+./target/release/rustllm plan -m MODEL.gguf --stream-weights --max-ram 4096
+./target/release/rustllm run -m MODEL.gguf --stream-weights --max-ram 4096 -c 2048 -p "Hello" -n 16 --stats
 # Offline packed sidecar (built once, auto-mmapped at load → low RSS + fast decode):
 ./target/release/rustllm pack -m models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
 # Low-memory KV cache: --kv-cache q8_0 (per-channel K groups + per-token V, >0.999 canonical cosine)
@@ -1014,6 +1017,72 @@ AMX Xeon 6975P, and non-AMX Xeon 8370C rows and on EPYC 9V45 1.5B/3B, with 7B EP
 AVX2 prefill remains 5–12% behind. These are hosted hardware-specific measurements,
 not a universal leadership claim; full methodology, disclosures, byte/RSS data and
 residual gaps are in the results README.
+
+### Phase 14 — File-backed CPU weight streaming
+
+Try `--no-repack` first. On Linux and Android, `--stream-weights` also releases
+completed layers from the process mapping and disables the MoE heap cache.
+It requires the complete GGUF on storage. The OS can retain file pages in
+memory, so process RSS alone does not measure the total cost. `--max-ram`
+guides planning; it does not impose a kernel memory limit.
+
+For dense models, combining `--stream-weights` with `--max-ram` also asks
+the OS to discard cached file pages for layers outside the estimated budget.
+The planner selects layers in model order at startup. These hints can affect
+other processes reading the same GGUF. Without an explicit budget, streaming
+only releases the process's mappings.
+
+In the [cold 7B trial](https://github.com/Sami001-OG/rustllm/actions/runs/52711506717),
+both modes generated the same 16 tokens under a 4 GiB Linux cgroup with swap
+disabled. Streaming cut process peak RSS from 3,954 to 590 MiB, but both
+cgroups peaked near 3,969 MiB including file cache. Streaming read 62.2 GiB
+instead of 34.0 GiB and took 161 seconds instead of 88. Use the manual
+`large-model.yml` option `memory_benchmark=qwen2.5-7b-4gib` to reproduce
+the [measurement](bench/results/phase14_memory/README.md).
+
+In a [second cold trial on a Xeon 6975P-C](bench/results/phase14_memory/52720748676/README.md),
+`--stream-weights --max-ram 4096` reduced peak memory including file cache
+from 3,969 to 3,636 MiB versus `--no-repack` on the same host. Storage reads
+fell from 34.46 to 14.48 GiB and wall time from 76.84 to 32.72 seconds for
+the same 16 generated tokens. First-token latency increased from 7.63 to
+8.97 seconds. This was one run per mode; llama-bench timed out, so that
+trial has no llama.cpp result.
+
+A [matched 4 GiB 7B run on AVX2-only EPYC 7763](bench/results/phase14_memory/52741967112/README.md)
+completed all cases without OOM or swap. With `--stream-weights --max-ram 4096`,
+rustllm matched llama.cpp's exact token IDs/text, peaked at **3,635 MiB**
+including file cache versus 3,969 MiB, read **14.473 GiB** versus 18.051 GiB,
+and finished in **41.164 s** versus 47.774 s (decode 0.5 versus 0.46 tok/s).
+llama.cpp remained faster at prefill/TTFT (5.496 versus ~2.0 tok/s; 3.822
+versus 10.311 s). This is one cold run per mode on a shared host; llama.cpp
+process VmHWM was not captured.
+
+In the [cold 2 GiB OLMoE-1B-7B trial](bench/results/phase14_olmoe/52740895420/README.md)
+on EPYC 9V74, `--stream-weights --moe-cache-mb 0` and the matched pinned
+llama.cpp helper both ran the same five prompt token IDs and eight greedy
+tokens to completion without OOM or swap. Rustllm produced the same token IDs
+and text as llama.cpp, used **142.9 MiB** process VmHWM, read **3.062 GiB**
+from storage versus 6.979 GiB, finished in **7.735 s** versus 18.077 s, and
+decoded **2.4 tok/s** versus 1.728 tok/s. Its prefill/TTFT was slower
+(4.724 s versus 3.767 s). Both cgroups peaked near 1,921 MiB including file
+cache, and llama.cpp process VmHWM was not captured. This is one cold run on
+one shared host, not a universal throughput claim.
+
+The `memory-limit` workflow job now uses a matched real-prompt CPU llama.cpp
+case in place of synthetic `llama-bench`: it builds pinned llama.cpp shared
+libraries and the [`tools/llama_run.cpp`](tools/llama_run.cpp) helper with
+`tools/build_llama_run.sh`, then passes `--llama-run` to
+`bench/memory_limit.py`. For each profile the helper consumes the exact
+`rustllm tokenize --ids-only` IDs, `--n-gen` equal to the profile decode
+count (16 Qwen / 8 OLMoE), 4 threads and the profile context size, and runs
+in the same fresh cold cgroup v2 with a hard cap and swap disabled. The
+harness validates JSON metadata, prompt IDs, generated count and EOG
+semantics, and byte parity with `rustllm run` stdout after stripping at most
+one trailing CLI newline, and reports cgroup peak, storage reads, wall time
+and throughput. A helper OOM or failure under the cap is recorded honestly
+without failing the run by itself; malformed or mismatched helper output
+fails the benchmark. `--llama-bench` remains supported as an optional
+synthetic comparison and is still built for the standard compare job.
 
 ### Phase 13 — Hosted CPU results (`b65b220`)
 

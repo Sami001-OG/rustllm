@@ -51,6 +51,15 @@ on:
           - "64"
           - "128"
           - "256"
+      memory_benchmark:
+        description: "Opt-in 4 GiB cgroup v2 memory benchmark (pins the selected profile and workload; skips the standard comparison)"
+        type: choice
+        required: true
+        default: "off"
+        options:
+          - "off"
+          - "qwen2.5-7b-4gib"
+          - "olmoe-2gib"
 
 permissions:
   contents: read
@@ -65,6 +74,7 @@ env:
 jobs:
   compare:
     name: CPU compare (${{ inputs.model }}, ${{ inputs.threads }} threads, ${{ inputs.prompt_tokens }}p/${{ inputs.decode_tokens }}d, ${{ inputs.repeats }} repeats)
+    if: ${{ inputs.memory_benchmark == 'off' }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -544,6 +554,194 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: large-model-cpu-${{ inputs.model }}-t${{ inputs.threads }}-r${{ inputs.repeats }}-p${{ inputs.prompt_tokens }}-d${{ inputs.decode_tokens }}-${{ github.run_number }}
+          path: |
+            results/
+            logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  memory-limit:
+    name: cgroup v2 memory limit (${{ inputs.memory_benchmark }})
+    if: ${{ inputs.memory_benchmark != 'off' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare fixed memory-benchmark prompt
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.memory_benchmark }}
+        run: |
+          set -euo pipefail
+          mkdir -p logs results
+          case "$PROFILE" in
+            qwen2.5-7b-4gib)
+              echo "MODEL_PROFILE=7B" >> "$GITHUB_ENV"
+              python3 bench/prompts.py \
+                --tokens 21 \
+                --decode-tokens 16 \
+                --output logs/prompt.txt \
+                --parity-output logs/parity-prompt.txt \
+                --env | tee logs/prompt-context.env | tee -a "$GITHUB_ENV"
+              ;;
+            olmoe-2gib)
+              echo "MODEL_PROFILE=olmoe-2gib" >> "$GITHUB_ENV"
+              printf '%s' 'The capital of France is' > logs/prompt.txt
+              cp logs/prompt.txt logs/parity-prompt.txt
+              {
+                echo "PROMPT_TOKENS=5"
+                echo "DECODE_TOKENS=8"
+                echo "CTX_SIZE=256"
+                echo "PARITY_PROMPT_TOKENS=5"
+              } | tee logs/prompt-context.env | tee -a "$GITHUB_ENV"
+              ;;
+            *)
+              echo "unsupported memory benchmark profile: $PROFILE" >&2
+              exit 1
+              ;;
+          esac
+          {
+            echo "PROMPT_FILE=logs/prompt.txt"
+            echo "PARITY_PROMPT_FILE=logs/parity-prompt.txt"
+          } >> "$GITHUB_ENV"
+          wc -c logs/prompt.txt logs/parity-prompt.txt
+          sha256sum logs/prompt.txt logs/parity-prompt.txt | tee logs/prompt-sha256.txt
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release rustllm (locked stable)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version | tee logs/rustc-version.txt
+          cargo --version | tee logs/cargo-version.txt
+          cargo build --release --locked --bin rustllm --bin rustllm-bench 2>&1 | tee logs/build-rustllm.log
+          test -x target/release/rustllm
+          test -x target/release/rustllm-bench
+          stat -c%s target/release/rustllm | tee logs/cpu-binary-bytes.txt
+
+      - name: Verify memory benchmark script and CLI stream-weights support
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 bench/test_memory_limit.py 2>&1 | tee logs/memory-limit-tests.log
+          for cmd in run logits; do
+            ./target/release/rustllm "$cmd" --help > "logs/help-$cmd.txt" 2>&1
+            grep -q -- '--stream-weights' "logs/help-$cmd.txt"
+          done
+          ./target/release/rustllm-bench --help > logs/help-rustllm-bench.txt 2>&1
+          grep -q -- '--stream-weights' logs/help-rustllm-bench.txt
+          grep -q -- '--json' logs/help-rustllm-bench.txt
+
+      - name: Build pinned llama.cpp CPU shared libraries and llama-run helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLAMA_DIR="$RUNNER_TEMP/llama.cpp"
+          git init -q "$LLAMA_DIR"
+          git -C "$LLAMA_DIR" remote add origin "$LLAMA_CPP_URL"
+          git -C "$LLAMA_DIR" fetch --depth 1 origin "$LLAMA_CPP_COMMIT" 2>&1 | tee logs/llama-fetch.log
+          git -C "$LLAMA_DIR" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$LLAMA_DIR" rev-parse HEAD)" = "$LLAMA_CPP_COMMIT"
+          git -C "$LLAMA_DIR" rev-parse HEAD | tee logs/llama-commit.txt
+          cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_OPENSSL=OFF 2>&1 | tee logs/cmake-llamacpp.log
+          cmake --build "$LLAMA_DIR/build" --target llama \
+            -j "$(nproc)" 2>&1 | tee logs/build-llamacpp.log
+          LLAMA_BIN="$LLAMA_DIR/build/bin"
+          LLAMA_RUN_COMMIT="$LLAMA_CPP_COMMIT" \
+            tools/build_llama_run.sh "$LLAMA_BIN/llama-run" "$LLAMA_DIR" "$LLAMA_DIR/build" \
+            2>&1 | tee logs/build-llama-run.log
+          test -x "$LLAMA_BIN/llama-run"
+          "$LLAMA_BIN/llama-run" --version 2>&1 | tee logs/llama-run-version.txt
+          "$LLAMA_BIN/llama-run" --help > logs/llama-run-help.txt 2>&1
+          grep -q -- '--tokens' logs/llama-run-help.txt
+          grep -q -- '--n-gen' logs/llama-run-help.txt
+          echo "LLAMA_RUN=$LLAMA_BIN/llama-run" >> "$GITHUB_ENV"
+
+      - name: Record hardware and cgroup v2 environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "== uname =="
+            uname -a
+            echo "== nproc =="
+            nproc
+            echo "== lscpu =="
+            lscpu
+            echo "== memory =="
+            free -h || true
+            echo "== os-release =="
+            cat /etc/os-release || true
+            echo "== cgroup2 mount =="
+            grep -w cgroup2 /proc/self/mountinfo || true
+            echo "== cgroup controllers =="
+            cat /sys/fs/cgroup/cgroup.controllers || true
+            echo "== cgroup subtree_control =="
+            cat /sys/fs/cgroup/cgroup.subtree_control || true
+          } > logs/hardware.txt
+          sudo -n true
+          cat logs/hardware.txt
+
+      - name: Fetch revision-pinned GGUF for selected memory profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/cloud_model.py --size "$MODEL_PROFILE" --output models/test.gguf 2>&1 | tee logs/cloud-model.log
+          sha256sum models/test.gguf | tee logs/model-sha256.txt
+          ls -l models/test.gguf
+
+      - name: Run cold cgroup v2 memory benchmark
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.memory_benchmark }}
+        run: |
+          set -euo pipefail
+          bench_args=(
+            -m models/test.gguf
+            --rustllm target/release/rustllm
+            --rustllm-bench target/release/rustllm-bench
+            --llama-run "$LLAMA_RUN"
+            --prompt-file "$PROMPT_FILE"
+            --parity-prompt-file "$PARITY_PROMPT_FILE"
+            --prompt-tokens "$PROMPT_TOKENS"
+            --decode-tokens "$DECODE_TOKENS"
+            --threads 4
+            --ctx-size "$CTX_SIZE"
+            --timeout 1800
+            -o results/memory-limit
+          )
+          if [[ "$PROFILE" == olmoe-2gib ]]; then
+            bench_args+=(--profile olmoe)
+          fi
+          python3 bench/memory_limit.py "${bench_args[@]}" 2>&1 | tee logs/memory-limit.log
+
+      - name: Publish memory-limit report
+        if: always()
+        shell: bash
+        run: |
+          if [ -f results/memory-limit/report.md ]; then
+            cat results/memory-limit/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload only results and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: large-model-memory-${{ github.run_number }}
           path: |
             results/
             logs/

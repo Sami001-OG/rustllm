@@ -1,0 +1,25 @@
+{
+  "passed": true,
+  "limit_bytes": 134217728,
+  "file_cache_probe": {
+    "exit_status": 0,
+    "peak_memory_bytes": 70770688,
+    "peak_over_configured_max_bytes": 0,
+    "file_stat_bytes": 67108864,
+    "probe_file_bytes": 67108864,
+    "cold_file_resident_pages": 0
+  },
+  "oom_probe": {
+    "configured_memory_max_bytes": 33554432,
+    "bounded_touch_guard_bytes": 41943040,
+    "exit_status": -9,
+    "oom": true,
+    "oom_kill": 1,
+    "oom_killed": true,
+    "peak_memory_bytes": 33554432,
+    "peak_at_or_below_limit": true,
+    "peak_over_configured_max_bytes": 0,
+    "swap_current_bytes": 0,
+    "swap_max_bytes": 0
+  }
+}
