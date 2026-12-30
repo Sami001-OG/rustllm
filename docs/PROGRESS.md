@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Q03 — build independent Qwen4 numerical fixtures from the pinned Transformers reference; start by verifying the pinned source and writing a tiny deterministic Python reference/generator without using rustllm output as truth.
+NEXT: Q04 — implement split GGUF tensor access in `crates/core/src/gguf.rs` or a sibling module; start by reading Q02 inventory ownership rules and `GgufFile::open/from_mmap`, then write synthetic two-shard tests before editing.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -85,4 +85,27 @@ Remaining risk or blocker:
 - No Qwen4 execution or rustllm architecture support yet; Q03–Q11 still required.
 - Hosted storage/RAM/bandwidth not verified; 40 GiB free recommendation unchanged.
 NEXT: Q03 — read docs/qwen4/{INVENTORY.md,COMPATIBILITY.md,manifest.json}; verify the pinned Transformers reference file and build a deterministic tiny Python reference/fixture generator with independent expected intermediates (multi-token prefix, single-token continuation, reset, compression-group boundary).
+```
+
+```text
+Task / status / date: Q03 — independent Qwen4 numerical fixtures / DONE / 2026-12-30
+Base commit and branch: 9427a0b (Q02 commit) / qwen4-q01-checkpoint
+Files changed: scripts/qwen4_reference_fixtures.py, scripts/test_qwen4_reference_fixtures.py, docs/qwen4/FIXTURES.md, docs/qwen4/fixtures/{gdn,qsa,gated_residual,ple,moe}.json, docs/qwen4/COMPATIBILITY.md (Q03 link), docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- huggingface/transformers revision 312d00aad03056da5ae56c1302b5db594b92e711; modeling_qwen4_moe.py sha256 c2db686744c4bec884daf5b17e626788e94b61a2a4828b2ac4f13bb6071d9432; masking_utils.py sha256 02b57054f1090f847466869d7e7d4d73b2a43ed7ac36c4d97dd4bc52ac70bce3; configuration_qwen4_moe.py sha256 5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a.
+- Seeds: gdn 20903 (0x51A7), qsa 38170 (0x951A), gated_residual 19473 (0x4C11), ple RNG 2846 (0xB1E) with config seed 12345, moe 782 (0x30E).
+Commands actually run and outcomes (including skips):
+- python3 scripts/qwen4_reference_fixtures.py --out docs/qwen4/fixtures -> wrote gdn.json (104,443 B), qsa.json (91,913 B), gated_residual.json (57,610 B), ple.json (89,019 B), moe.json (43,834 B); hashes recorded in docs/qwen4/FIXTURES.md.
+- python3 -m unittest discover -s scripts -p 'test_*.py' -v -> 21 tests OK (11 GGUF inspector + 10 fixture/reference tests), including exact byte reproduction of committed fixtures, provenance/tolerance/finiteness, causal conv direct formula, RMSNorm formula, GDN/QSA/HC/PLE/MoE invariants, manual literal PLE n-gram hash rows.
+- Generator internal checks: GDN prefix→continuation vs full max_abs 5.96e-8 output / 7.45e-9 state; GDN chunk vs recurrent 5.59e-9 output / 7.45e-9 state; reset output 0.0; QSA prefix-limited vs full rows 4.47e-8 with min positive group gap 0.0308663 and all indices causal/self-selecting; PLE prefix→continuation output 8.94e-8 and literal ngram IDs match; HC joins recomputed; MoE router gap 0.007996 and output sum checked.
+- python3 -m py_compile scripts/qwen4_reference_fixtures.py scripts/test_qwen4_reference_fixtures.py -> OK; JSON parse/finite checks and local doc link checks -> OK; git diff --check -> OK.
+- Skips/not run: PyTorch/Transformers are not installed in Termux, so the pinned upstream classes were NOT executed; NumPy reference is a direct transcription with internal cross-checks. No Rust changes/tests (not in Q03 scope). BF16/quantized execution is explicitly not covered. Real Qwen4 model not run.
+Expected vs observed; first discrepancy if any:
+- Partial rotary factor 0.25 with head_dim 8 gives rotary dim 2 (not 4); corrected in fixture documentation before commit. QSA reference uses rotary_dim=2 and tail state width 8 = index_dim 4 + 2*rotary_dim 2 + 2.
+- GDN chunk algorithm (pinned torch_chunk_gated_delta_rule, chunk size 3) agrees with recurrent reference within 6e-9; no math discrepancy found.
+Remaining risk or blocker:
+- Hosted verification should run the exact pinned Transformers classes on the same fixture weights/seeds/shapes to confirm the NumPy transcription before I01. Until then fixtures are independent-transcription oracles, not upstream-executed oracles.
+- Fixtures are tiny FP32 component cases, not the real Q4_K_M checkpoint; quantized/BF16 tolerances remain separate.
+- No Rust Qwen4 support yet; Q04–Q11 still required.
+NEXT: Q04 — implement split GGUF tensor access in crates/core/src/gguf.rs or a sibling module with synthetic two-shard tests, using Q02's ownership/offset facts (shard 00001 is metadata-only, 00002/00003 hold tensors).
 ```

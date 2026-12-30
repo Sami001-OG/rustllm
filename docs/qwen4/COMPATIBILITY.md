@@ -7,6 +7,8 @@ This document identifies the exact artifact, the independent reference sources, 
 
 > **Q02 update:** the real GGUF metadata and tensor inventory have now been extracted with bounded HTTP Range reads. See [`INVENTORY.md`](INVENTORY.md) and [`inventory.json`](inventory.json). This file remains the Q01 checkpoint-pinning record.
 
+> **Q03 update:** deterministic FP32 component fixtures generated independently from the pinned Transformers equations are in [`FIXTURES.md`](FIXTURES.md) and `fixtures/`.
+
 ## 1. Pinned sources
 
 | Item | Pinned value |
