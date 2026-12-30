@@ -1,0 +1,61 @@
+name: Phase 14 llama-run helper build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-helper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LLAMA_CPP_URL: https://github.com/ggml-org/llama.cpp.git
+      LLAMA_CPP_COMMIT: fd36a77cf9f29abaabf0ab43dbd0667110077e15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build pinned llama.cpp shared libraries (CPU, no weights)
+        run: |
+          set -euo pipefail
+          LLAMA_DIR="$RUNNER_TEMP/llama.cpp"
+          git init -q "$LLAMA_DIR"
+          git -C "$LLAMA_DIR" remote add origin "$LLAMA_CPP_URL"
+          git -C "$LLAMA_DIR" fetch --depth 1 origin "$LLAMA_CPP_COMMIT"
+          git -C "$LLAMA_DIR" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$LLAMA_DIR" rev-parse HEAD)" = "$LLAMA_CPP_COMMIT"
+          cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_OPENSSL=OFF
+          cmake --build "$LLAMA_DIR/build" --target llama -j "$(nproc)"
+          ls -l "$LLAMA_DIR/build/bin"
+          echo "LLAMA_DIR=$LLAMA_DIR" >> "$GITHUB_ENV"
+          echo "LLAMA_RUN_COMMIT=$LLAMA_CPP_COMMIT" >> "$GITHUB_ENV"
+
+      - name: Compile llama-run against pinned llama.cpp
+        run: |
+          set -euo pipefail
+          tools/build_llama_run.sh target/release/llama-run "$LLAMA_DIR" "$LLAMA_DIR/build"
+          ldd target/release/llama-run
+
+      - name: Smoke-check helper without weights
+        run: |
+          set -euo pipefail
+          target/release/llama-run --version
+          target/release/llama-run --help | head -25
+          set +e
+          target/release/llama-run --model /nonexistent/model.gguf --tokens 1,2 --n-gen 16 \
+            > /tmp/llama-run-missing.out 2> /tmp/llama-run-missing.err
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          cat /tmp/llama-run-missing.err
+          grep -q 'failed to load model' /tmp/llama-run-missing.err
