@@ -52,13 +52,14 @@ on:
           - "128"
           - "256"
       memory_benchmark:
-        description: "Opt-in 4 GiB cgroup v2 memory benchmark (pins Qwen2.5-7B, 4 threads, 21p/16d; skips the standard comparison)"
+        description: "Opt-in 4 GiB cgroup v2 memory benchmark (pins the selected profile and workload; skips the standard comparison)"
         type: choice
         required: true
         default: "off"
         options:
           - "off"
           - "qwen2.5-7b-4gib"
+          - "olmoe-2gib"
 
 permissions:
   contents: read
@@ -560,8 +561,8 @@ jobs:
           retention-days: 14
 
   memory-limit:
-    name: 4 GiB cgroup v2 memory limit (Qwen2.5-7B)
-    if: ${{ inputs.memory_benchmark == 'qwen2.5-7b-4gib' }}
+    name: cgroup v2 memory limit (${{ inputs.memory_benchmark }})
+    if: ${{ inputs.memory_benchmark != 'off' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -571,15 +572,37 @@ jobs:
 
       - name: Prepare fixed memory-benchmark prompt
         shell: bash
+        env:
+          PROFILE: ${{ inputs.memory_benchmark }}
         run: |
           set -euo pipefail
           mkdir -p logs results
-          python3 bench/prompts.py \
-            --tokens 21 \
-            --decode-tokens 16 \
-            --output logs/prompt.txt \
-            --parity-output logs/parity-prompt.txt \
-            --env | tee logs/prompt-context.env | tee -a "$GITHUB_ENV"
+          case "$PROFILE" in
+            qwen2.5-7b-4gib)
+              echo "MODEL_PROFILE=7B" >> "$GITHUB_ENV"
+              python3 bench/prompts.py \
+                --tokens 21 \
+                --decode-tokens 16 \
+                --output logs/prompt.txt \
+                --parity-output logs/parity-prompt.txt \
+                --env | tee logs/prompt-context.env | tee -a "$GITHUB_ENV"
+              ;;
+            olmoe-2gib)
+              echo "MODEL_PROFILE=olmoe-2gib" >> "$GITHUB_ENV"
+              printf '%s' 'The capital of France is' > logs/prompt.txt
+              cp logs/prompt.txt logs/parity-prompt.txt
+              {
+                echo "PROMPT_TOKENS=5"
+                echo "DECODE_TOKENS=8"
+                echo "CTX_SIZE=256"
+                echo "PARITY_PROMPT_TOKENS=5"
+              } | tee logs/prompt-context.env | tee -a "$GITHUB_ENV"
+              ;;
+            *)
+              echo "unsupported memory benchmark profile: $PROFILE" >&2
+              exit 1
+              ;;
+          esac
           {
             echo "PROMPT_FILE=logs/prompt.txt"
             echo "PARITY_PROMPT_FILE=logs/parity-prompt.txt"
@@ -666,31 +689,38 @@ jobs:
           sudo -n true
           cat logs/hardware.txt
 
-      - name: Fetch revision-pinned Qwen2.5-7B GGUF
+      - name: Fetch revision-pinned GGUF for selected memory profile
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/cloud_model.py --size 7B --output models/test.gguf 2>&1 | tee logs/cloud-model.log
-          ls -l models/test.gguf
+          python3 scripts/cloud_model.py --size "$MODEL_PROFILE" --output models/test.gguf 2>&1 | tee logs/cloud-model.log
           sha256sum models/test.gguf | tee logs/model-sha256.txt
+          ls -l models/test.gguf
 
-      - name: Run cold 4 GiB cgroup v2 memory benchmark
+      - name: Run cold cgroup v2 memory benchmark
         shell: bash
+        env:
+          PROFILE: ${{ inputs.memory_benchmark }}
         run: |
           set -euo pipefail
-          python3 bench/memory_limit.py \
-            -m models/test.gguf \
-            --rustllm target/release/rustllm \
-            --rustllm-bench target/release/rustllm-bench \
-            --llama-bench "$LLAMA_BENCH" \
-            --prompt-file "$PROMPT_FILE" \
-            --parity-prompt-file "$PARITY_PROMPT_FILE" \
-            --prompt-tokens 21 \
-            --decode-tokens 16 \
-            --threads 4 \
-            --ctx-size "$CTX_SIZE" \
-            --timeout 1800 \
-            -o results/memory-limit 2>&1 | tee logs/memory-limit.log
+          bench_args=(
+            -m models/test.gguf
+            --rustllm target/release/rustllm
+            --rustllm-bench target/release/rustllm-bench
+            --llama-bench "$LLAMA_BENCH"
+            --prompt-file "$PROMPT_FILE"
+            --parity-prompt-file "$PARITY_PROMPT_FILE"
+            --prompt-tokens "$PROMPT_TOKENS"
+            --decode-tokens "$DECODE_TOKENS"
+            --threads 4
+            --ctx-size "$CTX_SIZE"
+            --timeout 1800
+            -o results/memory-limit
+          )
+          if [[ "$PROFILE" == olmoe-2gib ]]; then
+            bench_args+=(--profile olmoe)
+          fi
+          python3 bench/memory_limit.py "${bench_args[@]}" 2>&1 | tee logs/memory-limit.log
 
       - name: Publish memory-limit report
         if: always()
