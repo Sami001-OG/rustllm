@@ -28,6 +28,9 @@ pub mod quant;
 pub mod scalar;
 pub mod ternary;
 
+#[cfg(feature = "gdn")]
+pub mod gdn;
+
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(target_arch = "aarch64")]

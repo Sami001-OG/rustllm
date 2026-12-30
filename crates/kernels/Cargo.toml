@@ -7,3 +7,9 @@ description = "ARM64 NEON + portable scalar inference kernels for rustllm"
 
 [dependencies]
 bytemuck = { workspace = true }
+
+[features]
+default = []
+# Standalone synthetic-tensor Gated DeltaNet state primitive; off by default
+# so default production binaries are unchanged until a caller opts in.
+gdn = []
