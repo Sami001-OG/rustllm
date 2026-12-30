@@ -1026,11 +1026,13 @@ It requires the complete GGUF on storage. The OS can retain file pages in
 memory, so process RSS alone does not measure the total cost. `--max-ram`
 guides planning; it does not impose a kernel memory limit.
 
-For dense models, combining `--stream-weights` with `--max-ram` also asks
-the OS to discard cached file pages for layers outside the estimated budget.
-The planner selects layers in model order at startup. These hints can affect
-other processes reading the same GGUF. Without an explicit budget, streaming
-only releases the process's mappings.
+For dense and MoE models, combining `--stream-weights` with `--max-ram` also
+asks the OS to discard cached file pages for layers outside the estimated
+budget. The planner selects whole layers in model order at startup, keeping
+early layers hot while the explicit budget allows; the MoE heap cache stays
+disabled in Stream mode. These hints can affect other processes reading the
+same GGUF. Without an explicit budget, streaming only releases the process's
+mappings.
 
 In the [cold 7B trial](https://github.com/Sami001-OG/rustllm/actions/runs/52711506717),
 both modes generated the same 16 tokens under a 4 GiB Linux cgroup with swap

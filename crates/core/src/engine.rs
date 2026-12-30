@@ -277,13 +277,13 @@ impl<'m, B: Backend> Engine<'m, B> {
         &self.backend
     }
 
-    /// Enable adaptive file-cache retention for dense Stream models when an
-    /// explicit CPU memory cap was provided. `retained_bytes` is the budget
-    /// left for hot layer file-cache pages after reserving scratch, KV,
+    /// Enable adaptive file-cache retention for dense and MoE Stream models
+    /// when an explicit CPU memory cap was provided. `retained_bytes` is the
+    /// budget left for hot layer file-cache pages after reserving scratch, KV,
     /// non-layer weights, active-layer working set, and runtime overhead.
     /// Ask the OS to discard file-cache pages outside this budget after
-    /// releasing their mappings. No-op for non-dense models; must be called
-    /// before prefill/decode (allocation-free afterwards).
+    /// releasing their mappings. MoE heap hot-expert caching stays disabled.
+    /// Must be called before prefill/decode (allocation-free afterwards).
     pub fn configure_stream_file_cache_budget(
         &mut self,
         retained_bytes: u64,
@@ -293,14 +293,10 @@ impl<'m, B: Backend> Engine<'m, B> {
                 "adaptive stream file cache requires RepackMode::Stream".into(),
             ));
         }
-        let policy = if self.cfg.n_expert == 0 {
-            self.model
-                .stream_plan()
-                .and_then(|p| StreamFileCachePlan::new(p, retained_bytes))
-        } else {
-            None
-        };
-        self.stream_file_cache = policy;
+        self.stream_file_cache = self
+            .model
+            .stream_plan()
+            .and_then(|p| StreamFileCachePlan::new(p, retained_bytes));
         Ok(())
     }
 
