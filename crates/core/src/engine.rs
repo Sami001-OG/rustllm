@@ -3,7 +3,9 @@ use crate::config::ModelConfig;
 use crate::error::CoreError;
 use crate::gguf::GgufFile;
 use crate::kv_cache::{KvCache, KvCacheDtype};
-use crate::model::{FfnWeights, Model, ModelWeights, MoeWeights, StreamPlan};
+use crate::model::{
+    FfnWeights, Model, ModelWeights, MoeWeights, StreamFileCachePlan, StreamPlan,
+};
 use crate::moe;
 use crate::moe_cache::{CacheAccess, MoeCacheStats, MoeHotCache};
 use crate::prefetch::MmapPrefetcher;
@@ -217,6 +219,7 @@ pub struct Engine<'m, B: Backend = CpuBackend> {
     max_seq: usize,
     prefill_batch: usize,
     pos: usize,
+    stream_file_cache: Option<StreamFileCachePlan>,
 }
 
 impl<'m> Engine<'m, CpuBackend> {
@@ -265,12 +268,40 @@ impl<'m, B: Backend> Engine<'m, B> {
             max_seq,
             prefill_batch,
             pos: 0,
+            stream_file_cache: None,
         })
     }
 
     /// Access the active execution backend.
     pub fn exec_backend(&self) -> &B {
         &self.backend
+    }
+
+    /// Enable adaptive file-cache retention for dense Stream models when an
+    /// explicit CPU memory cap was provided. `retained_bytes` is the budget
+    /// left for hot layer file-cache pages after reserving scratch, KV,
+    /// non-layer weights, active-layer working set, and runtime overhead.
+    /// Layers outside this budget are dropped from file cache after their
+    /// mapping pages are discarded. No-op for non-dense models; must be called
+    /// before prefill/decode (allocation-free afterwards).
+    pub fn configure_stream_file_cache_budget(
+        &mut self,
+        retained_bytes: u64,
+    ) -> Result<(), CoreError> {
+        if !self.model.is_streaming() {
+            return Err(CoreError::Unsupported(
+                "adaptive stream file cache requires RepackMode::Stream".into(),
+            ));
+        }
+        let policy = if self.cfg.n_expert == 0 {
+            self.model
+                .stream_plan()
+                .and_then(|p| StreamFileCachePlan::new(p, retained_bytes))
+        } else {
+            None
+        };
+        self.stream_file_cache = policy;
+        Ok(())
     }
 
     pub fn model(&self) -> &'m Model {
@@ -386,6 +417,7 @@ impl<'m, B: Backend> Engine<'m, B> {
         // the zero-copy rows; decode uses the packed sidecar).
         self.model.release_sidecar_pages();
         let stream_plan = self.model.stream_plan();
+        let stream_file_cache = self.stream_file_cache.as_ref();
         let mut off = 0usize;
         while off < total {
             let n = (total - off).min(self.prefill_batch);
@@ -404,6 +436,7 @@ impl<'m, B: Backend> Engine<'m, B> {
                     &self.prefetcher,
                     gguf,
                     stream_plan,
+                    stream_file_cache,
                     start + off,
                     chunk,
                     true,
@@ -423,6 +456,7 @@ impl<'m, B: Backend> Engine<'m, B> {
                     &self.prefetcher,
                     gguf,
                     stream_plan,
+                    stream_file_cache,
                     start + off,
                     chunk,
                     false,
@@ -465,6 +499,7 @@ impl<'m, B: Backend> Engine<'m, B> {
         validate_token_ids(&self.cfg, tokens)?;
         self.model.release_sidecar_pages();
         let stream_plan = self.model.stream_plan();
+        let stream_file_cache = self.stream_file_cache.as_ref();
         let mut off = 0usize;
         while off < total {
             let n = (total - off).min(self.prefill_batch);
@@ -480,7 +515,8 @@ impl<'m, B: Backend> Engine<'m, B> {
                 &self.prefetcher,
                 self.model.gguf(),
                 stream_plan,
-                start + off,
+                stream_file_cache,
+                    start + off,
                 chunk,
                 true,
                 true,
@@ -501,6 +537,7 @@ impl<'m, B: Backend> Engine<'m, B> {
         validate_token_ids(&self.cfg, &[token])?;
         validate_context_room(self.pos, 1, self.max_seq)?;
         let stream_plan = self.model.stream_plan();
+        let stream_file_cache = self.stream_file_cache.as_ref();
         forward_chunk(
             &self.cfg,
             &self.weights,
@@ -511,6 +548,7 @@ impl<'m, B: Backend> Engine<'m, B> {
             &self.prefetcher,
             self.model.gguf(),
             stream_plan,
+            stream_file_cache,
             self.pos,
             &[token],
             true,
@@ -554,6 +592,7 @@ fn forward_chunk<B: Backend>(
     prefetcher: &MmapPrefetcher,
     gguf: &GgufFile,
     stream_plan: Option<&StreamPlan>,
+    stream_file_cache: Option<&StreamFileCachePlan>,
     start_pos: usize,
     tokens: &[u32],
     want_logits: bool,
@@ -809,7 +848,9 @@ fn forward_chunk<B: Backend>(
         // Drop this completed layer's full weight pages before moving on so
         // resident streaming weights stay bounded to one layer plus readahead.
         if let Some(plan) = stream_plan {
-            plan.release_layer(gguf, l);
+            let evict_file_cache = stream_file_cache
+                .is_some_and(|cache| cache.evicts_layer(l));
+            plan.release_layer(gguf, l, evict_file_cache);
         }
     }
 

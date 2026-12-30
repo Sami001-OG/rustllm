@@ -414,6 +414,13 @@ fn run(args: Args) -> Result<(), String> {
         },
     )
     .map_err(|e| e.to_string())?;
+    if args.stream_weights && args.max_ram_mb.is_some() {
+        if let Some(p) = &plan {
+            engine
+                .configure_stream_file_cache_budget(p.stream_cache_bytes)
+                .map_err(|e| e.to_string())?;
+        }
+    }
     let engine_init_ms = t_engine.elapsed().as_secs_f64() * 1000.0;
 
     let vocab = tokenizer.vocab_size();

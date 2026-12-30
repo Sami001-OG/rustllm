@@ -124,6 +124,11 @@ impl TensorInfo {
 /// An mmap-backed GGUF v3 file with parsed metadata and zero-copy tensor views.
 pub struct GgufFile {
     mmap: Mmap,
+    /// Retained read-only FD for Stream-mode `posix_fadvise` range eviction.
+    /// `memmap2::Mmap` keeps the mapping alive independently of the FD, but
+    /// fadvise needs a live descriptor, so Stream loads keep the original File.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    file: Option<File>,
     version: u32,
     kvs: HashMap<String, RawKv>,
     tensors: Vec<TensorInfo>,
@@ -334,6 +339,22 @@ impl GgufFile {
         // is owned by `GgufFile`, so it outlives all tensor views.
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         Self::from_mmap(mmap, policy)
+    }
+
+    /// Like [`GgufFile::open`] but keeps the read-only file descriptor alive
+    /// alongside the mapping so Stream mode can issue range-targeted
+    /// `posix_fadvise(POSIX_FADV_DONTNEED)` calls.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn open_stream(
+        path: impl AsRef<Path>,
+        policy: AlignmentPolicy,
+    ) -> Result<Self, GgufError> {
+        let file = File::open(path.as_ref())?;
+        // SAFETY: same read-only mmap contract as `open`.
+        let mmap = unsafe { MmapOptions::new().map(&file)? };
+        let mut gguf = Self::from_mmap(mmap, policy)?;
+        gguf.file = Some(file);
+        Ok(gguf)
     }
 
     pub fn from_mmap(mmap: Mmap, policy: AlignmentPolicy) -> Result<Self, GgufError> {
@@ -562,6 +583,8 @@ impl GgufFile {
         let cacheline_aligned = all_offsets_64;
         Ok(Self {
             mmap,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            file: None,
             version,
             kvs,
             tensors,
@@ -684,6 +707,55 @@ impl GgufFile {
             // refault identical contents, so immutable slices stay valid.
             unsafe {
                 let _ = libc::madvise(addr as *mut libc::c_void, len, libc::MADV_DONTNEED);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = (offset, len);
+        }
+    }
+
+    /// Evict clean file-cache pages for a pre-aligned, validated range of this
+    /// model file only via `posix_fadvise(POSIX_FADV_DONTNEED)` (Linux/Android).
+    /// No-op when the mapping has no retained FD (non-Stream loads). Never
+    /// touches other files or global caches; no allocation.
+    #[inline]
+    pub(crate) fn advise_file_cache_dontneed(&self, offset: usize, len: usize) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::unix::io::AsRawFd;
+            let Some(file) = self.file.as_ref() else {
+                return;
+            };
+            if len == 0 {
+                return;
+            }
+            let page = self.page_size;
+            let Some(end) = offset.checked_add(len) else {
+                return;
+            };
+            if end > self.mmap.len()
+                || !offset.is_multiple_of(page)
+                || !len.is_multiple_of(page)
+            {
+                return;
+            }
+            let (Ok(off), Ok(slen)) = (
+                libc::off_t::try_from(offset),
+                libc::off_t::try_from(len),
+            ) else {
+                return;
+            };
+            // SAFETY: `file` is the open read-only descriptor backing this
+            // mapping; the range is page-aligned and wholly inside the file.
+            // fadvise returns an error code directly (does not set errno).
+            unsafe {
+                let _ = libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    off,
+                    slen,
+                    libc::POSIX_FADV_DONTNEED,
+                );
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]

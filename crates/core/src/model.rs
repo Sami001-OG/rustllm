@@ -1,3 +1,4 @@
+use crate::budget::select_cold_layers;
 use crate::config::ModelConfig;
 use crate::error::{CoreError, GgufError};
 use crate::gguf::{AlignmentPolicy, GgufFile, TensorView};
@@ -189,14 +190,17 @@ struct StreamPageRange {
 pub(crate) struct StreamPlan {
     ranges: Vec<StreamPageRange>,
     layer_starts: Vec<usize>,
+    layer_bytes: Vec<u64>,
 }
 
 impl StreamPlan {
     fn build(gguf: &GgufFile, n_layers: usize) -> Self {
         let mut counts = vec![0usize; n_layers];
+        let mut layer_bytes = vec![0u64; n_layers];
         for view in gguf.tensors() {
+            let info = view.info();
             if let Some(layer) = stream_layer_index(view.name(), n_layers) {
-                let info = view.info();
+                layer_bytes[layer] = layer_bytes[layer].saturating_add(info.byte_len as u64);
                 if gguf
                     .full_page_subrange(info.abs_offset, info.byte_len)
                     .is_some()
@@ -232,11 +236,17 @@ impl StreamPlan {
         Self {
             ranges,
             layer_starts,
+            layer_bytes,
         }
     }
 
     #[inline]
-    pub(crate) fn release_layer(&self, gguf: &GgufFile, layer: usize) {
+    pub(crate) fn layer_bytes(&self) -> &[u64] {
+        &self.layer_bytes
+    }
+
+    #[inline]
+    pub(crate) fn release_layer(&self, gguf: &GgufFile, layer: usize, evict_file_cache: bool) {
         let Some(&start) = self.layer_starts.get(layer) else {
             return;
         };
@@ -244,8 +254,34 @@ impl StreamPlan {
             return;
         };
         for r in &self.ranges[start..end] {
+            // Drop mapping residency for every completed layer first, then
+            // evict file-cache pages only for layers selected as cold.
             gguf.advise_discard_aligned(r.offset, r.len);
+            if evict_file_cache {
+                gguf.advise_file_cache_dontneed(r.offset, r.len);
+            }
         }
+    }
+}
+
+/// Per-engine bounded cold-layer subset for adaptive Stream file cache.
+pub(crate) struct StreamFileCachePlan {
+    cold: Vec<bool>,
+}
+
+impl StreamFileCachePlan {
+    pub(crate) fn new(stream: &StreamPlan, retained_bytes: u64) -> Option<Self> {
+        let cold = select_cold_layers(stream.layer_bytes(), retained_bytes);
+        if cold.iter().any(|&c| c) {
+            Some(Self { cold })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn evicts_layer(&self, layer: usize) -> bool {
+        self.cold.get(layer).copied().unwrap_or(false)
     }
 }
 
@@ -293,7 +329,20 @@ impl Model {
             ));
         }
         let path = path.as_ref();
-        let gguf = GgufFile::open(path, policy)?;
+        let gguf = {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                if repack == RepackMode::Stream {
+                    GgufFile::open_stream(path, policy)?
+                } else {
+                    GgufFile::open(path, policy)?
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                GgufFile::open(path, policy)?
+            }
+        };
         let config = ModelConfig::from_gguf(&gguf)?;
         let mut packed = PackedStore::None;
         let mut repacked_bytes = 0usize;

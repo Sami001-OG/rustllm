@@ -1333,6 +1333,13 @@ fn cmd_run(a: &Args) -> Result<(), String> {
         threads,
         a.gpu_strict,
     )?;
+    if a.stream_weights && a.max_ram_mb.is_some() {
+        if let Some(p) = &plan {
+            engine
+                .configure_stream_file_cache_budget(p.stream_cache_bytes)
+                .map_err(err_string)?;
+        }
+    }
     let mut draft_engine = if let Some(dm) = &draft_model {
         Some(
             gpu::build_engine(dm, engine_cfg.clone(), None, 0, threads, false)
@@ -1607,6 +1614,16 @@ fn print_memory_plan(p: &MemoryPlan, model_path: &str) {
         mib(p.usable_cpu_budget_bytes),
         if p.fits_cpu { "FITS" } else { "DOES NOT FIT" }
     );
+    if p.repack == PlannedRepack::Stream
+        && (p.stream_cache_bytes > 0 || p.stream_cold_layers > 0)
+    {
+        println!(
+            "  stream file cache: {:.1} MiB hot retention; {}/{} dense layers cold (range fadvise DONTNEED)",
+            mib(p.stream_cache_bytes),
+            p.stream_cold_layers,
+            p.gpu_layers_total
+        );
+    }
     if p.draft_model_bytes > 0 {
         println!(
             "  draft model:      {:.1} MiB included (weights + KV + scratch at ctx {})",

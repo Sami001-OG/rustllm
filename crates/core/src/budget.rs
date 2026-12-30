@@ -184,6 +184,13 @@ pub struct MemoryPlan {
     /// in-memory packed copy when applicable; estimated stream working set
     /// when streaming).
     pub weights_peak_bytes: u64,
+    /// Retained hot file-cache budget for adaptive Stream mode when an
+    /// explicit `max_ram_bytes` cap is supplied (0 otherwise; unchanged when
+    /// no explicit budget is provided).
+    pub stream_cache_bytes: u64,
+    /// Number of dense layers estimated as cold (evicted from file cache)
+    /// by the adaptive Stream file-cache selection.
+    pub stream_cold_layers: usize,
     pub requested_ctx: usize,
     pub planned_ctx: usize,
     pub ctx_reduced: bool,
@@ -616,6 +623,24 @@ fn cpu_weights_peak(inv: &Inventory, repack: PlannedRepack, pinned_layers: usize
     }
 }
 
+/// Choose a bounded cold subset of dense layers for adaptive Stream page-cache
+/// retention: greedily keep layers hot while their total weight bytes fit in
+/// `retained_bytes`; every other layer is marked cold and will be evicted with
+/// range-targeted `posix_fadvise(DONTNEED)` after its MADV_DONTNEED.
+pub(crate) fn select_cold_layers(layer_bytes: &[u64], retained_bytes: u64) -> Vec<bool> {
+    let mut remaining = retained_bytes;
+    let mut cold = Vec::with_capacity(layer_bytes.len());
+    for &bytes in layer_bytes {
+        if bytes > remaining {
+            cold.push(true);
+        } else {
+            remaining -= bytes;
+            cold.push(false);
+        }
+    }
+    cold
+}
+
 #[derive(Clone, Copy, Debug)]
 struct MemFit {
     dtype: KvCacheDtype,
@@ -964,6 +989,21 @@ fn plan_inventory(
         .saturating_add(chosen_fit.scratch_bytes)
         .saturating_add(overhead);
     let fits_cpu = planned_cpu_bytes <= usable_cpu;
+    let (stream_cache_bytes, stream_cold_layers) = if budget.stream_weights
+        && budget.max_ram_bytes.is_some()
+        && chosen_repack == PlannedRepack::Stream
+        && cfg.n_expert == 0
+        && fits_cpu
+    {
+        // Headroom covers non-layer weights + one active layer (`weights_peak`),
+        // KV cache, scratch, and runtime overhead (`planned_cpu_bytes`).
+        let retained = usable_cpu.saturating_sub(planned_cpu_bytes);
+        let cold = select_cold_layers(&inv.per_layer_raw_bytes, retained);
+        let cold_layers = cold.iter().filter(|&&c| c).count();
+        (retained, cold_layers)
+    } else {
+        (0, 0)
+    };
     // Update chosen fit total to include GPU-adjusted CPU footprint for
     // reporting consistency (ctx/kv stay the full-model plan).
     chosen_fit.total_bytes = planned_cpu_bytes;
@@ -1008,6 +1048,8 @@ fn plan_inventory(
         sidecar_file_bytes,
         repack: chosen_repack,
         weights_peak_bytes: weights_peak,
+        stream_cache_bytes,
+        stream_cold_layers,
         requested_ctx,
         planned_ctx: chosen_fit.ctx,
         ctx_reduced: chosen_fit.ctx < ctx_cap,
@@ -1074,6 +1116,14 @@ pub fn plan_model_path_with_draft(
     plan.draft_model_bytes = draft_bytes;
     plan.planned_cpu_bytes = plan.planned_cpu_bytes.saturating_add(draft_bytes);
     plan.fits_cpu = plan.planned_cpu_bytes <= plan.usable_cpu_budget_bytes;
+    if plan.repack == PlannedRepack::Stream && budget.max_ram_bytes.is_some() {
+        plan.stream_cache_bytes = if plan.fits_cpu {
+            plan.usable_cpu_budget_bytes
+                .saturating_sub(plan.planned_cpu_bytes)
+        } else {
+            0
+        };
+    }
     if !plan.fits_cpu {
         plan.warnings.push(format!(
             "draft model adds {:.1} MiB at context {ctx}; combined plan exceeds usable CPU budget",
@@ -1319,6 +1369,15 @@ mod tests {
     }
 
     #[test]
+    fn cold_layer_selection_is_bounded() {
+        assert_eq!(select_cold_layers(&[10, 10, 10], 30), vec![false, false, false]);
+        assert_eq!(select_cold_layers(&[10, 10, 10], 25), vec![false, false, true]);
+        assert_eq!(select_cold_layers(&[10, 10, 10], 20), vec![false, false, true]);
+        assert_eq!(select_cold_layers(&[10, 10, 10], 0), vec![true, true, true]);
+        assert_eq!(select_cold_layers(&[80, 20, 80], 100), vec![false, false, true]);
+    }
+
+    #[test]
     fn streaming_plan_accounts_working_set_and_rejects_too_tight_budget() {
         let cfg = mini_cfg();
         let inv = mini_inventory(&cfg);
@@ -1334,6 +1393,37 @@ mod tests {
         assert_eq!(plan.weights_peak_bytes, 160 * MIB);
         assert!(plan.fits_cpu);
         assert!(PlannedRepack::Stream.to_string().contains("cgroup"));
+        // Explicit max-ram reserves working-set headroom (non-layer + active
+        // layer + KV + scratch + overhead) before retaining hot file cache.
+        assert_eq!(
+            plan.stream_cache_bytes,
+            plan.usable_cpu_budget_bytes - plan.planned_cpu_bytes
+        );
+        assert_eq!(plan.stream_cold_layers, 4, "200 MiB leaves no room for layer cache");
+        // A larger explicit cap keeps a bounded prefix of layers hot.
+        let roomy = BudgetConfig {
+            max_ram_bytes: Some(450 * MIB),
+            ..budget.clone()
+        };
+        let p_roomy = plan_inventory(&cfg, &inv, &roomy, sys(4096), None, false, 0);
+        assert_eq!(
+            p_roomy.stream_cache_bytes,
+            p_roomy.usable_cpu_budget_bytes - p_roomy.planned_cpu_bytes
+        );
+        assert!(
+            p_roomy.stream_cold_layers > 0
+                && p_roomy.stream_cold_layers < cfg.n_layers,
+            "expected a bounded mixed cold subset, got {}",
+            p_roomy.stream_cold_layers
+        );
+        // Without explicit max-ram the adaptive cache is disabled/unchanged.
+        let stream_no_cap = BudgetConfig {
+            max_ram_bytes: None,
+            ..budget.clone()
+        };
+        let p_no_cap = plan_inventory(&cfg, &inv, &stream_no_cap, sys(4096), None, false, 0);
+        assert_eq!(p_no_cap.stream_cache_bytes, 0);
+        assert_eq!(p_no_cap.stream_cold_layers, 0);
         // Inevitable KV + scratch + overhead + working set can still exceed an
         // explicit budget and must be rejected.
         let tiny = BudgetConfig {

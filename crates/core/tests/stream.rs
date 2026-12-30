@@ -204,11 +204,18 @@ fn argmax(v: &[f32]) -> usize {
     best
 }
 
-fn run_sequence(path: &Path, mode: RepackMode) -> (Vec<Vec<f32>>, Vec<f32>) {
+fn run_sequence(
+    path: &Path,
+    mode: RepackMode,
+    stream_cache_budget: Option<u64>,
+) -> (Vec<Vec<f32>>, Vec<f32>) {
     let model = Model::load_with_repack(path, AlignmentPolicy::Gguf, mode).unwrap();
     assert_eq!(model.repacked_bytes(), 0);
     assert!(!model.using_pack_sidecar());
     let mut engine = Engine::new(&model, engine_cfg(0)).unwrap();
+    if let Some(budget) = stream_cache_budget {
+        engine.configure_stream_file_cache_budget(budget).unwrap();
+    }
     let vocab = model.config().n_vocab;
     let prompt = [1u32, 2, 3, 4, 5, 6];
     let mut logits = vec![0.0f32; vocab];
@@ -242,19 +249,27 @@ fn stream_two_layer_parity_and_refault_integrity() {
     let path = tmp_path("dense2");
     fs::write(&path, dense_two_layer_bytes(0x51a7_1234)).unwrap();
 
-    let (off_logits, off_verify) = run_sequence(&path, RepackMode::Off);
-    let (stream_logits, stream_verify) = run_sequence(&path, RepackMode::Stream);
-    assert_eq!(off_logits.len(), stream_logits.len());
-    for (i, (a, b)) in off_logits.iter().zip(stream_logits.iter()).enumerate() {
-        assert!(
-            max_abs(a, b) < 1e-5,
-            "stream vs off logits mismatch at step {i}: {}",
-            max_abs(a, b)
-        );
-        assert_eq!(argmax(a), argmax(b), "argmax mismatch at step {i}");
+    let (off_logits, off_verify) = run_sequence(&path, RepackMode::Off, None);
+    let (stream_logits, stream_verify) = run_sequence(&path, RepackMode::Stream, None);
+    // Explicit budget forces one dense layer hot and the other cold, exercising
+    // range-targeted posix_fadvise after MADV_DONTNEED without changing logits.
+    let (cached_logits, cached_verify) =
+        run_sequence(&path, RepackMode::Stream, Some(160 * 1024));
+    for candidate in [&stream_logits, &cached_logits] {
+        assert_eq!(off_logits.len(), candidate.len());
+        for (i, (a, b)) in off_logits.iter().zip(candidate.iter()).enumerate() {
+            assert!(
+                max_abs(a, b) < 1e-5,
+                "stream vs off logits mismatch at step {i}: {}",
+                max_abs(a, b)
+            );
+            assert_eq!(argmax(a), argmax(b), "argmax mismatch at step {i}");
+        }
     }
     assert!(max_abs(&off_verify, &stream_verify) < 1e-5);
     assert_eq!(argmax(&off_verify), argmax(&stream_verify));
+    assert!(max_abs(&off_verify, &cached_verify) < 1e-5);
+    assert_eq!(argmax(&off_verify), argmax(&cached_verify));
 
     let _ = fs::remove_file(&path);
 }
@@ -273,6 +288,27 @@ fn stream_rejected_on_unsupported_platform() {
         matches!(&err, CoreError::Unsupported(msg) if msg.contains("RepackMode::Stream")),
         "unexpected error: {err}"
     );
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn stream_cache_budget_requires_stream_model() {
+    if !stream_platform_supported() {
+        return;
+    }
+    let path = tmp_path("cache_requires_stream");
+    fs::write(&path, dense_two_layer_bytes(0x51a7_1234)).unwrap();
+    let model = Model::load_with_repack(&path, AlignmentPolicy::Gguf, RepackMode::Off).unwrap();
+    let mut engine = Engine::new(&model, engine_cfg(0)).unwrap();
+    let err = engine
+        .configure_stream_file_cache_budget(0)
+        .expect_err("adaptive file cache requires Stream mode");
+    assert!(
+        matches!(&err, CoreError::Unsupported(msg) if msg.contains("RepackMode::Stream")),
+        "unexpected error: {err}"
+    );
+    drop(engine);
+    drop(model);
     let _ = fs::remove_file(&path);
 }
 
