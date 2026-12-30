@@ -1048,6 +1048,15 @@ the same 16 generated tokens. First-token latency increased from 7.63 to
 8.97 seconds. This was one run per mode; llama-bench timed out, so that
 trial has no llama.cpp result.
 
+A [matched 4 GiB 7B run on AVX2-only EPYC 7763](bench/results/phase14_memory/52741967112/README.md)
+completed all cases without OOM or swap. With `--stream-weights --max-ram 4096`,
+rustllm matched llama.cpp's exact token IDs/text, peaked at **3,635 MiB**
+including file cache versus 3,969 MiB, read **14.473 GiB** versus 18.051 GiB,
+and finished in **41.164 s** versus 47.774 s (decode 0.5 versus 0.46 tok/s).
+llama.cpp remained faster at prefill/TTFT (5.496 versus ~2.0 tok/s; 3.822
+versus 10.311 s). This is one cold run per mode on a shared host; llama.cpp
+process VmHWM was not captured.
+
 In the [cold 2 GiB OLMoE-1B-7B trial](bench/results/phase14_olmoe/52740895420/README.md)
 on EPYC 9V74, `--stream-weights --moe-cache-mb 0` and the matched pinned
 llama.cpp helper both ran the same five prompt token IDs and eight greedy
