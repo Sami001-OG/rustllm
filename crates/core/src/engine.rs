@@ -281,8 +281,8 @@ impl<'m, B: Backend> Engine<'m, B> {
     /// explicit CPU memory cap was provided. `retained_bytes` is the budget
     /// left for hot layer file-cache pages after reserving scratch, KV,
     /// non-layer weights, active-layer working set, and runtime overhead.
-    /// Layers outside this budget are dropped from file cache after their
-    /// mapping pages are discarded. No-op for non-dense models; must be called
+    /// Ask the OS to discard file-cache pages outside this budget after
+    /// releasing their mappings. No-op for non-dense models; must be called
     /// before prefill/decode (allocation-free afterwards).
     pub fn configure_stream_file_cache_budget(
         &mut self,
@@ -516,7 +516,7 @@ impl<'m, B: Backend> Engine<'m, B> {
                 self.model.gguf(),
                 stream_plan,
                 stream_file_cache,
-                    start + off,
+                start + off,
                 chunk,
                 true,
                 true,
