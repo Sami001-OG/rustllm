@@ -511,7 +511,7 @@ fn iq4_nl_fixture_dequant_and_row_matvec_match_ggml() {
         .cycle()
         .take(64)
         .collect();
-    let mw = MatWeight::new(TensorType::IQ4_NL, &matrix, 2, 64).unwrap();
+    let mw = MatWeight::new(TensorType::IQ4_NL, matrix, 2, 64).unwrap();
     let expected_y = [-216.1875f32, 203.46875f32];
     for backend in [
         KernelBackend::Auto,
