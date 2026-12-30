@@ -1079,6 +1079,14 @@ cache to MoE and lowered total cgroup peak to **1,039 MiB** with zero
 21.618 s, and reduced decode to 0.5 tok/s. The explicit budget trades speed
 for a lower actual memory footprint; it is optional.
 
+In an [opt-in hard 1 GiB OLMoE gate](bench/results/phase16_olmoe_1gib/52755394324/README.md),
+the 4.21 GB model completed with exact baseline/llama.cpp output, zero swap
+and zero OOM. The budgeted run peaked at **479 MiB including file cache**
+(142 MiB process VmHWM), read 5.967 GiB and took 26.104 s (0.4 tok/s decode);
+matched llama.cpp took 41.705 s, read 9.608 GiB and decoded 0.445 tok/s.
+Unbudgeted streaming took 19.680 s at 0.6 tok/s with a 897 MiB cgroup peak.
+These are single cold runs on a shared Xeon 8573C host.
+
 `bench/memory_limit.py --profile olmoe` also runs a fourth cold capped CLI
 comparison with `--stream-weights --max-ram 2048 --moe-cache-mb 0` alongside
 the no-repack baseline, unbudgeted stream, bench, logits and matched llama.cpp
