@@ -3,7 +3,7 @@ use crate::config::ModelConfig;
 use crate::error::CoreError;
 use crate::gguf::GgufFile;
 use crate::kv_cache::{KvCache, KvCacheDtype};
-use crate::model::{FfnWeights, Model, ModelWeights, MoeWeights};
+use crate::model::{FfnWeights, Model, ModelWeights, MoeWeights, StreamPlan};
 use crate::moe;
 use crate::moe_cache::{CacheAccess, MoeCacheStats, MoeHotCache};
 use crate::prefetch::MmapPrefetcher;
@@ -107,6 +107,7 @@ struct EngineParts<'m> {
 fn build_engine_parts<'m>(
     model: &'m Model,
     config: &EngineConfig,
+    streaming: bool,
 ) -> Result<EngineParts<'m>, CoreError> {
     let mut cfg = model.config().clone();
     if let Some(layout) = config.rope_layout_override {
@@ -130,13 +131,19 @@ fn build_engine_parts<'m>(
             }
         }
     }
-    let cache_capacity = if cfg.n_expert > 0 && slot_stride > 0 && config.moe_cache_bytes > 0 {
+    // Stream mode keeps weights file-backed: no heap MoE hot cache and no
+    // background prefetch thread (synchronous WILLNEED stays layer-scoped).
+    let cache_capacity = if !streaming
+        && cfg.n_expert > 0
+        && slot_stride > 0
+        && config.moe_cache_bytes > 0
+    {
         (config.moe_cache_bytes / slot_stride).min(expert_instances)
     } else {
         0
     };
     let moe_cache = MoeHotCache::try_new(cache_capacity, slot_stride.max(1))?;
-    let prefetcher = if cfg.n_expert > 0 {
+    let prefetcher = if cfg.n_expert > 0 && !streaming {
         let gguf = model.gguf();
         MmapPrefetcher::new(gguf.base_addr(), gguf.bytes().len())?
     } else {
@@ -228,6 +235,12 @@ impl<'m, B: Backend> Engine<'m, B> {
         config: EngineConfig,
         backend: B,
     ) -> Result<Self, CoreError> {
+        let streaming = model.is_streaming();
+        if streaming && !backend.supports_stream_release() {
+            return Err(CoreError::Unsupported(
+                "RepackMode::Stream requires a CPU backend with raw file-backed weights".into(),
+            ));
+        }
         let EngineParts {
             cfg,
             weights,
@@ -237,7 +250,7 @@ impl<'m, B: Backend> Engine<'m, B> {
             prefetcher,
             max_seq,
             prefill_batch,
-        } = build_engine_parts(model, &config)?;
+        } = build_engine_parts(model, &config, streaming)?;
         let mut backend = backend;
         backend.prepare_model(&cfg, &weights, max_seq, prefill_batch)?;
         Ok(Self {
@@ -372,6 +385,7 @@ impl<'m, B: Backend> Engine<'m, B> {
         // before prefill reads the raw GGUF matrix rows (prefill still uses
         // the zero-copy rows; decode uses the packed sidecar).
         self.model.release_sidecar_pages();
+        let stream_plan = self.model.stream_plan();
         let mut off = 0usize;
         while off < total {
             let n = (total - off).min(self.prefill_batch);
@@ -389,6 +403,7 @@ impl<'m, B: Backend> Engine<'m, B> {
                     &mut self.moe_cache,
                     &self.prefetcher,
                     gguf,
+                    stream_plan,
                     start + off,
                     chunk,
                     true,
@@ -407,6 +422,7 @@ impl<'m, B: Backend> Engine<'m, B> {
                     &mut self.moe_cache,
                     &self.prefetcher,
                     gguf,
+                    stream_plan,
                     start + off,
                     chunk,
                     false,
@@ -448,6 +464,7 @@ impl<'m, B: Backend> Engine<'m, B> {
         validate_context_room(start, total, self.max_seq)?;
         validate_token_ids(&self.cfg, tokens)?;
         self.model.release_sidecar_pages();
+        let stream_plan = self.model.stream_plan();
         let mut off = 0usize;
         while off < total {
             let n = (total - off).min(self.prefill_batch);
@@ -462,6 +479,7 @@ impl<'m, B: Backend> Engine<'m, B> {
                 &mut self.moe_cache,
                 &self.prefetcher,
                 self.model.gguf(),
+                stream_plan,
                 start + off,
                 chunk,
                 true,
@@ -482,6 +500,7 @@ impl<'m, B: Backend> Engine<'m, B> {
         validate_logits_buffer(&self.cfg, logits_out)?;
         validate_token_ids(&self.cfg, &[token])?;
         validate_context_room(self.pos, 1, self.max_seq)?;
+        let stream_plan = self.model.stream_plan();
         forward_chunk(
             &self.cfg,
             &self.weights,
@@ -491,6 +510,7 @@ impl<'m, B: Backend> Engine<'m, B> {
             &mut self.moe_cache,
             &self.prefetcher,
             self.model.gguf(),
+            stream_plan,
             self.pos,
             &[token],
             true,
@@ -533,6 +553,7 @@ fn forward_chunk<B: Backend>(
     moe_cache: &mut MoeHotCache,
     prefetcher: &MmapPrefetcher,
     gguf: &GgufFile,
+    stream_plan: Option<&StreamPlan>,
     start_pos: usize,
     tokens: &[u32],
     want_logits: bool,
@@ -781,6 +802,14 @@ fn forward_chunk<B: Backend>(
         for t in 0..n {
             let (_, x_after) = sc.x.split_at_mut(t * ne);
             backend.add_residual(&mut x_after[..ne], &sc.proj[t * ne..(t + 1) * ne]);
+        }
+
+        // Every consumer of layer `l` (attention, norms, dense/MoE/shared FFN
+        // and biases) has completed and the backend's worker tasks have joined.
+        // Drop this completed layer's full weight pages before moving on so
+        // resident streaming weights stay bounded to one layer plus readahead.
+        if let Some(plan) = stream_plan {
+            plan.release_layer(gguf, l);
         }
     }
 

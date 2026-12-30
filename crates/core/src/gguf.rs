@@ -132,6 +132,7 @@ pub struct GgufFile {
     data_offset: usize,
     cacheline_aligned: bool,
     policy: AlignmentPolicy,
+    page_size: usize,
 }
 
 struct Reader<'a> {
@@ -266,6 +267,26 @@ impl<'a> Reader<'a> {
 fn align_up(value: usize, alignment: usize) -> Option<usize> {
     debug_assert!(alignment.is_power_of_two());
     value.checked_add(alignment - 1).map(|v| v & !(alignment - 1))
+}
+
+#[inline]
+fn align_down(value: usize, alignment: usize) -> usize {
+    debug_assert!(alignment.is_power_of_two());
+    value & !(alignment - 1)
+}
+
+/// OS page size for aligned `madvise` ranges (queried once per mapping).
+#[inline]
+fn os_page_size() -> usize {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and takes no pointers.
+        let v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if v > 0 && (v as usize).is_power_of_two() {
+            return v as usize;
+        }
+    }
+    4096
 }
 
 fn is_integer_type(ty: ValueType) -> bool {
@@ -549,6 +570,7 @@ impl GgufFile {
             data_offset,
             cacheline_aligned,
             policy,
+            page_size: os_page_size(),
         })
     }
 
@@ -589,6 +611,25 @@ impl GgufFile {
         self.mmap.as_ptr() as usize
     }
 
+    /// Largest full-page subrange `(mapping_offset, length)` contained inside
+    /// `[offset, offset + len)`; partial edge pages are excluded so adjacent
+    /// tensor or metadata bytes are never touched.
+    pub(crate) fn full_page_subrange(&self, offset: usize, len: usize) -> Option<(usize, usize)> {
+        let page = self.page_size;
+        let end = offset.checked_add(len)?;
+        if end > self.mmap.len() {
+            return None;
+        }
+        let base = self.base_addr();
+        let map_end = base.checked_add(self.mmap.len())?;
+        let aligned_start = align_up(base.checked_add(offset)?, page)?;
+        let aligned_end = align_down(base.checked_add(end)?, page);
+        if aligned_end <= aligned_start || aligned_start < base || aligned_end > map_end {
+            return None;
+        }
+        Some((aligned_start - base, aligned_end - aligned_start))
+    }
+
     pub fn tensor_infos(&self) -> &[TensorInfo] {
         &self.tensors
     }
@@ -607,6 +648,48 @@ impl GgufFile {
 
     pub fn tensors(&self) -> impl Iterator<Item = TensorView<'_>> + '_ {
         self.tensors.iter().map(move |info| TensorView { file: self, info })
+    }
+
+    /// Drop resident mapping pages for a pre-aligned, validated range using
+    /// `MADV_DONTNEED` (Linux/Android). Only mapping residency is dropped; the
+    /// kernel file page cache is not evicted, and any read refaults identical
+    /// bytes from the read-only file mapping. No allocation; failures leave
+    /// pages resident rather than failing inference.
+    #[inline]
+    pub(crate) fn advise_discard_aligned(&self, offset: usize, len: usize) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if len == 0 {
+                return;
+            }
+            let page = self.page_size;
+            let Some(end) = offset.checked_add(len) else {
+                return;
+            };
+            if end > self.mmap.len()
+                || !offset.is_multiple_of(page)
+                || !len.is_multiple_of(page)
+            {
+                return;
+            }
+            let Some(addr) = self.base_addr().checked_add(offset) else {
+                return;
+            };
+            if !addr.is_multiple_of(page) {
+                return;
+            }
+            // SAFETY: `addr` is page-aligned, `len` is a positive multiple of
+            // the OS page size, and the range lies inside this read-only
+            // file-backed mapping. DONTNEED drops clean PTEs; later reads
+            // refault identical contents, so immutable slices stay valid.
+            unsafe {
+                let _ = libc::madvise(addr as *mut libc::c_void, len, libc::MADV_DONTNEED);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = (offset, len);
+        }
     }
 
     /// Advise the OS that the pages backing tensor `name` are no longer needed

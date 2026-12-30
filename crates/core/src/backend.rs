@@ -153,6 +153,12 @@ pub trait Backend: Sync {
         let _ = new_len;
     }
 
+    /// Whether this backend can execute `RepackMode::Stream` directly from the
+    /// read-only GGUF mapping and drop completed layer pages.
+    fn supports_stream_release(&self) -> bool {
+        false
+    }
+
     fn threads(&self) -> usize;
     fn kernel_backend(&self) -> KernelBackend;
     fn resolved(&self) -> Resolved;
@@ -433,6 +439,11 @@ impl Backend for CpuBackend {
             }
         }
         Ok(())
+    }
+
+    #[inline]
+    fn supports_stream_release(&self) -> bool {
+        true
     }
 
     #[inline]

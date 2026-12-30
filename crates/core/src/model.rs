@@ -139,6 +139,12 @@ pub enum RepackMode {
     Auto,
     /// Keep every tensor as a zero-copy GGUF view (no extra memory).
     Off,
+    /// Constrained-RAM CPU streaming on Linux/Android: no sidecar/repacking;
+    /// completed layer weight ranges are dropped from mapping residency with
+    /// page-aligned `MADV_DONTNEED` (page cache is not evicted, and this is not
+    /// a hard RAM cap). Output head/embedding/norm pages and metadata stay
+    /// resident. Rejected on unsupported platforms/backends.
+    Stream,
 }
 
 /// The AMX prefill path only runs for batches of 2..=32 tokens. The model
@@ -172,11 +178,94 @@ enum PackedStore {
     Mapped(MappedPackFile),
 }
 
+#[derive(Clone, Copy)]
+struct StreamPageRange {
+    offset: usize,
+    len: usize,
+}
+
+/// Compact CSR of precomputed per-layer page-aligned discard ranges, built
+/// from tensor metadata at load with no weight-page access.
+pub(crate) struct StreamPlan {
+    ranges: Vec<StreamPageRange>,
+    layer_starts: Vec<usize>,
+}
+
+impl StreamPlan {
+    fn build(gguf: &GgufFile, n_layers: usize) -> Self {
+        let mut counts = vec![0usize; n_layers];
+        for view in gguf.tensors() {
+            if let Some(layer) = stream_layer_index(view.name(), n_layers) {
+                let info = view.info();
+                if gguf
+                    .full_page_subrange(info.abs_offset, info.byte_len)
+                    .is_some()
+                {
+                    counts[layer] += 1;
+                }
+            }
+        }
+        let mut layer_starts = Vec::with_capacity(n_layers + 1);
+        let mut total = 0usize;
+        layer_starts.push(0);
+        for &c in &counts {
+            total += c;
+            layer_starts.push(total);
+        }
+        for (i, c) in counts.iter_mut().enumerate() {
+            *c = layer_starts[i];
+        }
+        let mut ranges = vec![StreamPageRange { offset: 0, len: 0 }; total];
+        for view in gguf.tensors() {
+            let Some(layer) = stream_layer_index(view.name(), n_layers) else {
+                continue;
+            };
+            let info = view.info();
+            if let Some((offset, len)) =
+                gguf.full_page_subrange(info.abs_offset, info.byte_len)
+            {
+                let pos = counts[layer];
+                ranges[pos] = StreamPageRange { offset, len };
+                counts[layer] = pos + 1;
+            }
+        }
+        Self {
+            ranges,
+            layer_starts,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn release_layer(&self, gguf: &GgufFile, layer: usize) {
+        let Some(&start) = self.layer_starts.get(layer) else {
+            return;
+        };
+        let Some(&end) = self.layer_starts.get(layer + 1) else {
+            return;
+        };
+        for r in &self.ranges[start..end] {
+            gguf.advise_discard_aligned(r.offset, r.len);
+        }
+    }
+}
+
+fn stream_layer_index(name: &str, n_layers: usize) -> Option<usize> {
+    let rest = name.strip_prefix("blk.")?;
+    let dot = rest.find('.')?;
+    let digits = &rest[..dot];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx = digits.parse::<usize>().ok()?;
+    (idx < n_layers).then_some(idx)
+}
+
 pub struct Model {
     gguf: GgufFile,
     config: ModelConfig,
     packed: PackedStore,
     repacked_bytes: usize,
+    stream: Option<StreamPlan>,
 }
 
 impl Model {
@@ -196,84 +285,100 @@ impl Model {
         policy: AlignmentPolicy,
         repack: RepackMode,
     ) -> Result<Self, CoreError> {
+        if repack == RepackMode::Stream
+            && !cfg!(any(target_os = "linux", target_os = "android"))
+        {
+            return Err(CoreError::Unsupported(
+                "RepackMode::Stream requires Linux/Android MADV_DONTNEED support".into(),
+            ));
+        }
         let path = path.as_ref();
         let gguf = GgufFile::open(path, policy)?;
         let config = ModelConfig::from_gguf(&gguf)?;
         let mut packed = PackedStore::None;
         let mut repacked_bytes = 0usize;
-        if repack != RepackMode::Off {
-            // Prefer a valid offline sidecar next to the model: it is mapped
-            // read-only, avoiding resident duplicate packed buffers and load
-            // time. Fall back to in-memory repacking when absent/stale.
-            let sidecar = crate::packfile::default_pack_path(path);
-            match try_map_pack_file(&sidecar, path, &gguf) {
-                Ok(Some(mapped)) => {
-                    repacked_bytes = mapped.packed_bytes;
-                    packed = PackedStore::Mapped(mapped);
-                }
-                _ => {
-                    let jobs = eligible_jobs(&gguf);
-                    let untied_output = gguf.tensor("output.weight").is_some();
-                    let mut portable: HashMap<String, PackedTensorData> = HashMap::new();
-                    let mut x86: HashMap<String, rustllm_kernels::X86Packed> = HashMap::new();
-                    let mut amx: HashMap<String, rustllm_kernels::AmxPacked> = HashMap::new();
-                    // AMX tiles expand quants to int8, so cap the side allocation
-                    // to leave headroom for raw mmap pages and decode weights.
-                    let mut amx_est = 0usize;
-                    let mut amx_ok = rustllm_kernels::x86_amx_available();
-                    for (name, ty, rows, cols) in &jobs {
-                        if amx_weight_unused(name) {
-                            continue;
-                        }
-                        if matches!(ty, TensorType::Q4_K | TensorType::Q6_K) {
-                            let block = 4416usize;
-                            if rows.is_multiple_of(32) && cols.is_multiple_of(256) {
-                                amx_est = amx_est.saturating_add(
-                                    (rows / 16) * (cols / 256) * block,
-                                );
-                            } else {
-                                amx_ok = false;
+        let mut stream = None;
+        match repack {
+            RepackMode::Auto => {
+                // Prefer a valid offline sidecar next to the model: it is mapped
+                // read-only, avoiding resident duplicate packed buffers and load
+                // time. Fall back to in-memory repacking when absent/stale.
+                let sidecar = crate::packfile::default_pack_path(path);
+                match try_map_pack_file(&sidecar, path, &gguf) {
+                    Ok(Some(mapped)) => {
+                        repacked_bytes = mapped.packed_bytes;
+                        packed = PackedStore::Mapped(mapped);
+                    }
+                    _ => {
+                        let jobs = eligible_jobs(&gguf);
+                        let untied_output = gguf.tensor("output.weight").is_some();
+                        let mut portable: HashMap<String, PackedTensorData> = HashMap::new();
+                        let mut x86: HashMap<String, rustllm_kernels::X86Packed> = HashMap::new();
+                        let mut amx: HashMap<String, rustllm_kernels::AmxPacked> = HashMap::new();
+                        // AMX tiles expand quants to int8, so cap the side allocation
+                        // to leave headroom for raw mmap pages and decode weights.
+                        let mut amx_est = 0usize;
+                        let mut amx_ok = rustllm_kernels::x86_amx_available();
+                        for (name, ty, rows, cols) in &jobs {
+                            if amx_weight_unused(name) {
+                                continue;
+                            }
+                            if matches!(ty, TensorType::Q4_K | TensorType::Q6_K) {
+                                let block = 4416usize;
+                                if rows.is_multiple_of(32) && cols.is_multiple_of(256) {
+                                    amx_est = amx_est.saturating_add(
+                                        (rows / 16) * (cols / 256) * block,
+                                    );
+                                } else {
+                                    amx_ok = false;
+                                }
                             }
                         }
-                    }
-                    if amx_est > 4_500_000_000 {
-                        amx_ok = false;
-                    }
-                    for (name, ty, rows, cols) in jobs {
-                        // With an explicit output head, token_embd is only read
-                        // as raw rows by the embedding lookup; its packed copy
-                        // is never consumed by inference.
-                        if in_memory_pack_skipped(&name, untied_output) {
-                            continue;
+                        if amx_est > 4_500_000_000 {
+                            amx_ok = false;
                         }
-                        let data = gguf
-                            .tensor(&name)
-                            .ok_or_else(|| CoreError::Config(format!("missing tensor `{name}`")))?
-                            .data();
-                        if amx_ok && !amx_weight_unused(&name) {
-                            if let Some(packed) =
-                                rustllm_kernels::pack_tensor_amx(ty, data, rows, cols)
-                                    .map_err(CoreError::Kernel)?
+                        for (name, ty, rows, cols) in jobs {
+                            // With an explicit output head, token_embd is only read
+                            // as raw rows by the embedding lookup; its packed copy
+                            // is never consumed by inference.
+                            if in_memory_pack_skipped(&name, untied_output) {
+                                continue;
+                            }
+                            let data = gguf
+                                .tensor(&name)
+                                .ok_or_else(|| CoreError::Config(format!("missing tensor `{name}`")))?
+                                .data();
+                            if amx_ok && !amx_weight_unused(&name) {
+                                if let Some(packed) =
+                                    rustllm_kernels::pack_tensor_amx(ty, data, rows, cols)
+                                        .map_err(CoreError::Kernel)?
+                                {
+                                    amx.insert(name.clone(), packed);
+                                }
+                            }
+                            if let Some(packed) = rustllm_kernels::pack_tensor_x86(ty, data, rows, cols)
+                                .map_err(CoreError::Kernel)?
                             {
-                                amx.insert(name.clone(), packed);
+                                repacked_bytes += packed.len();
+                                x86.insert(name, packed);
+                                continue;
                             }
+                            let packed_data =
+                                pack_tensor(ty, data, rows, cols).map_err(CoreError::Kernel)?;
+                            repacked_bytes += packed_data.byte_len();
+                            portable.insert(name, packed_data);
                         }
-                        if let Some(packed) = rustllm_kernels::pack_tensor_x86(ty, data, rows, cols)
-                            .map_err(CoreError::Kernel)?
-                        {
-                            repacked_bytes += packed.len();
-                            x86.insert(name, packed);
-                            continue;
+                        if !portable.is_empty() || !x86.is_empty() || !amx.is_empty() {
+                            packed = PackedStore::Memory { portable, x86, amx };
                         }
-                        let packed_data =
-                            pack_tensor(ty, data, rows, cols).map_err(CoreError::Kernel)?;
-                        repacked_bytes += packed_data.byte_len();
-                        portable.insert(name, packed_data);
-                    }
-                    if !portable.is_empty() || !x86.is_empty() || !amx.is_empty() {
-                        packed = PackedStore::Memory { portable, x86, amx };
                     }
                 }
+            }
+            RepackMode::Off => {}
+            RepackMode::Stream => {
+                // Precompute page-aligned per-layer discard ranges from tensor
+                // metadata. Never probe the sidecar or pack any weights.
+                stream = Some(StreamPlan::build(&gguf, config.n_layers));
             }
         }
         let model = Self {
@@ -281,6 +386,7 @@ impl Model {
             config,
             packed,
             repacked_bytes,
+            stream,
         };
         // Validate all weight tensors eagerly so configuration errors surface
         // at load time rather than inside the first forward pass.
@@ -292,6 +398,16 @@ impl Model {
     /// when the model has no supported tensors).
     pub fn repacked_bytes(&self) -> usize {
         self.repacked_bytes
+    }
+
+    #[inline]
+    pub(crate) fn is_streaming(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn stream_plan(&self) -> Option<&StreamPlan> {
+        self.stream.as_ref()
     }
 
     #[inline]
