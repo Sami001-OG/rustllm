@@ -9,6 +9,8 @@ This document identifies the exact artifact, the independent reference sources, 
 
 > **Q03 update:** deterministic FP32 component fixtures generated independently from the pinned Transformers equations are in [`FIXTURES.md`](FIXTURES.md) and `fixtures/`.
 
+> **Q04 update:** read-only split-GGUF tensor access is implemented behind the opt-in `rustllm-core` feature `split-gguf` (`SplitGguf`, `SplitTensorView`, `SplitTensorLocation` in `crates/core/src/split_gguf.rs`). Default builds are unchanged; Q05 still needs to wire this into model configuration/loading.
+
 ## 1. Pinned sources
 
 | Item | Pinned value |

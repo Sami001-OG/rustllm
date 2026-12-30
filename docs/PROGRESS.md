@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Q04 — implement split GGUF tensor access in `crates/core/src/gguf.rs` or a sibling module; start by reading Q02 inventory ownership rules and `GgufFile::open/from_mmap`, then write synthetic two-shard tests before editing.
+NEXT: Q05 — configuration, tokenizer and load-only validation for `qwen4exp`; start by reading Q02 inventory/Q03 fixtures/Q04 split API, then inspect `crates/core/src/{config,model}.rs` and `crates/tokenizer` before changing code.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -108,4 +108,30 @@ Remaining risk or blocker:
 - Fixtures are tiny FP32 component cases, not the real Q4_K_M checkpoint; quantized/BF16 tolerances remain separate.
 - No Rust Qwen4 support yet; Q04–Q11 still required.
 NEXT: Q04 — implement split GGUF tensor access in crates/core/src/gguf.rs or a sibling module with synthetic two-shard tests, using Q02's ownership/offset facts (shard 00001 is metadata-only, 00002/00003 hold tensors).
+```
+
+```text
+Task / status / date: Q04 — split GGUF tensor access / DONE / 2026-12-30
+Base commit and branch: e393009 (Q03 commit) / qwen4-q01-checkpoint
+Files changed: crates/core/src/split_gguf.rs (new), crates/core/tests/split_gguf.rs (new), crates/core/Cargo.toml (feature + required-features test), crates/core/src/error.rs (feature-gated split errors), crates/core/src/lib.rs (feature-gated module/export), docs/qwen4/COMPATIBILITY.md (Q04 note), docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Synthetic shard fixtures in crates/core/tests/split_gguf.rs: one metadata-only shard + one tensor shard and spread 2+2 shards covering F32, Q8_0, IQ4_NL, Q4_K; uses the pinned Qwen4 shard-0-metadata-only ownership pattern from docs/qwen4/INVENTORY.md.
+- Optional Cargo feature `split-gguf` (default off) in rustllm-core; errors SplitMismatch/MissingShard/WrongModel/DuplicateTensorAcrossShards are cfg-gated so default binaries are unchanged.
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-core --release --features split-gguf --test split_gguf -> 6 passed, 0 failed.
+- cargo clippy --locked -p rustllm-core --features split-gguf --all-targets -- -D warnings -> clean.
+- cargo test --locked --workspace --release -> exit 0 (default workspace tests pass; full log in $PREFIX/tmp/opencode/qwen4-q01/q04_workspace_test.log).
+- cargo clippy --locked --workspace --all-targets -- -D warnings -> exit 0.
+- cargo build --locked --release -p rustllm-cli -> stripped AArch64 binary 761,240 bytes (limit 920,000), feature off; x86_64 size and other CI platforms NOT RUN locally (default compiled code paths are feature-gated unchanged).
+- git diff --check -> OK.
+- Skips/not run: real Q02 3-shard Qwen4 files were not loaded through the Rust split API yet (Q05 integration); no model inference; no x86_64 binary size measurement locally.
+Expected vs observed; first discrepancy if any:
+- `SplitGguf::open(&[p0,p1], Gguf)` resolves tensor names to (shard, local range), returns zero-copy views pointing inside the owning shard mmap (pointer range asserted), and matches GgufFile lookup for all synthetic tensors; `open_first` discovers `PREFIX-00001-of-0000N.gguf` siblings and reports MissingShard if a sibling is absent. Single-file open without split keys matches GgufFile behavior; single file declaring split.count=1 is accepted; malformed split metadata/counts/order/duplicates/wrong-model/truncation/bad magic/misaligned/overlap all return typed errors without panic.
+- First test failure was in the newly written overlap fixture: second tensor offset 8 hit MisalignedTensor before OverlappingTensors; fixture fixed to aligned offset 32 overlapping a 36-byte tensor. No implementation bug.
+- Memory hints `advise_tensor_dontneed` and `advise_tensor_willneed` look up the owning shard and call only that shard with local offsets; `advise_shard_range_willneed` is shard-index explicit. `open` uses GgufFile::open (MADV hints available); stream mode's FD-retained fadvise is not yet wired for split shards.
+Remaining risk or blocker:
+- Wrong-model validation compares general.architecture/general.name where present and split metadata; later shards without identity keys cannot be cryptographically tied to shard 0 in Q04. Explicit `open(paths)` trusts caller order (validated by split.no), while `open_first` validates filenames and missing siblings.
+- Q05 must wire split-gguf into config/model loading; no Qwen4 model loading yet. Stream-mode per-shard FD retention/fadvise and file-cache policies remain for Q11/I05.
+- Default x86_64 binary was not rebuilt locally; feature gating keeps default code unchanged, CI must confirm the <960,000 limit.
+NEXT: Q05 — read docs/qwen4/{INVENTORY.md,COMPATIBILITY.md,FIXTURES.md} and crates/core/src/{config,model,split_gguf}.rs plus crates/tokenizer; add opt-in qwen4exp config/tokenizer/load-only validation behind the feature path, reject unsupported dimensions/types clearly, and do not enable generation until operators are wired.
 ```

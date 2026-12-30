@@ -40,6 +40,8 @@ pub mod moe_cache;
 pub mod packfile;
 pub mod prefetch;
 pub mod sampler;
+#[cfg(feature = "split-gguf")]
+pub mod split_gguf;
 pub mod scratch;
 pub mod speculative;
 
@@ -67,6 +69,8 @@ pub use sampler::{
     fill_sampling_distribution, sample_from_distribution, sample_from_filled, sample_residual,
     sample_token, sample_token_with_history, Rng, SampleParams, SamplingScratch,
 };
+#[cfg(feature = "split-gguf")]
+pub use split_gguf::{SplitGguf, SplitTensorLocation, SplitTensorView};
 pub use scratch::Scratch;
 pub use speculative::{
     argmax_logits, verify_draft_stochastic_step, verify_greedy_logits,

@@ -10,6 +10,12 @@ rustllm-kernels = { path = "../kernels" }
 memmap2 = { workspace = true }
 bytemuck = { workspace = true }
 
+[features]
+default = []
+# Opt-in read-only split-GGUF access; kept off by default so the default CPU
+# CLI binary stays within its architecture-specific size budget.
+split-gguf = []
+
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
@@ -21,3 +27,7 @@ harness = false
 [[test]]
 name = "stream_zero_alloc"
 harness = false
+
+[[test]]
+name = "split_gguf"
+required-features = ["split-gguf"]

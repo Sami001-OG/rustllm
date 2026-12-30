@@ -21,6 +21,16 @@ pub enum GgufError {
     InvalidArray { key: String, reason: String },
     NestedTooDeep,
     StringTooLong { offset: usize, len: usize },
+    // Split-GGUF validation errors are compiled only with the opt-in feature
+    // so default CLI binaries keep their existing size budget.
+    #[cfg(feature = "split-gguf")]
+    MissingShard { expected: usize, actual: usize },
+    #[cfg(feature = "split-gguf")]
+    SplitMismatch { reason: String },
+    #[cfg(feature = "split-gguf")]
+    DuplicateTensorAcrossShards { name: String, first_shard: usize, second_shard: usize },
+    #[cfg(feature = "split-gguf")]
+    WrongModel { expected: String, actual: String, shard: usize },
 }
 
 impl fmt::Display for GgufError {
@@ -70,6 +80,23 @@ impl fmt::Display for GgufError {
             Self::StringTooLong { offset, len } => {
                 write!(f, "string length {len} at offset {offset} exceeds file bounds")
             }
+            #[cfg(feature = "split-gguf")]
+            Self::MissingShard { expected, actual } => write!(
+                f,
+                "split GGUF is missing shards: declared {expected}, found {actual}"
+            ),
+            #[cfg(feature = "split-gguf")]
+            Self::SplitMismatch { reason } => write!(f, "invalid split GGUF: {reason}"),
+            #[cfg(feature = "split-gguf")]
+            Self::DuplicateTensorAcrossShards { name, first_shard, second_shard } => write!(
+                f,
+                "tensor `{name}` appears in both shard {first_shard} and shard {second_shard}"
+            ),
+            #[cfg(feature = "split-gguf")]
+            Self::WrongModel { expected, actual, shard } => write!(
+                f,
+                "shard {shard} declares model `{actual}`, expected `{expected}`"
+            ),
         }
     }
 }
