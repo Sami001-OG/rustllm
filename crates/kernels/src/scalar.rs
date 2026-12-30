@@ -74,6 +74,18 @@ pub fn dequantize_q8_0(blocks: &[BlockQ8_0], out: &mut [f32]) {
     }
 }
 
+/// Exact reference dequantization for IQ4_NL blocks (non-linear 4-bit table).
+pub fn dequantize_iq4_nl(blocks: &[BlockIQ4NL], out: &mut [f32]) {
+    debug_assert_eq!(out.len(), blocks.len() * QK_IQ4_NL);
+    for (b, dst) in blocks.iter().zip(out.chunks_exact_mut(QK_IQ4_NL)) {
+        let d = f16_to_f32(b.d);
+        for j in 0..QK_IQ4_NL / 2 {
+            dst[j] = d * KVALUES_IQ4NL[(b.qs[j] & 0x0f) as usize] as f32;
+            dst[j + QK_IQ4_NL / 2] = d * KVALUES_IQ4NL[(b.qs[j] >> 4) as usize] as f32;
+        }
+    }
+}
+
 const TQ_POW3: [u8; 5] = [1, 3, 9, 27, 81];
 
 /// Exact reference dequantization for TQ1_0 ternary blocks (256 values/block).

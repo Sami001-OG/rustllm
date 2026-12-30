@@ -1,13 +1,14 @@
 //! Synthetic GGUF fixtures for low-bit formats (TQ1_0, TQ2_0, Q2_K, Q3_K,
-//! IQ4_XS): views, scalar-vs-SIMD dequantization parity, and tiny ternary
-//! forward-pass accuracy tests (no external model downloads required).
+//! IQ4_NL, IQ4_XS): views, scalar-vs-SIMD dequantization parity, and tiny
+//! ternary forward-pass accuracy tests (no external model downloads required).
 
 use rustllm_core::{
     default_pack_path, write_pack_file, AlignmentPolicy, Engine, EngineConfig, GgufFile,
     KvCacheDtype, Model, RepackMode, TensorType,
 };
 use rustllm_kernels::{
-    dequantize_raw, matmul_multi, scalar, ComputeContext, KernelBackend, MatWeight, QuantScratch,
+    dequantize_raw, matmul_multi, matvec, scalar, ComputeContext, KernelBackend, MatWeight,
+    QuantScratch,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -140,6 +141,12 @@ fn make_weight_bytes(ty: TensorType, rows: usize, cols: usize, state: &mut u64) 
                     }
                     blk[108..110].copy_from_slice(&rustllm_kernels::quant::f32_to_f16(0.01).to_le_bytes());
                 }
+                TensorType::IQ4_NL => {
+                    blk[0..2].copy_from_slice(&rustllm_kernels::quant::f32_to_f16(0.01).to_le_bytes());
+                    for v in &mut blk[2..18] {
+                        *v = (lcg(state) & 0xff) as u8;
+                    }
+                }
                 TensorType::IQ4_XS => {
                     blk[0..2].copy_from_slice(&rustllm_kernels::quant::f32_to_f16(0.01).to_le_bytes());
                     for v in &mut blk[2..136] {
@@ -222,13 +229,14 @@ fn lowbit_gguf_views_and_dequant_parity() {
         TensorType::TQ2_0,
         TensorType::Q2_K,
         TensorType::Q3_K,
+        TensorType::IQ4_NL,
         TensorType::IQ4_XS,
     ];
     let mut tensors = Vec::new();
     for (i, ty) in types.iter().enumerate() {
         let bb = ty.block_bytes().unwrap();
         let data = make_weight_bytes(*ty, 2, 256, &mut state);
-        assert_eq!(data.len(), 2 * bb);
+        assert_eq!(data.len(), 2 * (256 / ty.block_elems().unwrap()) * bb);
         tensors.push((format!("t.{i}"), vec![256u64, 2u64], *ty, data));
     }
     let bytes = build_gguf(&llm_meta(), &tensors);
@@ -259,6 +267,10 @@ fn lowbit_gguf_views_and_dequant_parity() {
             TensorType::Q3_K => {
                 assert_eq!(view.as_q3_k().unwrap().len(), 2);
                 scalar::dequantize_q3_k(view.as_q3_k().unwrap(), &mut reference);
+            }
+            TensorType::IQ4_NL => {
+                assert_eq!(view.as_iq4_nl().unwrap().len(), 16);
+                scalar::dequantize_iq4_nl(view.as_iq4_nl().unwrap(), &mut reference);
             }
             TensorType::IQ4_XS => {
                 assert_eq!(view.as_iq4_xs().unwrap().len(), 2);
@@ -383,7 +395,7 @@ fn dequant_fallback_matvec_matches_dequantized_reference() {
     let x: Vec<f32> = (0..cols)
         .map(|i| (i as f32 * 0.017).sin() * 0.5 + 0.1)
         .collect();
-    for ty in [TensorType::Q2_K, TensorType::Q3_K, TensorType::IQ4_XS] {
+    for ty in [TensorType::Q2_K, TensorType::Q3_K, TensorType::IQ4_NL, TensorType::IQ4_XS] {
         let data = make_weight_bytes(ty, rows, cols, &mut state);
         let mut deq = vec![0.0f32; rows * cols];
         dequantize_raw(ty, &data, &mut deq).unwrap();
@@ -416,6 +428,107 @@ fn dequant_fallback_matvec_matches_dequantized_reference() {
                     assert!((y2[t * rows + r] - y[r]).abs() < 1e-4);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn iq4_nl_model_forward_matches_scalar_and_f32_reference() {
+    let mut state = 0x1357_9bdf_2468_ace0u64;
+    let bytes = ternary_model_bytes(TensorType::IQ4_NL, &mut state);
+    let auto = run_logits(&bytes, rustllm_kernels::KernelBackend::Auto);
+    let scalar = run_logits(&bytes, rustllm_kernels::KernelBackend::Scalar);
+    let f32_ref = run_logits(&bytes, rustllm_kernels::KernelBackend::F32Dequant);
+    assert!(auto.iter().all(|v| v.is_finite()));
+    for (&a, &b) in auto.iter().zip(scalar.iter()) {
+        assert!((a - b).abs() < 1e-4, "IQ4_NL Auto vs Scalar: {a} vs {b}");
+    }
+    let cs = cosine(&auto, &scalar);
+    assert!(cs >= 0.9999, "IQ4_NL scalar vs Auto cosine={cs}");
+    let cf = cosine(&auto, &f32_ref);
+    assert!(cf >= 0.9999, "IQ4_NL Auto vs F32Dequant cosine={cf}");
+}
+
+#[test]
+fn iq4_nl_fixture_dequant_and_row_matvec_match_ggml() {
+    // Independent ggml fixture: three block_iq4_nl records (f16 d + 16 bytes)
+    // decoded with ggml's dequantize_row_iq4_nl and kvalues_iq4nl table.
+    const RAW: [u8; 54] = [
+        0x00, 0x38, 0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b,
+        0x3c, 0x2d, 0x1e, 0x0f, 0x00, 0x3e, 0x53, 0x0a, 0xb1, 0x68, 0x1f, 0xc6, 0x7d, 0x24,
+        0xdb, 0x82, 0x39, 0xe0, 0x97, 0x4e, 0xf5, 0xac, 0x00, 0xb4, 0x21, 0x56, 0x8b, 0xb0,
+        0xe5, 0x1a, 0x4f, 0x74, 0xa9, 0xde, 0x03, 0x38, 0x6d, 0x92, 0xc7, 0xfc,
+    ];
+    const EXPECTED: [f32; 96] = [
+        -63.5, -52.0, -41.5, -32.5, -24.5, -17.5, -11.0, -5.0,
+        0.5, 6.5, 12.5, 19.0, 26.5, 34.5, 44.5, 56.5,
+        56.5, 44.5, 34.5, 26.5, 19.0, 12.5, 6.5, 0.5,
+        -5.0, -11.0, -17.5, -24.5, -32.5, -41.5, -52.0, -63.5,
+        -97.5, 37.5, -156.0, 1.5, 169.5, -33.0, 103.5, -73.5,
+        57.0, -124.5, 19.5, -190.5, -15.0, 133.5, -52.5, 79.5,
+        -52.5, -190.5, 57.0, -33.0, -156.0, 79.5, -15.0, -124.5,
+        103.5, 1.5, -97.5, 133.5, 19.5, -73.5, 169.5, 37.5,
+        26.0, 5.5, -9.5, 31.75, 8.75, -6.25, -28.25, 12.25,
+        -3.25, -22.25, 16.25, -0.25, -17.25, 20.75, 2.5, -13.25,
+        20.75, 8.75, -0.25, -9.5, -22.25, 26.0, 12.25, 2.5,
+        -6.25, -17.25, 31.75, 16.25, 5.5, -3.25, -13.25, -28.25,
+    ];
+    assert_eq!(TensorType::IQ4_NL.block_elems(), Some(32));
+    assert_eq!(TensorType::IQ4_NL.block_bytes(), Some(18));
+    assert!(TensorType::IQ4_NL.supports_dequant());
+    assert!(TensorType::IQ4_NL.supports_matvec());
+    assert_eq!(core::mem::size_of::<rustllm_core::BlockIQ4NL>(), 18);
+
+    let mut decoded = vec![0.0f32; 96];
+    dequantize_raw(TensorType::IQ4_NL, &RAW, &mut decoded).unwrap();
+    assert_eq!(decoded, EXPECTED);
+
+    let blocks = [
+        rustllm_core::BlockIQ4NL {
+            d: 0x3800,
+            qs: [0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b, 0x3c, 0x2d, 0x1e, 0x0f],
+        },
+        rustllm_core::BlockIQ4NL {
+            d: 0x3e00,
+            qs: [0x53, 0x0a, 0xb1, 0x68, 0x1f, 0xc6, 0x7d, 0x24, 0xdb, 0x82, 0x39, 0xe0, 0x97, 0x4e, 0xf5, 0xac],
+        },
+        rustllm_core::BlockIQ4NL {
+            d: 0xb400,
+            qs: [0x21, 0x56, 0x8b, 0xb0, 0xe5, 0x1a, 0x4f, 0x74, 0xa9, 0xde, 0x03, 0x38, 0x6d, 0x92, 0xc7, 0xfc],
+        },
+    ];
+    let mut scalar_decoded = vec![0.0f32; 96];
+    scalar::dequantize_iq4_nl(&blocks, &mut scalar_decoded);
+    assert_eq!(scalar_decoded, EXPECTED);
+
+    // Two rows of 64 columns: [block0, block1] and [block2, block0].
+    let mut matrix = Vec::with_capacity(72);
+    matrix.extend_from_slice(&RAW[..36]);
+    matrix.extend_from_slice(&RAW[36..]);
+    matrix.extend_from_slice(&RAW[..18]);
+    let x: Vec<f32> = [0.25f32, -0.5, 1.0, 1.5, -0.75, 2.0, -1.0, 0.125]
+        .into_iter()
+        .cycle()
+        .take(64)
+        .collect();
+    let mw = MatWeight::new(TensorType::IQ4_NL, &matrix, 2, 64).unwrap();
+    let expected_y = [-216.1875f32, 203.46875f32];
+    for backend in [
+        KernelBackend::Auto,
+        KernelBackend::Scalar,
+        KernelBackend::F32Dequant,
+    ] {
+        let ctx = ComputeContext::new(backend, 1).unwrap();
+        let mut scratch = QuantScratch::try_new(64, 1).unwrap();
+        let mut y = vec![0.0f32; 2];
+        matvec(&ctx, &mw, &x, &mut y, &mut scratch).unwrap();
+        for r in 0..2 {
+            assert!(
+                (y[r] - expected_y[r]).abs() < 1e-4,
+                "IQ4_NL row matvec {backend:?} row {r}: {} vs {}",
+                y[r],
+                expected_y[r]
+            );
         }
     }
 }

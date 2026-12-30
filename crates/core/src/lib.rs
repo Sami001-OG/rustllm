@@ -76,6 +76,6 @@ pub use speculative::{
 
 // Re-export quantization layouts so downstream crates only need `rustllm-core`.
 pub use rustllm_kernels::quant::{
-    BlockIQ4XS, BlockQ2_K, BlockQ3_K, BlockQ4_0, BlockQ4_1, BlockQ4_K, BlockQ5_0, BlockQ5_1,
-    BlockQ5_K, BlockQ6_K, BlockQ8_0, BlockQ8_K, BlockTQ1_0, BlockTQ2_0, TensorType,
+    BlockIQ4NL, BlockIQ4XS, BlockQ2_K, BlockQ3_K, BlockQ4_0, BlockQ4_1, BlockQ4_K, BlockQ5_0,
+    BlockQ5_1, BlockQ5_K, BlockQ6_K, BlockQ8_0, BlockQ8_K, BlockTQ1_0, BlockTQ2_0, TensorType,
 };

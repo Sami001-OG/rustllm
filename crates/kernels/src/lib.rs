@@ -420,6 +420,7 @@ pub fn dequantize_raw(ty: TensorType, bytes: &[u8], out: &mut [f32]) -> Result<(
         TensorType::Q8_K => scalar::dequantize_q8_k(cast_blocks(bytes)?, out),
         TensorType::Q2_K => dequantize_q2_k_dispatch(bytes, out)?,
         TensorType::Q3_K => dequantize_q3_k_dispatch(bytes, out)?,
+        TensorType::IQ4_NL => scalar::dequantize_iq4_nl(cast_blocks(bytes)?, out),
         TensorType::IQ4_XS => dequantize_iq4_xs_dispatch(bytes, out)?,
         TensorType::TQ1_0 => dequantize_tq1_0_dispatch(bytes, out)?,
         TensorType::TQ2_0 => dequantize_tq2_0_dispatch(bytes, out)?,
@@ -443,6 +444,7 @@ fn is_dequant_fallback_type(ty: TensorType) -> bool {
         ty,
         TensorType::Q2_K
             | TensorType::Q3_K
+            | TensorType::IQ4_NL
             | TensorType::IQ4_XS
             | TensorType::BF16
             | TensorType::Q8_K

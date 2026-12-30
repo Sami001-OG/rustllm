@@ -147,6 +147,15 @@ pub struct BlockQ3_K {
     pub d: u16,
 }
 
+/// IQ4_NL block: f16 scale d and 16 bytes of non-linear 4-bit quants.
+/// 32 elements, 18 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct BlockIQ4NL {
+    pub d: u16,
+    pub qs: [u8; QK_IQ4_NL / 2],
+}
+
 /// IQ4_XS block: f16 scale d, 16-bit high scale bits, 4 low-scale bytes,
 /// 128 bytes of non-linear 4-bit quants. 256 elements, 136 bytes.
 #[repr(C)]
@@ -169,7 +178,7 @@ macro_rules! impl_zero_default {
 }
 impl_zero_default!(
     BlockQ4_0, BlockQ4_1, BlockQ5_0, BlockQ5_1, BlockQ8_0, BlockQ4_K, BlockQ5_K, BlockQ6_K,
-    BlockQ8_K, BlockTQ1_0, BlockTQ2_0, BlockQ2_K, BlockQ3_K, BlockIQ4XS
+    BlockQ8_K, BlockTQ1_0, BlockTQ2_0, BlockQ2_K, BlockQ3_K, BlockIQ4NL, BlockIQ4XS
 );
 
 // Compile-time layout checks: these must match ggml-common.h byte for byte.
@@ -187,6 +196,7 @@ const _: () = {
     assert!(core::mem::size_of::<BlockTQ2_0>() == 66);
     assert!(core::mem::size_of::<BlockQ2_K>() == 84);
     assert!(core::mem::size_of::<BlockQ3_K>() == 110);
+    assert!(core::mem::size_of::<BlockIQ4NL>() == 18);
     assert!(core::mem::size_of::<BlockIQ4XS>() == 136);
     assert!(core::mem::align_of::<BlockQ8_K>() == 4);
 };
@@ -308,7 +318,8 @@ impl TensorType {
         Some(match self {
             Self::F32 | Self::F16 | Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::F64
             | Self::BF16 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 => 32,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1
+            | Self::IQ4_NL => 32,
             Self::Q2_K | Self::Q3_K | Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::Q8_K => 256,
             Self::IQ4_XS => 256,
             Self::TQ1_0 | Self::TQ2_0 => 256,
@@ -421,6 +432,7 @@ impl TensorType {
                 | Self::TQ2_0
                 | Self::Q2_K
                 | Self::Q3_K
+                | Self::IQ4_NL
                 | Self::IQ4_XS
                 | Self::BF16
                 | Self::Q8_K
@@ -445,6 +457,7 @@ impl TensorType {
                 | Self::Q8_K
                 | Self::Q2_K
                 | Self::Q3_K
+                | Self::IQ4_NL
                 | Self::IQ4_XS
                 | Self::TQ1_0
                 | Self::TQ2_0
