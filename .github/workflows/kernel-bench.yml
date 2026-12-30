@@ -1,19 +1,113 @@
-name: x86 VNNI kernel bench
+name: phase14 cgroup v2 probe (temporary)
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  bench:
+  probe:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: CPU
-        run: lscpu | grep -E 'Model name|Flags' | cut -c1-260
-      - name: AVX2 parity and paired tile timing
+      - name: Host, identity, cgroup permissions
         run: |
-          cargo test --release --locked -p rustllm-kernels --lib -- --nocapture
-          cargo test --release --locked -p rustllm-kernels --lib benchmark_avx2_q4_prefill_tiles -- --ignored --nocapture
-      - name: Isolated VNNI kernel timing
-        run: cargo test --release --locked -p rustllm-kernels --lib benchmark_vnni_kernels -- --ignored --nocapture
+          set -euo pipefail
+          uname -a
+          id
+          sudo -n id
+          cat /proc/self/cgroup
+          findmnt -no TARGET,FSTYPE,OPTIONS /sys/fs/cgroup || mount | grep cgroup
+          stat -c '%A %a %U:%G %n' /sys/fs/cgroup
+          for f in /sys/fs/cgroup/cgroup.controllers /sys/fs/cgroup/cgroup.subtree_control /sys/fs/cgroup/cgroup.procs; do
+            stat -c '%A %a %U:%G %n' "$f"
+            test -w "$f" && echo "  runner_writable=yes" || echo "  runner_writable=no"
+          done
+          echo "root_controllers=$(cat /sys/fs/cgroup/cgroup.controllers)"
+          echo "root_subtree_control=$(cat /sys/fs/cgroup/cgroup.subtree_control)"
+      - name: Probe own child cgroup
+        run: |
+          set -euo pipefail
+          CG="phase14-probe-${GITHUB_RUN_ID}-$$"
+          CGPATH="/sys/fs/cgroup/$CG"
+          WORKDIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/phase14-probe.XXXXXX")"
+          SCRATCH="$WORKDIR/scratch.bin"
+          PROBE="$WORKDIR/read_probe.py"
+          cleanup() {
+            set +e
+            if [ -n "${CGPATH:-}" ] && [ -d "$CGPATH" ]; then
+              sudo rmdir "$CGPATH"
+            fi
+            rm -rf "$WORKDIR"
+          }
+          trap cleanup EXIT
+          echo "own_child=$CGPATH"
+          echo "runner_uid=$(id -u) runner_gid=$(id -g)"
+          sudo mkdir "$CGPATH"
+          echo "created_own_child=yes"
+          echo "--- child permissions ---"
+          stat -c '%A %a %U:%G %n' "$CGPATH"
+          for f in cgroup.controllers cgroup.subtree_control cgroup.procs memory.max memory.swap.max memory.current memory.peak memory.stat memory.events io.stat; do
+            if [ -e "$CGPATH/$f" ]; then
+              stat -c '%A %a %U:%G %n' "$CGPATH/$f"
+              test -w "$CGPATH/$f" && echo "  runner_writable=yes" || echo "  runner_writable=no"
+            else
+              echo "missing $CGPATH/$f"
+            fi
+          done
+          echo "child_controllers=$(cat "$CGPATH/cgroup.controllers")"
+          for f in memory.max memory.swap.max; do
+            test -e "$CGPATH/$f" || { echo "FATAL missing $f"; exit 1; }
+          done
+          echo 4294967296 | sudo tee "$CGPATH/memory.max"
+          echo 0 | sudo tee "$CGPATH/memory.swap.max"
+          echo "configured memory.max=$(cat "$CGPATH/memory.max") memory.swap.max=$(cat "$CGPATH/memory.swap.max")"
+          echo "--- baseline child state ---"
+          for f in memory.current memory.peak memory.swap.current memory.events memory.stat io.stat; do
+            if [ -e "$CGPATH/$f" ]; then
+              echo "## $f"
+              cat "$CGPATH/$f"
+            else
+              echo "## $f MISSING"
+            fi
+          done
+          dd if=/dev/zero of="$SCRATCH" bs=1M count=4 status=none
+          sync "$SCRATCH" || true
+          cat > "$PROBE" <<'PY'
+          import os, sys
+          path = sys.argv[1]
+          fd = os.open(path, os.O_RDONLY)
+          os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+          first = os.read(fd, 2 * 1024 * 1024)
+          second = os.read(fd, 2 * 1024 * 1024)
+          eof = os.read(fd, 1)
+          os.close(fd)
+          cg = [l.strip() for l in open("/proc/self/cgroup") if l.startswith("0::")][0]
+          print(f"probe euid={os.geteuid()} egid={os.getegid()} cgroup={cg} read_bytes={len(first)+len(second)} eof_len={len(eof)}")
+          PY
+          UIDV="$(id -u)"
+          GIDV="$(id -g)"
+          sudo -- sh -c '
+            CGPATH="$1"; SCRATCH="$2"; PROBE="$3"; UIDV="$4"; GIDV="$5"
+            echo $$ > "$CGPATH/cgroup.procs"
+            exec setpriv --reuid="$UIDV" --regid="$GIDV" --clear-groups python3 "$PROBE" "$SCRATCH"
+          ' sh "$CGPATH" "$SCRATCH" "$PROBE" "$UIDV" "$GIDV"
+          echo "--- after unprivileged read ---"
+          for f in memory.current memory.peak memory.swap.current memory.events memory.stat io.stat; do
+            if [ -e "$CGPATH/$f" ]; then
+              echo "## $f"
+              cat "$CGPATH/$f"
+            else
+              echo "## $f MISSING"
+            fi
+          done
+          echo "## cgroup.procs"
+          cat "$CGPATH/cgroup.procs"
+          echo "--- remove own child only ---"
+          sudo rmdir "$CGPATH"
+          if [ -e "$CGPATH" ]; then
+            echo "cleanup_failed=$CGPATH"
+            exit 1
+          else
+            echo "own_child_removed=yes"
+          fi
+          rm -rf "$WORKDIR"
+          trap - EXIT
