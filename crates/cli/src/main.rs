@@ -736,14 +736,13 @@ fn cmd_logits(a: &Args) -> Result<(), String> {
     for (idx, &val) in logits.iter().enumerate() {
         let pos = top
             .iter()
-            .position(|&(_, cur)| {
-                val.partial_cmp(&cur).unwrap_or(std::cmp::Ordering::Equal)
-                    == std::cmp::Ordering::Greater
-            })
+            .position(|&(_, cur)| val > cur)
             .unwrap_or(top.len());
         if pos < 5 {
+            if top.len() == 5 {
+                top.pop();
+            }
             top.insert(pos, (idx, val));
-            top.truncate(5);
         }
     }
     println!("tokens={} ids={ids:?}\ntop5={top:?}", ids.len());
