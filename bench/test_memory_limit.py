@@ -86,6 +86,8 @@ class CgroupParsingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "memory.max").write_text(f"{ml.MEMORY_LIMIT_BYTES}\n")
+            high = ml.MEMORY_LIMIT_BYTES - 128 * 1024 ** 2
+            (root / "memory.high").write_text(f"{high}\n")
             (root / "memory.swap.max").write_text("0\n")
             (root / "cgroup.controllers").write_text("memory io\n")
             (root / "memory.peak").write_text(str(3 * 1024 ** 3) + "\n")
@@ -105,6 +107,8 @@ class CgroupParsingTest(unittest.TestCase):
             self.assertTrue(metrics["peak_at_or_below_limit"])
             self.assertEqual(metrics["peak_over_configured_max_bytes"], 0)
             self.assertEqual(metrics["configured_memory_max_bytes"], ml.MEMORY_LIMIT_BYTES)
+            self.assertEqual(metrics["enforcement"]["memory_high_bytes"], high)
+            self.assertEqual(metrics["enforcement"]["memory_high_raw"], str(high))
             self.assertTrue(metrics["oom"])
             self.assertTrue(metrics["oom_killed"])
             self.assertEqual(metrics["oom_kill"], 1)
@@ -147,6 +151,18 @@ class CgroupParsingTest(unittest.TestCase):
             for name in ("memory.current", "memory.events", "memory.stat", "cgroup.procs"):
                 (root / name).write_text("0\n")
             with self.assertRaises(ml.UnsupportedError):
+                ml.read_cgroup_metrics(root, ml.MEMORY_LIMIT_BYTES)
+
+    def test_read_metrics_rejects_non_integer_memory_high(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "memory.max").write_text(f"{ml.MEMORY_LIMIT_BYTES}\n")
+            (root / "memory.high").write_text("not-a-number\n")
+            (root / "memory.swap.max").write_text("0\n")
+            (root / "cgroup.controllers").write_text("memory io\n")
+            for name in ("memory.peak", "memory.current", "memory.events", "memory.stat", "io.stat", "cgroup.procs"):
+                (root / name).write_text("0\n")
+            with self.assertRaisesRegex(ml.UnsupportedError, "memory.high"):
                 ml.read_cgroup_metrics(root, ml.MEMORY_LIMIT_BYTES)
 
     def test_prepare_root_fails_closed_without_cgroup2_mount(self):
@@ -347,6 +363,33 @@ class StatsAndParityTest(unittest.TestCase):
         )
         self.assertNotIn("--prompt-file", olmoe_logits)
 
+        # Qwen default commands are unchanged (no cache override); OLMoE profile
+        # explicitly disables the heap MoE cache for baseline and stream runs/logits.
+        self.assertIsNone(ml.PROFILES["qwen"].get("moe_cache_mb"))
+        self.assertEqual(ml.PROFILES["olmoe"].get("moe_cache_mb"), 0)
+        self.assertNotIn("--moe-cache-mb", base)
+        self.assertNotIn("--moe-cache-mb", base_logits)
+        olmoe_base = ml.build_run_cmd(
+            rustllm, model, prompt, 8, 4, 256, stream=False, moe_cache_mb=0,
+        )
+        olmoe_stream = ml.build_run_cmd(
+            rustllm, model, prompt, 8, 4, 256, stream=True, moe_cache_mb=0,
+        )
+        for cmd in (olmoe_base, olmoe_stream):
+            self.assertEqual(cmd.count("--moe-cache-mb"), 1)
+            self.assertEqual(cmd[cmd.index("--moe-cache-mb") + 1], "0")
+        olmoe_base_logits = ml.build_logits_cmd(
+            rustllm, model, prompt, 4, 256, Path("/out/c.bin"), stream=False,
+            token_ids=[510, 5347, 273, 6181, 310], moe_cache_mb=0,
+        )
+        olmoe_stream_logits = ml.build_logits_cmd(
+            rustllm, model, prompt, 4, 256, Path("/out/d.bin"), stream=True,
+            token_ids=[510, 5347, 273, 6181, 310], moe_cache_mb=0,
+        )
+        for cmd in (olmoe_base_logits, olmoe_stream_logits):
+            self.assertEqual(cmd.count("--moe-cache-mb"), 1)
+            self.assertEqual(cmd[cmd.index("--moe-cache-mb") + 1], "0")
+
     def test_tokenize_prompt_ids_uses_cli_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             tok = Path(tmp) / "fake-rustllm"
@@ -407,6 +450,38 @@ class StatsAndParityTest(unittest.TestCase):
                     require_zero_moe_cache=True,
                 )
 
+    def test_text_parity_ignores_auxiliary_validation_failure_but_not_bad_run(self):
+        stats = {"generated": 8, "decode_tokens": 7}
+        baseline = {
+            "exit_status": 0, "launch_error": None, "timed_out": False,
+            "oom_killed": False, "procs_remaining": [], "stdout": "same\n",
+            "run_stats": stats, "ok": False,
+            "validation_error": "moe_cache_capacity=16 (expected 0)",
+        }
+        stream = {
+            **baseline, "ok": True, "validation_error": None,
+        }
+        self.assertTrue(ml.run_execution_eligible_for_text_parity(baseline, 8))
+        parity = ml.compare_run_text_parity(baseline, stream, 8)
+        self.assertIsNotNone(parity)
+        self.assertTrue(parity["exact_match"])
+        # Auxiliary validation failure remains visible/failing on the case.
+        self.assertFalse(baseline["ok"])
+        for patch in (
+            {"exit_status": -9},
+            {"timed_out": True},
+            {"oom_killed": True},
+            {"launch_error": "failed to start"},
+            {"procs_remaining": ["123"]},
+            {"run_stats": None},
+            {"run_stats": {"generated": 7, "decode_tokens": 7}},
+            {"run_stats": {"generated": 8, "decode_tokens": 6}},
+        ):
+            bad = {**baseline, **patch}
+            self.assertFalse(ml.run_execution_eligible_for_text_parity(bad, 8), patch)
+            self.assertIsNone(ml.compare_run_text_parity(bad, stream, 8), patch)
+            self.assertIsNone(ml.compare_run_text_parity(stream, bad, 8), patch)
+
     def test_report_exposes_vmhwm_wall_read_gib_and_budget_parity(self):
         with tempfile.TemporaryDirectory() as tmp:
             summary = {
@@ -431,6 +506,17 @@ class StatsAndParityTest(unittest.TestCase):
                         "vm_hwm_mib": 590.3, "prefill_tok_s": 2.0,
                         "ttft_ms": 10299.0, "decode_tok_s": 0.1, "generated": 16,
                     },
+                }, {
+                    "name": "stream-weights-bench",
+                    "exit_status": 0, "oom_killed": False,
+                    "peak_memory_mib": 3968.96, "peak_at_or_below_limit": True,
+                    "peak_over_configured_max_bytes": 0,
+                    "swap_current_bytes": 0,
+                    "storage_read_mib": 67751.6, "storage_read_gib": 66.164,
+                    "storage_read_device": "259:0",
+                    "storage_read_source": "single_device_fallback",
+                    "duration_s": 150.2,
+                    "parsed": {"peak_rss_mb": 595.77},
                 }],
                 "parity": {
                     "text": {"exact_match": True, "baseline_bytes": 17, "stream_bytes": 17},
@@ -451,6 +537,7 @@ class StatsAndParityTest(unittest.TestCase):
             self.assertIn("62.172", report)
             self.assertIn("--max-ram 4096", report)
             self.assertIn("budget `16`", report)
+            self.assertIn("595.77 (bench peak_rss_mb surrogate)", report)
 
     def test_report_describes_olmoe_2gib_gate_without_budget_run(self):
         with tempfile.TemporaryDirectory() as tmp:

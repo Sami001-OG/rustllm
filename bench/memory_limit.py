@@ -61,6 +61,7 @@ PROFILES = {
         "default_threads": 4,
         "include_max_ram_run": True,
         "expected_prompt_ids": None,
+        "moe_cache_mb": None,
     },
     "olmoe": {
         "label": "OLMoE-1B-7B gate",
@@ -72,6 +73,7 @@ PROFILES = {
         "default_threads": 4,
         "include_max_ram_run": False,
         "expected_prompt_ids": (510, 5347, 273, 6181, 310),
+        "moe_cache_mb": 0,
     },
 }
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
@@ -266,6 +268,20 @@ def read_cgroup_metrics(
     """Collect post-run kernel accounting while the fresh cgroup still exists."""
     cg_dir = Path(cg_dir)
     enforcement = read_enforcement(cg_dir, expected_limit_bytes)
+    high_path = cg_dir / "memory.high"
+    if high_path.exists():
+        try:
+            high_raw = high_path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise UnsupportedError(f"cannot read memory.high ({high_path}): {exc}") from exc
+        enforcement["memory_high_raw"] = high_raw
+        if high_raw != "max":
+            try:
+                enforcement["memory_high_bytes"] = int(high_raw)
+            except ValueError as exc:
+                raise UnsupportedError(
+                    f"memory.high ({high_path}) is not an integer or max: {high_raw!r}"
+                ) from exc
     peak = read_required_int(cg_dir / "memory.peak", "memory.peak")
     current = read_required_int(cg_dir / "memory.current", "memory.current")
     try:
@@ -635,6 +651,7 @@ class CgroupManager:
             enforcement = read_enforcement(path, limit)
             if limit == self.limit_bytes and high > 0:
                 enforcement["memory_high_bytes"] = high
+                enforcement["memory_high_raw"] = str(high)
         except Exception:
             try:
                 privileged_rmdir(path)
@@ -932,6 +949,7 @@ def verify_kernel_enforcement(manager: CgroupManager, probe_dir: Path) -> dict:
 def build_run_cmd(
     rustllm: Path, model: Path, prompt_file: Path, decode_tokens: int,
     threads: int, ctx_size: int, *, stream: bool, max_ram_mb: int | None = None,
+    moe_cache_mb: int | None = None,
 ) -> list[str]:
     cmd = [
         str(rustllm), "run", "-m", str(model), "--prompt-file", str(prompt_file),
@@ -940,6 +958,8 @@ def build_run_cmd(
     ]
     if max_ram_mb is not None:
         cmd.extend(["--max-ram", str(max_ram_mb)])
+    if moe_cache_mb is not None:
+        cmd.extend(["--moe-cache-mb", str(moe_cache_mb)])
     cmd.append("--stream-weights" if stream else "--no-repack")
     return cmd
 
@@ -947,6 +967,7 @@ def build_run_cmd(
 def build_logits_cmd(
     rustllm: Path, model: Path, prompt_file: Path, threads: int, ctx_size: int,
     output: Path, *, stream: bool, token_ids: list[int] | None = None,
+    moe_cache_mb: int | None = None,
 ) -> list[str]:
     cmd = [
         str(rustllm), "logits", "-m", str(model),
@@ -956,6 +977,8 @@ def build_logits_cmd(
         cmd.extend(["--prompt-file", str(prompt_file)])
     else:
         cmd.extend(["--tokens", ",".join(str(i) for i in token_ids)])
+    if moe_cache_mb is not None:
+        cmd.extend(["--moe-cache-mb", str(moe_cache_mb)])
     cmd.append("--stream-weights" if stream else "--no-repack")
     return cmd
 
@@ -1017,6 +1040,41 @@ def parse_llama_bench(stdout: str) -> dict:
             "model_type": entry.get("model_type"),
         })
     return {"tests": tests}
+
+
+def run_execution_eligible_for_text_parity(case: dict, expected_decode_tokens: int) -> bool:
+    """Text parity needs successful execution + valid generated counts only.
+
+    Auxiliary stats validation (for example zero-cache / prompt-count checks)
+    may fail and still mark the overall gate failed; it must not hide an
+    otherwise valid byte-identical greedy text comparison.
+    """
+    if not isinstance(case, dict):
+        return False
+    if case.get("launch_error") is not None:
+        return False
+    if case.get("exit_status") != 0 or case.get("timed_out") or case.get("oom_killed"):
+        return False
+    if case.get("procs_remaining"):
+        return False
+    stats = case.get("run_stats")
+    if not isinstance(stats, dict):
+        return False
+    return (
+        stats.get("generated") == expected_decode_tokens
+        and stats.get("decode_tokens") == max(0, expected_decode_tokens - 1)
+    )
+
+
+def compare_run_text_parity(
+    baseline: dict, stream_case: dict, expected_decode_tokens: int,
+) -> dict | None:
+    if not (
+        run_execution_eligible_for_text_parity(baseline, expected_decode_tokens)
+        and run_execution_eligible_for_text_parity(stream_case, expected_decode_tokens)
+    ):
+        return None
+    return compare_text(baseline.get("stdout", ""), stream_case.get("stdout", ""))
 
 
 def validate_run_stats(
@@ -1144,6 +1202,11 @@ def write_report(out: Path, summary: dict) -> None:
         stats = case.get("run_stats") or {}
         vm_hwm = stats.get("vm_hwm_mib")
         vm_hwm_text = "n/a" if vm_hwm is None else vm_hwm
+        if vm_hwm is None and str(case.get("name", "")).endswith("-bench"):
+            bench_parsed = case.get("parsed") or case.get("bench_stats") or {}
+            bench_peak = bench_parsed.get("peak_rss_mb")
+            if bench_peak is not None:
+                vm_hwm_text = f"{bench_peak} (bench peak_rss_mb surrogate)"
         lines.append(
             f"| {case.get('name')} | {case.get('exit_status')} | {case.get('oom_killed')} "
             f"| {vm_hwm_text} | {case.get('peak_memory_mib')} | {cap_mib:.1f} "
@@ -1240,6 +1303,7 @@ def run_benchmark(args) -> int:
     expected_high_bytes = limit_bytes - MEMORY_HIGH_HEADROOM_BYTES
     budget_max_ram_mb = profile["budget_max_ram_mb"]
     include_budget_run = profile["include_max_ram_run"]
+    moe_cache_mb = profile.get("moe_cache_mb")
     require_zero_moe_cache = profile_name == "olmoe"
     rustllm = Path(args.rustllm).expanduser().resolve()
     if not rustllm.is_file() or not os.access(rustllm, os.X_OK):
@@ -1387,6 +1451,7 @@ def run_benchmark(args) -> int:
             build_run_cmd(
                 rustllm, model, prompt_file, args.decode_tokens,
                 args.threads, args.ctx_size, stream=False,
+                moe_cache_mb=moe_cache_mb,
             ),
         ))
         stream_run = store(execute(
@@ -1394,6 +1459,7 @@ def run_benchmark(args) -> int:
             build_run_cmd(
                 rustllm, model, prompt_file, args.decode_tokens,
                 args.threads, args.ctx_size, stream=True,
+                moe_cache_mb=moe_cache_mb,
             ),
         ))
         budget_run = None
@@ -1404,6 +1470,7 @@ def run_benchmark(args) -> int:
                     rustllm, model, prompt_file, args.decode_tokens,
                     args.threads, args.ctx_size, stream=True,
                     max_ram_mb=budget_max_ram_mb,
+                    moe_cache_mb=moe_cache_mb,
                 ),
             ))
         bench_case = store(execute(
@@ -1446,6 +1513,7 @@ def run_benchmark(args) -> int:
             build_logits_cmd(
                 rustllm, model, parity_prompt, args.threads, args.ctx_size,
                 baseline_logits_path, stream=False, token_ids=logit_token_ids,
+                moe_cache_mb=moe_cache_mb,
             ),
         ))
         stream_logits = store(execute(
@@ -1453,6 +1521,7 @@ def run_benchmark(args) -> int:
             build_logits_cmd(
                 rustllm, model, parity_prompt, args.threads, args.ctx_size,
                 stream_logits_path, stream=True, token_ids=logit_token_ids,
+                moe_cache_mb=moe_cache_mb,
             ),
         ))
 
@@ -1493,11 +1562,12 @@ def run_benchmark(args) -> int:
                 and generated_counts[0] == args.decode_tokens
             ),
         }
-        if baseline.get("ok") and stream_run.get("ok"):
-            parity["text"] = compare_text(baseline.get("stdout", ""), stream_run.get("stdout", ""))
-        if budget_run is not None and baseline.get("ok") and budget_run.get("ok"):
-            parity["text_budget"] = compare_text(
-                baseline.get("stdout", ""), budget_run.get("stdout", ""),
+        parity["text"] = compare_run_text_parity(
+            baseline, stream_run, args.decode_tokens,
+        )
+        if budget_run is not None:
+            parity["text_budget"] = compare_run_text_parity(
+                baseline, budget_run, args.decode_tokens,
             )
         if baseline_logits.get("ok") and stream_logits.get("ok"):
             if baseline_logits_path.is_file() and stream_logits_path.is_file():
