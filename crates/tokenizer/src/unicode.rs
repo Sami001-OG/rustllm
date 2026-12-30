@@ -26,6 +26,18 @@ pub fn char_flags(c: char) -> u8 {
     }
 }
 
+#[cfg(feature = "qwen4")]
+#[inline]
+pub fn is_mark(c: char) -> bool {
+    let cp = c as u32;
+    let idx = crate::unicode_tables::UNICODE_MARKS.partition_point(|&(start, _)| start <= cp);
+    if idx == 0 {
+        return false;
+    }
+    let (start, end) = crate::unicode_tables::UNICODE_MARKS[idx - 1];
+    cp >= start && cp < end
+}
+
 #[cfg(test)]
 #[inline]
 pub fn is_letter(c: char) -> bool {

@@ -1,5 +1,7 @@
 use crate::error::CoreError;
 use crate::gguf::GgufFile;
+#[cfg(feature = "qwen4")]
+use crate::split_gguf::SplitGguf;
 use rustllm_kernels::quant::TensorType;
 use rustllm_kernels::RopeLayout;
 
@@ -131,6 +133,13 @@ impl ModelConfig {
             "qwen3moe" => Architecture::Qwen3Moe,
             "mixtral" => Architecture::Mixtral,
             "olmoe" => Architecture::Olmoe,
+            #[cfg(feature = "qwen4")]
+            "qwen4exp" => {
+                return Err(CoreError::Unsupported(
+                    "architecture `qwen4exp` is experimental: use Qwen4Config::from_shards and split-gguf load-only path; generation is disabled until Qwen4 operators are wired"
+                        .into(),
+                ));
+            }
             other => {
                 return Err(CoreError::Unsupported(format!(
                     "architecture `{other}` (supported: llama, qwen2, qwen2moe, qwen3, qwen3moe, mixtral, olmoe)"
@@ -631,5 +640,345 @@ impl ModelConfig {
         let v = self.n_vocab;
 
         (b * (3 * emb + 2 * q + 2 * kv + 2 * ffn + 2) + 2 * max_seq * self.head_dim + max_seq + v + v) * 4
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Experimental Qwen4 (`qwen4exp`) configuration (Q05, opt-in `qwen4` feature)
+// ---------------------------------------------------------------------------
+#[cfg(feature = "qwen4")]
+#[derive(Clone, Debug)]
+pub struct Qwen4Config {
+    pub n_layers: usize,
+    pub n_embd: usize,
+    pub n_ctx_train: usize,
+    pub n_vocab: usize,
+    pub head_count: usize,
+    pub head_count_kv: usize,
+    pub head_dim: usize,
+    pub q_dim: usize,
+    pub kv_dim: usize,
+    pub rope_dim: usize,
+    pub rope_sections: Vec<u64>,
+    pub rope_theta: f32,
+    pub rms_eps: f32,
+    pub full_attention_interval: usize,
+    pub recurrent_layers: Vec<bool>,
+    pub compress_ratios: Vec<u32>,
+    pub indexer_compress_ratio: u32,
+    pub expert_count: usize,
+    pub expert_used_count: usize,
+    pub expert_ff_exp: usize,
+    pub expert_ff_shexp: usize,
+    pub linear_key_heads: usize,
+    pub linear_value_heads: usize,
+    pub linear_key_head_dim: usize,
+    pub linear_value_head_dim: usize,
+    pub linear_conv_kernel: usize,
+    pub key_dim: usize,
+    pub value_dim: usize,
+    pub conv_dim: usize,
+    pub ssm_inner_size: usize,
+    pub ssm_group_count: usize,
+    pub ssm_time_step_rank: usize,
+    pub ssm_state_size: usize,
+    pub hc_count: usize,
+    pub hc_lowrank: usize,
+    pub hc_dim: usize,
+    pub indexer_heads: usize,
+    pub indexer_head_dim: usize,
+    pub indexer_top_k: usize,
+    pub indexer_kv_heads: usize,
+    pub ple_layers: Vec<usize>,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub ple_conv_kernel: usize,
+    pub ple_eos_token_id: usize,
+    pub ple_image_token_id: usize,
+    pub ple_head_dim: usize,
+    pub ple_embed_dim: usize,
+    pub ple_offsets: Vec<u64>,
+    pub ple_vocab_sizes: Vec<u64>,
+    pub ple_multipliers: Vec<i64>,
+    pub ple_padded_rows: u64,
+    pub file_type: u32,
+}
+
+#[cfg(feature = "qwen4")]
+impl Qwen4Config {
+    /// Parse and validate `qwen4exp` metadata from the split GGUF's primary
+    /// shard (which carries the full metadata block in the pinned layout).
+    /// No weights are allocated and generation is not enabled.
+    pub fn from_shards(split: &SplitGguf) -> Result<Self, CoreError> {
+        let gguf = split.primary();
+        let arch = gguf
+            .get_str("general.architecture")
+            .map_err(|e| CoreError::Config(format!("qwen4exp: general.architecture: {e}")))?;
+        if arch != "qwen4exp" {
+            return Err(CoreError::Config(format!(
+                "expected architecture `qwen4exp`, got `{arch}`"
+            )));
+        }
+        let file_type = gguf
+            .get_u32("general.file_type")
+            .map_err(|e| CoreError::Config(format!("qwen4exp: general.file_type: {e}")))?;
+        if file_type != 15 {
+            return Err(CoreError::Unsupported(format!(
+                "qwen4exp: only the pinned Q4_K_M layout (general.file_type=15) is validated; got file_type={file_type}"
+            )));
+        }
+        let req_u64 = |suffix: &str| -> Result<u64, CoreError> {
+            let k = format!("qwen4exp.{suffix}");
+            gguf.get_u64(&k)
+                .map_err(|e| CoreError::Config(format!("qwen4exp metadata `{k}`: {e}")))
+        };
+        let req_usize = |suffix: &str| -> Result<usize, CoreError> {
+            let v = req_u64(suffix)?;
+            usize::try_from(v).map_err(|_| {
+                CoreError::Config(format!("qwen4exp.{suffix}={v} does not fit in usize"))
+            })
+        };
+        let req_i64_arr = |suffix: &str| -> Result<Vec<i64>, CoreError> {
+            let k = format!("qwen4exp.{suffix}");
+            gguf.get_i64_array(&k)
+                .map_err(|e| CoreError::Config(format!("qwen4exp metadata `{k}`: {e}")))
+        };
+        let n_layers = req_usize("block_count")?;
+        let n_embd = req_usize("embedding_length")?;
+        let n_ctx_train = req_usize("context_length")?;
+        if n_layers == 0 || n_embd == 0 || n_ctx_train == 0 {
+            return Err(CoreError::Config("qwen4exp: zero-valued block/embedding/context size".into()));
+        }
+        let head_count = req_usize("attention.head_count")?;
+        let head_count_kv = req_usize("attention.head_count_kv")?;
+        let head_dim = req_usize("attention.key_length")?;
+        let value_head_dim = req_usize("attention.value_length")?;
+        if head_count == 0 || head_count_kv == 0 || head_dim == 0 || head_dim != value_head_dim {
+            return Err(CoreError::Config(format!(
+                "qwen4exp: invalid attention heads/kv heads/head dims ({head_count}/{head_count_kv}/{head_dim}/{value_head_dim})"
+            )));
+        }
+        if !head_count.is_multiple_of(head_count_kv) {
+            return Err(CoreError::Config(format!(
+                "qwen4exp: head_count {head_count} must be divisible by head_count_kv {head_count_kv}"
+            )));
+        }
+        let q_dim = head_count.checked_mul(head_dim).ok_or_else(|| CoreError::Config("qwen4exp: q_dim overflow".into()))?;
+        let kv_dim = head_count_kv.checked_mul(head_dim).ok_or_else(|| CoreError::Config("qwen4exp: kv_dim overflow".into()))?;
+        let rope_dim = req_usize("rope.dimension_count")?;
+        if rope_dim == 0 || rope_dim > head_dim || !rope_dim.is_multiple_of(2) {
+            return Err(CoreError::Config(format!("qwen4exp: invalid rope.dimension_count {rope_dim} for head_dim {head_dim}")));
+        }
+        let rope_sections = req_i64_arr("rope.dimension_sections")?
+            .into_iter()
+            .map(|v| u64::try_from(v).map_err(|_| CoreError::Config("qwen4exp: negative rope.dimension_sections".into())))
+            .collect::<Result<Vec<_>, _>>()?;
+        if rope_sections.len() != 4 || rope_sections.iter().sum::<u64>() != (rope_dim / 2) as u64 {
+            return Err(CoreError::Config(format!(
+                "qwen4exp: rope.dimension_sections {rope_sections:?} must have 4 entries summing to rope_dim/2 ({})",
+                rope_dim / 2
+            )));
+        }
+        let rope_theta = gguf
+            .get_f32("qwen4exp.rope.freq_base")
+            .map_err(|e| CoreError::Config(format!("qwen4exp metadata `qwen4exp.rope.freq_base`: {e}")))?;
+        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(CoreError::Config(format!("qwen4exp: invalid rope.freq_base {rope_theta}")));
+        }
+        let rms_eps = gguf
+            .get_f32("qwen4exp.attention.layer_norm_rms_epsilon")
+            .map_err(|e| CoreError::Config(format!("qwen4exp metadata `qwen4exp.attention.layer_norm_rms_epsilon`: {e}")))?;
+        if !rms_eps.is_finite() || rms_eps < 0.0 {
+            return Err(CoreError::Config(format!("qwen4exp: invalid rms epsilon {rms_eps}")));
+        }
+        let full_attention_interval = req_usize("full_attention_interval")?;
+        if full_attention_interval == 0 {
+            return Err(CoreError::Config("qwen4exp: full_attention_interval must be > 0".into()));
+        }
+        let rec_raw = req_i64_arr("attention.recurrent_layers")?;
+        if rec_raw.len() != n_layers {
+            return Err(CoreError::Config(format!(
+                "qwen4exp: attention.recurrent_layers len {} != block_count {n_layers}",
+                rec_raw.len()
+            )));
+        }
+        let mut recurrent_layers = Vec::with_capacity(n_layers);
+        for (i, &v) in rec_raw.iter().enumerate() {
+            let rec = match v {
+                0 => false,
+                1 => true,
+                other => return Err(CoreError::Config(format!("qwen4exp: recurrent_layers[{i}]={other} is not 0/1"))),
+            };
+            let expect_full = (i + 1) % full_attention_interval == 0;
+            if rec == expect_full {
+                return Err(CoreError::Unsupported(format!(
+                    "qwen4exp: layer {i} recurrent={rec} does not match full_attention_interval={full_attention_interval} (only the pinned hybrid pattern is supported)"
+                )));
+            }
+            recurrent_layers.push(rec);
+        }
+        let comp_raw = req_i64_arr("attention.compress_ratios")?;
+        if comp_raw.len() != n_layers {
+            return Err(CoreError::Config(format!(
+                "qwen4exp: attention.compress_ratios len {} != block_count {n_layers}",
+                comp_raw.len()
+            )));
+        }
+        let mut compress_ratios = Vec::with_capacity(n_layers);
+        let mut full_ratio: Option<u32> = None;
+        for (i, &v) in comp_raw.iter().enumerate() {
+            let ratio = u32::try_from(v).map_err(|_| CoreError::Config(format!("qwen4exp: invalid compress_ratios[{i}]={v}")))?;
+            if recurrent_layers[i] {
+                if ratio != 0 {
+                    return Err(CoreError::Config(format!("qwen4exp: linear layer {i} has compress ratio {ratio}, expected 0")));
+                }
+            } else {
+                if ratio == 0 {
+                    return Err(CoreError::Config(format!("qwen4exp: full-attention layer {i} has zero compress ratio")));
+                }
+                match full_ratio {
+                    None => full_ratio = Some(ratio),
+                    Some(prev) if prev == ratio => {}
+                    Some(prev) => return Err(CoreError::Unsupported(format!("qwen4exp: varying compression ratios ({prev} vs {ratio}) not supported"))),
+                }
+            }
+            compress_ratios.push(ratio);
+        }
+        let indexer_compress_ratio = full_ratio.ok_or_else(|| CoreError::Config("qwen4exp: no full-attention layer".into()))?;
+        let expert_count = req_usize("expert_count")?;
+        let expert_used_count = req_usize("expert_used_count")?;
+        let expert_ff_exp = req_usize("expert_feed_forward_length")?;
+        let expert_ff_shexp = req_usize("expert_shared_feed_forward_length")?;
+        if expert_count == 0 || expert_used_count == 0 || expert_used_count > expert_count || expert_ff_exp == 0 || expert_ff_shexp == 0 {
+            return Err(CoreError::Config(format!(
+                "qwen4exp: invalid MoE metadata (count={expert_count}, used={expert_used_count}, routed_ff={expert_ff_exp}, shared_ff={expert_ff_shexp})"
+            )));
+        }
+        let linear_conv_kernel = req_usize("ssm.conv_kernel")?;
+        let ssm_state_size = req_usize("ssm.state_size")?;
+        let ssm_group_count = req_usize("ssm.group_count")?;
+        let ssm_time_step_rank = req_usize("ssm.time_step_rank")?;
+        let ssm_inner_size = req_usize("ssm.inner_size")?;
+        if linear_conv_kernel < 2 || ssm_state_size == 0 || ssm_group_count == 0 || ssm_time_step_rank == 0 || ssm_inner_size == 0 {
+            return Err(CoreError::Config("qwen4exp: invalid ssm.* dimensions".into()));
+        }
+        let linear_key_heads = ssm_group_count;
+        let linear_value_heads = ssm_time_step_rank;
+        let linear_key_head_dim = ssm_state_size;
+        let linear_value_head_dim = ssm_state_size;
+        if !linear_value_heads.is_multiple_of(linear_key_heads) {
+            return Err(CoreError::Config(format!(
+                "qwen4exp: linear_value_heads {linear_value_heads} not divisible by linear_key_heads {linear_key_heads}"
+            )));
+        }
+        let key_dim = linear_key_heads.checked_mul(linear_key_head_dim).ok_or_else(|| CoreError::Config("qwen4exp: key_dim overflow".into()))?;
+        let value_dim = linear_value_heads.checked_mul(linear_value_head_dim).ok_or_else(|| CoreError::Config("qwen4exp: value_dim overflow".into()))?;
+        if ssm_inner_size != value_dim {
+            return Err(CoreError::Config(format!("qwen4exp: ssm.inner_size {ssm_inner_size} != value_dim {value_dim}")));
+        }
+        let conv_dim = key_dim.checked_mul(2).and_then(|v| v.checked_add(value_dim)).ok_or_else(|| CoreError::Config("qwen4exp: conv_dim overflow".into()))?;
+        let hc_count = req_usize("hyper_connection.count")?;
+        let hc_lowrank = req_usize("hyper_connection.low_rank")?;
+        if hc_count == 0 || hc_lowrank == 0 {
+            return Err(CoreError::Config("qwen4exp: hyper-connection count/low_rank must be > 0".into()));
+        }
+        let hc_dim = hc_count.checked_mul(n_embd).ok_or_else(|| CoreError::Config("qwen4exp: hc_dim overflow".into()))?;
+        let indexer_heads = req_usize("attention.indexer.head_count")?;
+        let indexer_head_dim = req_usize("attention.indexer.key_length")?;
+        let indexer_top_k = req_usize("attention.indexer.top_k")?;
+        if indexer_heads == 0 || indexer_head_dim == 0 || indexer_top_k == 0 {
+            return Err(CoreError::Config("qwen4exp: invalid indexer head/key/top_k dimensions".into()));
+        }
+        if !indexer_top_k.is_multiple_of(indexer_compress_ratio as usize) {
+            return Err(CoreError::Config(format!(
+                "qwen4exp: indexer top_k {indexer_top_k} is not divisible by compress ratio {indexer_compress_ratio}"
+            )));
+        }
+        let ple_layers_raw = req_i64_arr("ple.layers")?;
+        if ple_layers_raw.is_empty() {
+            return Err(CoreError::Config("qwen4exp: ple.layers is empty".into()));
+        }
+        let mut ple_layers = Vec::with_capacity(ple_layers_raw.len());
+        for &v in &ple_layers_raw {
+            let layer = usize::try_from(v).map_err(|_| CoreError::Config(format!("qwen4exp: invalid ple.layers entry {v}")))?;
+            if layer >= n_layers {
+                return Err(CoreError::Config(format!("qwen4exp: ple layer {layer} out of range for {n_layers} layers")));
+            }
+            if ple_layers.contains(&layer) {
+                return Err(CoreError::Config(format!("qwen4exp: duplicate PLE layer {layer}")));
+            }
+            ple_layers.push(layer);
+        }
+        let ngram_size = req_usize("ple.ngram_size")?;
+        let heads_per_ngram = req_usize("ple.heads_per_ngram")?;
+        let ple_conv_kernel = req_usize("ple.conv_kernel")?;
+        let ple_eos_token_id = req_usize("ple.eos_token_id")?;
+        let ple_image_token_id = req_usize("ple.image_token_id")?;
+        let ple_head_dim = req_usize("embedding_length_per_layer_input")?;
+        if ngram_size < 2 || heads_per_ngram == 0 || ple_conv_kernel < 2 || ple_head_dim == 0 {
+            return Err(CoreError::Config("qwen4exp: invalid PLE ngram/heads/conv/head_dim metadata".into()));
+        }
+        let ngram_heads = (ngram_size - 1)
+            .checked_mul(heads_per_ngram)
+            .ok_or_else(|| CoreError::Config("qwen4exp: ngram head count overflow".into()))?;
+        let ple_embed_dim = ngram_heads
+            .checked_mul(ple_head_dim)
+            .ok_or_else(|| CoreError::Config("qwen4exp: ple_embed_dim overflow".into()))?;
+        if ple_embed_dim != n_embd {
+            return Err(CoreError::Unsupported(format!(
+                "qwen4exp: ple_embed_dim {ple_embed_dim} != embedding_length {n_embd} is not supported"
+            )));
+        }
+        let ple_multipliers = req_i64_arr("ple.layer_multipliers")?;
+        if ple_multipliers.len() != ngram_size || ple_multipliers.iter().any(|&v| v <= 0) {
+            return Err(CoreError::Config(format!(
+                "qwen4exp: ple.layer_multipliers must have {ngram_size} positive values"
+            )));
+        }
+        let ple_offsets_raw = req_i64_arr("ple.head_offsets")?;
+        let ple_vocab_raw = req_i64_arr("ple.head_vocab_sizes")?;
+        if ple_offsets_raw.len() != ngram_heads || ple_vocab_raw.len() != ngram_heads {
+            return Err(CoreError::Config(format!(
+                "qwen4exp: ple head offsets/sizes length ({}, {}) != ngram_heads {ngram_heads}",
+                ple_offsets_raw.len(), ple_vocab_raw.len()
+            )));
+        }
+        let ple_offsets = ple_offsets_raw.into_iter().map(|v| u64::try_from(v).map_err(|_| CoreError::Config("qwen4exp: negative ple.head_offsets".into()))).collect::<Result<Vec<_>, _>>()?;
+        let ple_vocab_sizes = ple_vocab_raw.into_iter().map(|v| u64::try_from(v).map_err(|_| CoreError::Config("qwen4exp: negative ple.head_vocab_sizes".into()))).collect::<Result<Vec<_>, _>>()?;
+        let mut expected_offset = 0u64;
+        for i in 0..ngram_heads {
+            if ple_offsets[i] != expected_offset || ple_vocab_sizes[i] == 0 {
+                return Err(CoreError::Config(format!("qwen4exp: inconsistent PLE head offset/size at head {i}")));
+            }
+            expected_offset = expected_offset.checked_add(ple_vocab_sizes[i]).ok_or_else(|| CoreError::Config("qwen4exp: PLE vocab size overflow".into()))?;
+        }
+        let padded = expected_offset
+            .checked_add(511)
+            .map(|v| v / 512 * 512)
+            .ok_or_else(|| CoreError::Config("qwen4exp: PLE padded row overflow".into()))?;
+        let emb = split.tensor("token_embd.weight").ok_or_else(|| CoreError::Config("qwen4exp: missing token_embd.weight to determine vocab size".into()))?;
+        if emb.dims().len() != 2 || emb.dims()[0] != n_embd as u64 || emb.dims()[1] == 0 || emb.dims()[1] > u64::from(u32::MAX) {
+            return Err(CoreError::Config(format!("qwen4exp: invalid token_embd.weight dims {:?} for embedding_length {n_embd}", emb.dims())));
+        }
+        let n_vocab = emb.dims()[1] as usize;
+        if ple_eos_token_id >= n_vocab || ple_image_token_id >= n_vocab {
+            return Err(CoreError::Config("qwen4exp: PLE eos/image token id out of vocabulary".into()));
+        }
+        Ok(Self {
+            n_layers, n_embd, n_ctx_train, n_vocab,
+            head_count, head_count_kv, head_dim, q_dim, kv_dim,
+            rope_dim, rope_sections, rope_theta, rms_eps,
+            full_attention_interval, recurrent_layers, compress_ratios, indexer_compress_ratio,
+            expert_count, expert_used_count, expert_ff_exp, expert_ff_shexp,
+            linear_key_heads, linear_value_heads, linear_key_head_dim, linear_value_head_dim,
+            linear_conv_kernel, key_dim, value_dim, conv_dim,
+            ssm_inner_size, ssm_group_count, ssm_time_step_rank, ssm_state_size,
+            hc_count, hc_lowrank, hc_dim,
+            indexer_heads, indexer_head_dim, indexer_top_k, indexer_kv_heads: 1,
+            ple_layers, ngram_size, heads_per_ngram, ple_conv_kernel,
+            ple_eos_token_id, ple_image_token_id, ple_head_dim, ple_embed_dim,
+            ple_offsets, ple_vocab_sizes, ple_multipliers, ple_padded_rows: padded,
+            file_type,
+        })
     }
 }

@@ -164,6 +164,19 @@ pub struct Tokenizer {
     pad_token_id: Option<u32>,
     add_bos: bool,
     add_space_prefix: bool,
+    #[cfg(feature = "qwen4")]
+    ignore_merges: bool,
+    /// 64-bit hash of raw token bytes -> token id for Qwen4 ignore-merges
+    /// whole-piece lookup; byte equality is verified before use.
+    #[cfg(feature = "qwen4")]
+    token_hashes: FastMap<u64, u32>,
+}
+
+#[cfg(feature = "qwen4")]
+fn piece_hash(bytes: &[u8]) -> u64 {
+    let mut h = FastHasher::default();
+    h.write(bytes);
+    h.finish()
 }
 
 fn read_id_list(gguf: &GgufFile, key: &str) -> Result<Vec<u32>> {
@@ -352,6 +365,27 @@ impl Tokenizer {
             .get_bool("tokenizer.ggml.add_space_prefix")
             .unwrap_or(false);
 
+        #[cfg(feature = "qwen4")]
+        let (ignore_merges, token_hashes) = {
+            let mut hashes: FastMap<u64, u32> = FastMap::default();
+            if pre_type == PreType::Qwen4 {
+                hashes.reserve(vocab_size);
+                for (i, &tok) in tokens.iter().enumerate() {
+                    let mut raw = Vec::new();
+                    for c in tok.chars() {
+                        if let Some(b) = codepoint_to_byte(c) {
+                            raw.push(b);
+                        } else {
+                            let mut buf = [0u8; 4];
+                            raw.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                    hashes.entry(piece_hash(&raw)).or_insert(i as u32);
+                }
+            }
+            (pre_type == PreType::Qwen4, hashes)
+        };
+
         Ok(Self {
             pre_type,
             model_name,
@@ -368,6 +402,10 @@ impl Tokenizer {
             pad_token_id,
             add_bos,
             add_space_prefix,
+            #[cfg(feature = "qwen4")]
+            ignore_merges,
+            #[cfg(feature = "qwen4")]
+            token_hashes,
         })
     }
 
@@ -598,6 +636,15 @@ impl Tokenizer {
     }
 
     fn bpe_encode_piece(&self, piece: &str, syms: &mut Vec<u32>, scratch: &mut Vec<u32>, out: &mut Vec<u32>) {
+        #[cfg(feature = "qwen4")]
+        if self.ignore_merges && !piece.is_empty() {
+            if let Some(&id) = self.token_hashes.get(&piece_hash(piece.as_bytes())) {
+                if self.token_bytes(id) == Some(piece.as_bytes()) {
+                    out.push(id);
+                    return;
+                }
+            }
+        }
         syms.clear();
         for &b in piece.as_bytes() {
             syms.push(self.byte_to_id[b as usize]);
@@ -797,6 +844,10 @@ mod tests {
             pad_token_id: None,
             add_bos: false,
             add_space_prefix: false,
+            #[cfg(feature = "qwen4")]
+            ignore_merges: false,
+            #[cfg(feature = "qwen4")]
+            token_hashes: FastMap::default(),
         }
     }
 

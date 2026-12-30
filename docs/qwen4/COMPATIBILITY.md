@@ -11,6 +11,8 @@ This document identifies the exact artifact, the independent reference sources, 
 
 > **Q04 update:** read-only split-GGUF tensor access is implemented behind the opt-in `rustllm-core` feature `split-gguf` (`SplitGguf`, `SplitTensorView`, `SplitTensorLocation` in `crates/core/src/split_gguf.rs`). Default builds are unchanged; Q05 still needs to wire this into model configuration/loading.
 
+> **Q05 update:** experimental load-only validation and Qwen4 tokenizer support are implemented behind opt-in features (`rustllm-core/qwen4`, `rustllm-tokenizer/qwen4`). See [`LOAD_ONLY.md`](LOAD_ONLY.md). Generation remains disabled; Q06–Q11 operators are still missing.
+
 ## 1. Pinned sources
 
 | Item | Pinned value |

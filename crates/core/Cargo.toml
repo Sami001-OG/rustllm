@@ -15,6 +15,9 @@ default = []
 # Opt-in read-only split-GGUF access; kept off by default so the default CPU
 # CLI binary stays within its architecture-specific size budget.
 split-gguf = []
+# Opt-in Qwen4 experimental config/layout validation (split GGUF; generation
+# remains disabled until operators are wired).
+qwen4 = ["split-gguf"]
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -31,3 +34,7 @@ harness = false
 [[test]]
 name = "split_gguf"
 required-features = ["split-gguf"]
+
+[[test]]
+name = "qwen4_config"
+required-features = ["qwen4"]

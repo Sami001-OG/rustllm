@@ -887,6 +887,215 @@ fn projection<'a>(
     mat.with_bias(bias).map_err(CoreError::Config)
 }
 
+// ---------------------------------------------------------------------------
+// Experimental Qwen4 layout validation (Q05, opt-in `qwen4` feature)
+// ---------------------------------------------------------------------------
+#[cfg(feature = "qwen4")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4LayoutSummary {
+    pub tensor_count: usize,
+    pub total_bytes: usize,
+}
+
+#[cfg(feature = "qwen4")]
+mod qwen4_layout {
+    use super::*;
+    use crate::config::Qwen4Config;
+    use crate::split_gguf::SplitGguf;
+    use std::collections::HashSet;
+
+    const F32: &[TensorType] = &[TensorType::F32];
+    const Q8: &[TensorType] = &[TensorType::Q8_0];
+    const Q4K: &[TensorType] = &[TensorType::Q4_K];
+    const IQ4NL: &[TensorType] = &[TensorType::IQ4_NL];
+    const BF16: &[TensorType] = &[TensorType::BF16];
+    const Q8_OR_BF16: &[TensorType] = &[TensorType::Q8_0, TensorType::BF16];
+
+    type ExpectedTensor = (Vec<u64>, &'static [TensorType]);
+
+    fn expected_tensor(
+        cfg: &Qwen4Config,
+        name: &str,
+    ) -> Result<Option<ExpectedTensor>, CoreError> {
+        let hidden = cfg.n_embd as u64;
+        let hc_dim = cfg.hc_dim as u64;
+        let low = cfg.hc_lowrank as u64;
+        let hc = cfg.hc_count as u64;
+        let global = match name {
+            "token_embd.weight" => Some((vec![hidden, cfg.n_vocab as u64], Q8)),
+            "output.weight" => Some((vec![hidden, cfg.n_vocab as u64], Q8)),
+            "output_hc_norm.weight" => Some((vec![hc_dim], F32)),
+            "output_hc_down.weight" => Some((vec![hc_dim, low], BF16)),
+            "output_hc_up.weight" => Some((vec![low, hc_dim], BF16)),
+            "per_layer_token_embd.weight" => Some((
+                vec![cfg.ple_head_dim as u64, cfg.ple_padded_rows],
+                IQ4NL,
+            )),
+            _ => None,
+        };
+        if let Some(spec) = global {
+            return Ok(Some(spec));
+        }
+        let Some((layer_s, suffix)) = name.strip_prefix("blk.").and_then(|r| r.split_once('.')) else {
+            return Ok(None);
+        };
+        if layer_s.is_empty() || !layer_s.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(None);
+        }
+        let layer: usize = layer_s
+            .parse()
+            .map_err(|_| CoreError::Config(format!("qwen4exp: invalid layer index in `{name}`")))?;
+        if layer >= cfg.n_layers {
+            return Err(CoreError::Config(format!(
+                "qwen4exp: tensor `{name}` layer {layer} out of range (layers {})",
+                cfg.n_layers
+            )));
+        }
+        let full = !cfg.recurrent_layers[layer];
+        let ple = cfg.ple_layers.contains(&layer);
+        let spec = match suffix {
+            // Every block has two hyper-connections and one MoE block.
+            "hc_attn_norm.weight" | "hc_ffn_norm.weight" => (vec![hc_dim], F32),
+            "hc_attn_down_inject.weight" | "hc_ffn_down_inject.weight" => {
+                (vec![hc_dim, low + hc], Q8_OR_BF16)
+            }
+            "hc_attn_up.weight" | "hc_ffn_up.weight" => (vec![low, hc_dim], Q8_OR_BF16),
+            "ffn_gate_inp.weight" => (vec![hidden, cfg.expert_count as u64], F32),
+            "ffn_gate_inp_shexp.weight" => (vec![hidden], F32),
+            "ffn_gate_exps.weight" | "ffn_up_exps.weight" => (
+                vec![hidden, cfg.expert_ff_exp as u64, cfg.expert_count as u64],
+                Q4K,
+            ),
+            "ffn_down_exps.weight" => (
+                vec![cfg.expert_ff_exp as u64, hidden, cfg.expert_count as u64],
+                Q4K,
+            ),
+            "ffn_gate_shexp.weight" | "ffn_up_shexp.weight" => {
+                (vec![hidden, cfg.expert_ff_shexp as u64], Q8)
+            }
+            "ffn_down_shexp.weight" => (vec![cfg.expert_ff_shexp as u64, hidden], Q8),
+            // Linear-attention layers.
+            "attn_qkv_gate.weight" if !full => (
+                vec![hidden, (2 * cfg.key_dim + 2 * cfg.value_dim) as u64],
+                Q8,
+            ),
+            "ssm_conv1d.weight" if !full => (
+                vec![cfg.linear_conv_kernel as u64, cfg.conv_dim as u64],
+                F32,
+            ),
+            "ssm_beta_alpha.weight" if !full => (
+                vec![hidden, 2 * cfg.linear_value_heads as u64],
+                BF16,
+            ),
+            "ssm_a" | "ssm_dt.bias" if !full => (vec![cfg.linear_value_heads as u64], F32),
+            "ssm_norm.weight" if !full => (vec![cfg.linear_value_head_dim as u64], F32),
+            "ssm_out.weight" if !full => (vec![cfg.value_dim as u64, hidden], Q8),
+            // Full-attention + QSA indexer layers.
+            "attn_q.weight" if full => (vec![hidden, 2 * cfg.q_dim as u64], Q8),
+            "attn_k.weight" | "attn_v.weight" if full => (vec![hidden, cfg.kv_dim as u64], Q8),
+            "attn_output.weight" if full => (vec![cfg.q_dim as u64, hidden], Q8),
+            "attn_q_norm.weight" | "attn_k_norm.weight" if full => (vec![cfg.head_dim as u64], F32),
+            "indexer.q_proj.weight" if full => (
+                vec![hidden, (cfg.indexer_heads * cfg.indexer_head_dim) as u64],
+                BF16,
+            ),
+            "indexer.k_proj.weight" if full => (
+                vec![hidden, (cfg.indexer_kv_heads * cfg.indexer_head_dim) as u64],
+                BF16,
+            ),
+            "indexer.q_norm.weight" | "indexer.k_norm.weight" if full => (
+                vec![cfg.indexer_head_dim as u64],
+                F32,
+            ),
+            // PLE layer(s).
+            "ple_key.weight" if ple => (vec![cfg.ple_embed_dim as u64, hc_dim], Q8),
+            "ple_value.weight" if ple => (vec![cfg.ple_embed_dim as u64, hidden], Q8),
+            "ple_conv1d.weight" if ple => (vec![cfg.ple_conv_kernel as u64, hc_dim], BF16),
+            "ple_norm_conv.weight" | "ple_norm_key.weight" | "ple_norm_query.weight" if ple => {
+                (vec![hc_dim], F32)
+            }
+            _ => {
+                return Err(CoreError::Config(format!(
+                    "qwen4exp: tensor `{name}` is not valid for {} layer {layer}",
+                    if full { "full-attention" } else { "linear-attention" }
+                )))
+            }
+        };
+        Ok(Some(spec))
+    }
+
+    fn expected_tensor_count(cfg: &Qwen4Config) -> usize {
+        let linear = cfg.recurrent_layers.iter().filter(|&&r| r).count();
+        let full = cfg.n_layers - linear;
+        5 + 1 + cfg.n_layers * 14 + linear * 7 + full * 10 + cfg.ple_layers.len() * 6
+    }
+
+    pub fn validate_shapes<I>(
+        cfg: &Qwen4Config,
+        tensors: I,
+    ) -> Result<Qwen4LayoutSummary, CoreError>
+    where
+        I: IntoIterator<Item = (String, Vec<u64>, TensorType)>,
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut count = 0usize;
+        let mut total_bytes = 0usize;
+        for (name, dims, ty) in tensors {
+            if !seen.insert(name.clone()) {
+                return Err(CoreError::Config(format!("qwen4exp: duplicate tensor `{name}`")));
+            }
+            let spec = expected_tensor(cfg, &name)?.ok_or_else(|| {
+                CoreError::Config(format!("qwen4exp: unexpected tensor `{name}`"))
+            })?;
+            let (expected_dims, allowed) = spec;
+            if dims != expected_dims {
+                return Err(CoreError::Config(format!(
+                    "qwen4exp: tensor `{name}` dims {dims:?}, expected {expected_dims:?}"
+                )));
+            }
+            if !allowed.contains(&ty) {
+                return Err(CoreError::Unsupported(format!(
+                    "qwen4exp: tensor `{name}` has type {}, expected {:?}",
+                    ty.name(),
+                    allowed.iter().map(|t| t.name()).collect::<Vec<_>>()
+                )));
+            }
+            let cols = *dims.first().ok_or_else(|| CoreError::Config(format!("qwen4exp: tensor `{name}` has no dims")))?;
+            let be = ty.block_elems().ok_or_else(|| CoreError::Unsupported(format!("qwen4exp: unsupported type {}", ty.name())))? as u64;
+            let bb = ty.block_bytes().ok_or_else(|| CoreError::Unsupported(format!("qwen4exp: unsupported type {}", ty.name())))? as u64;
+            if cols == 0 || cols % be != 0 {
+                return Err(CoreError::Config(format!("qwen4exp: tensor `{name}` cols {cols} not divisible by block {be}")));
+            }
+            let rows = dims[1..].iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)).ok_or_else(|| CoreError::Config(format!("qwen4exp: tensor `{name}` row overflow")))?;
+            let row_bytes = (cols / be).checked_mul(bb).ok_or_else(|| CoreError::Config(format!("qwen4exp: tensor `{name}` row byte overflow")))?;
+            let bytes = usize::try_from(row_bytes.checked_mul(rows).ok_or_else(|| CoreError::Config(format!("qwen4exp: tensor `{name}` byte overflow")))?)
+                .map_err(|_| CoreError::Config(format!("qwen4exp: tensor `{name}` bytes exceed usize")))?;
+            total_bytes = total_bytes.checked_add(bytes).ok_or_else(|| CoreError::Config("qwen4exp: total tensor bytes overflow".into()))?;
+            count += 1;
+        }
+        let expected = expected_tensor_count(cfg);
+        if count != expected {
+            return Err(CoreError::Config(format!(
+                "qwen4exp: expected {expected} tensors in the complete layout, found {count}"
+            )));
+        }
+        Ok(Qwen4LayoutSummary { tensor_count: count, total_bytes })
+    }
+
+    pub fn validate_layout(
+        cfg: &Qwen4Config,
+        split: &SplitGguf,
+    ) -> Result<Qwen4LayoutSummary, CoreError> {
+        validate_shapes(
+            cfg,
+            split.tensors().map(|v| (v.name().to_string(), v.dims().to_vec(), v.ty())),
+        )
+    }
+}
+
+#[cfg(feature = "qwen4")]
+pub use qwen4_layout::{validate_layout as validate_qwen4_layout, validate_shapes as validate_qwen4_shapes};
+
 #[cfg(test)]
 mod tests {
     use super::*;

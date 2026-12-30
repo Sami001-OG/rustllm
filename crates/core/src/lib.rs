@@ -54,6 +54,10 @@ pub use budget::{
     PlannedRepack, SystemMemory,
 };
 pub use config::{Architecture, ModelConfig, MoeGating, RopeYarn};
+#[cfg(feature = "qwen4")]
+pub use config::Qwen4Config;
+#[cfg(feature = "qwen4")]
+pub use model::{validate_qwen4_layout, validate_qwen4_shapes, Qwen4LayoutSummary};
 pub use engine::{default_threads, Engine, EngineConfig, DEFAULT_MOE_CACHE_BYTES};
 pub use error::{CoreError, GgufError, TensorError};
 pub use gguf::{

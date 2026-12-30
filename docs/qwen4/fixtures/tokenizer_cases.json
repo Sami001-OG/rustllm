@@ -1,0 +1,161 @@
+{
+  "schema": 1,
+  "fixture": "tokenizer_cases",
+  "reference": {
+    "tokenizer_json_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat/tokenizer.json",
+    "tokenizer_json_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+    "script": "scripts/qwen4_tokenizer_reference.py",
+    "note": "Independent pure-Python BPE reference over official tokenizer-compat assets (Qwen4 regex, ignore_merges=True, special-token scanning). Official tiktoken Qwen4Tokenizer was not installed locally; tokenizer-compat IDs may differ from the custom tiktoken tokenizer in control-token cases (official docs warn)."
+  },
+  "cases": [
+    {
+      "name": "plain",
+      "parse_special": false,
+      "text": "The capital of France is Paris.",
+      "ids": [
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        13
+      ]
+    },
+    {
+      "name": "whitespace",
+      "parse_special": false,
+      "text": "  Hello,   world!\n\tTabbed line\r\nNext  line. It's 2026.",
+      "ids": [
+        220,
+        21251,
+        11,
+        256,
+        1814,
+        0,
+        198,
+        197,
+        8320,
+        2634,
+        1500,
+        317,
+        5666,
+        220,
+        1500,
+        13,
+        1049,
+        579,
+        220,
+        17,
+        15,
+        17,
+        21,
+        13
+      ]
+    },
+    {
+      "name": "unicode",
+      "parse_special": false,
+      "text": "café naïve 日本語 🚀 — combining é and ∑∫≈",
+      "ids": [
+        895,
+        56868,
+        91603,
+        571,
+        220,
+        247359,
+        10838,
+        248,
+        222,
+        1892,
+        33041,
+        378,
+        52033,
+        321,
+        11654,
+        239,
+        21033,
+        104,
+        169103
+      ]
+    },
+    {
+      "name": "special_tokens",
+      "parse_special": true,
+      "text": "<|im_start|>user\nHi<|im_end|>\n<|endoftext|>",
+      "ids": [
+        248045,
+        846,
+        198,
+        12675,
+        248046,
+        198,
+        248044
+      ]
+    },
+    {
+      "name": "special_disabled",
+      "parse_special": false,
+      "text": "<|im_start|>user\nHi<|im_end|>\n",
+      "ids": [
+        27,
+        91,
+        316,
+        4747,
+        91,
+        29,
+        846,
+        198,
+        12675,
+        27,
+        91,
+        316,
+        6018,
+        91,
+        29,
+        198
+      ]
+    },
+    {
+      "name": "chat_example",
+      "parse_special": true,
+      "text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWrite a Python function to merge two sorted linked lists.  thinking<|im_end|>\n<|im_start|>assistant\n",
+      "ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        1496,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        7734,
+        264,
+        12654,
+        709,
+        310,
+        10562,
+        1330,
+        10300,
+        10278,
+        11140,
+        13,
+        220,
+        7047,
+        248046,
+        198,
+        248045,
+        74455,
+        198
+      ]
+    }
+  ]
+}

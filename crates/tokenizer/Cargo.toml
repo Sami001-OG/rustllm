@@ -7,3 +7,12 @@ description = "BPE tokenizer (GPT-2 / Qwen2 / Llama-3 / SmolLM) loaded directly 
 
 [dependencies]
 rustllm-core = { path = "../core" }
+
+[features]
+default = []
+# Opt-in Qwen4/Qwen3.5 tokenizer splitter + ignore-merges direct piece lookup.
+qwen4 = []
+
+[[test]]
+name = "qwen4_tokenizer"
+required-features = ["qwen4"]

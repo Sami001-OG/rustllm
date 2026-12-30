@@ -2,6 +2,8 @@
 //! GPT-2, Qwen2, Llama-3, and SmolLM tokenizers.
 
 use crate::unicode::{char_flags, fold_contraction, is_number, is_space, FLAG_LETTER, FLAG_NUMBER, FLAG_SPACE, FLAG_VALID};
+#[cfg(feature = "qwen4")]
+use crate::unicode::is_mark;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreType {
@@ -9,12 +11,17 @@ pub enum PreType {
     Qwen2,
     Llama3,
     SmolLM,
+    /// Qwen4/Qwen3.5 tiktoken-compatible splitter (opt-in feature `qwen4`).
+    #[cfg(feature = "qwen4")]
+    Qwen4,
 }
 
 impl PreType {
     /// Map GGUF `tokenizer.ggml.pre` to the matching splitter family.
     pub fn from_name(name: &str) -> Self {
         match name {
+            #[cfg(feature = "qwen4")]
+            "qwen4" | "qwen35" => Self::Qwen4,
             "qwen2" | "stablelm2" | "hunyuan" | "solar-open" | "grok-2" => Self::Qwen2,
             "llama3" | "llama-bpe" | "dbrx" | "smaug" => Self::Llama3,
             "smollm" => Self::SmolLM,
@@ -264,6 +271,130 @@ fn split_qwen_or_llama(chars: &[char], ini: usize, end: usize, llama3: bool, out
     add_range(out, &mut prev_end, end);
 }
 
+#[cfg(feature = "qwen4")]
+#[inline]
+fn is_lm(c: char) -> bool {
+    char_flags(c) & FLAG_LETTER != 0 || is_mark(c)
+}
+
+/// Qwen4/Qwen3.5 pre-tokenizer regex:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+#[cfg(feature = "qwen4")]
+fn split_qwen4(chars: &[char], ini: usize, end: usize, out: &mut Vec<(usize, usize)>) {
+    let mut prev_end = ini;
+    let mut pos = ini;
+    while pos < end {
+        let cpt = chars[pos];
+        let flags = char_flags(cpt);
+
+        // (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if cpt == '\'' && pos + 1 < end {
+            let n = fold_contraction(chars[pos + 1]);
+            if matches!(n, 's' | 't' | 'm' | 'd') {
+                pos += 2;
+                add_range(out, &mut prev_end, pos);
+                continue;
+            }
+            if pos + 2 < end {
+                let nn = fold_contraction(chars[pos + 2]);
+                if (n == 'r' && nn == 'e') || (n == 'v' && nn == 'e') || (n == 'l' && nn == 'l') {
+                    pos += 3;
+                    add_range(out, &mut prev_end, pos);
+                    continue;
+                }
+            }
+        }
+
+        // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        if is_lm(cpt) {
+            while pos < end && is_lm(chars[pos]) {
+                pos += 1;
+            }
+            add_range(out, &mut prev_end, pos);
+            continue;
+        }
+        if !(cpt == '\r' || cpt == '\n' || (flags & FLAG_NUMBER) != 0)
+            && pos + 1 < end
+            && is_lm(chars[pos + 1])
+        {
+            pos += 1;
+            while pos < end && is_lm(chars[pos]) {
+                pos += 1;
+            }
+            add_range(out, &mut prev_end, pos);
+            continue;
+        }
+
+        // \p{N}
+        if (flags & FLAG_NUMBER) != 0 {
+            pos += 1;
+            add_range(out, &mut prev_end, pos);
+            continue;
+        }
+
+        // " ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
+        let next_is_other = |p: usize| -> bool {
+            if p >= end {
+                return false;
+            }
+            let c = chars[p];
+            let f = char_flags(c);
+            (f & (FLAG_SPACE | FLAG_LETTER | FLAG_NUMBER)) == 0 && !is_mark(c)
+        };
+        if cpt == ' ' && next_is_other(pos + 1) {
+            pos += 1;
+            while pos < end && next_is_other(pos) {
+                pos += 1;
+            }
+            while pos < end && (chars[pos] == '\r' || chars[pos] == '\n') {
+                pos += 1;
+            }
+            add_range(out, &mut prev_end, pos);
+            continue;
+        }
+        if next_is_other(pos) {
+            while pos < end && next_is_other(pos) {
+                pos += 1;
+            }
+            while pos < end && (chars[pos] == '\r' || chars[pos] == '\n') {
+                pos += 1;
+            }
+            add_range(out, &mut prev_end, pos);
+            continue;
+        }
+
+        // whitespace: \s*[\r\n]+ | \s+(?!\S) | \s+
+        let mut nws = 0usize;
+        let mut last_end_r_or_n = 0usize;
+        while pos + nws < end && is_space(chars[pos + nws]) {
+            let c2 = chars[pos + nws];
+            if c2 == '\r' || c2 == '\n' {
+                last_end_r_or_n = pos + nws + 1;
+            }
+            nws += 1;
+        }
+        if last_end_r_or_n > 0 {
+            pos = last_end_r_or_n;
+            add_range(out, &mut prev_end, pos);
+            continue;
+        }
+        if nws > 1 && pos + nws < end {
+            pos += nws - 1;
+            add_range(out, &mut prev_end, pos);
+            continue;
+        }
+        if nws > 0 {
+            pos += nws;
+            add_range(out, &mut prev_end, pos);
+            continue;
+        }
+
+        pos += 1;
+        add_range(out, &mut prev_end, pos);
+    }
+    add_range(out, &mut prev_end, end);
+}
+
 /// Pre-tokenize `text` into slices. Resulting slices are contiguous pieces
 /// covering the whole input; concatenating them yields `text`.
 pub fn pretokenize<'a>(mode: PreType, text: &'a str, out: &mut Vec<&'a str>) {
@@ -291,6 +422,8 @@ pub fn pretokenize<'a>(mode: PreType, text: &'a str, out: &mut Vec<&'a str>) {
                 split_gpt2_range(&chars, s, e, &mut ranges);
             }
         }
+        #[cfg(feature = "qwen4")]
+        PreType::Qwen4 => split_qwen4(&chars, 0, n, &mut ranges),
     }
     for (s, e) in ranges {
         if e > s {

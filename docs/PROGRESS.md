@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Q05 — configuration, tokenizer and load-only validation for `qwen4exp`; start by reading Q02 inventory/Q03 fixtures/Q04 split API, then inspect `crates/core/src/{config,model}.rs` and `crates/tokenizer` before changing code.
+NEXT: Q06 — complete one linear-attention block (Gated DeltaNet); start by reading `docs/qwen4/FIXTURES.md` (gdn), `LOAD_ONLY.md`, `crates/kernels/src/gdn.rs`, and comparing each stage to the Q03 fixture before integrating.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -134,4 +134,33 @@ Remaining risk or blocker:
 - Q05 must wire split-gguf into config/model loading; no Qwen4 model loading yet. Stream-mode per-shard FD retention/fadvise and file-cache policies remain for Q11/I05.
 - Default x86_64 binary was not rebuilt locally; feature gating keeps default code unchanged, CI must confirm the <960,000 limit.
 NEXT: Q05 — read docs/qwen4/{INVENTORY.md,COMPATIBILITY.md,FIXTURES.md} and crates/core/src/{config,model,split_gguf}.rs plus crates/tokenizer; add opt-in qwen4exp config/tokenizer/load-only validation behind the feature path, reject unsupported dimensions/types clearly, and do not enable generation until operators are wired.
+```
+
+```text
+Task / status / date: Q05 — Qwen4 config, tokenizer and load-only validation / DONE / 2026-12-30
+Base commit and branch: cf82cc2 (Q04 commit) / qwen4-q01-checkpoint
+Files changed: crates/core/{Cargo.toml,src/config.rs,src/model.rs,src/lib.rs,tests/qwen4_config.rs}; crates/tokenizer/{Cargo.toml,src/pretok.rs,src/unicode.rs,src/unicode_tables.rs,src/lib.rs,tests/qwen4_tokenizer.rs}; scripts/qwen4_tokenizer_reference.py; docs/qwen4/{LOAD_ONLY.md,COMPATIBILITY.md}; docs/qwen4/fixtures/{tokenizer_cases.json,tokenizer_cases.tsv,qwen4_inventory_shapes.tsv}; docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Qwen4 Q4_K_M shard 00001 metadata-only (10,948,032 B, 0 tensors) at GGUF revision 3491e7cd686ae33d406931faf76db98fc6cb9c06, fetched to $PREFIX/tmp/opencode/qwen4-q01 only for real tokenizer tests; no tensor payloads downloaded, not committed/in models.
+- tokenizer-compat/tokenizer.json at official revision c93e56b88723044caa5fb44d752795e41f7a0cc8, sha256 acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e; pure-Python reference generated 6 cases (plain, whitespace/CRLF, Unicode incl combining mark, special on/off, chat example) and independently matched official README-tokenizer.md compatibility prefix IDs.
+- Real inventory fixture qwen4_inventory_shapes.tsv (882 tensors from Q02 inventory.json).
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-core --release --features qwen4 --test qwen4_config -> 3 passed, 0 failed (tiny 57-tensor split model config+layout; unsupported configs/shapes/types/corrupt shards; real inventory shapes -> 882 tensors, total_bytes 32,886,833,664).
+- QWEN4_TOKENIZER_GGUF=.../qwen4-q4km-00001.gguf cargo test --locked -p rustllm-tokenizer --release --features qwen4 -> lib unit 9 passed, gguf_models 3 passed (Qwen2.5 local test executed; SmolLM absent test early-returns), qwen4_tokenizer 2 passed (6 independent cases + manual README prefix/special/Unicode checks).
+- cargo clippy --locked -p rustllm-core --features qwen4 --all-targets -- -D warnings -> clean.
+- cargo clippy --locked -p rustllm-tokenizer --features qwen4 --all-targets -- -D warnings -> clean.
+- cargo test --locked --workspace --release (default features) -> EXIT=0, no FAILED lines.
+- cargo clippy --locked --workspace --all-targets -- -D warnings -> EXIT=0.
+- cargo build --locked --release -p rustllm-cli -> stripped AArch64 binary 761,240 bytes (limit 920,000), unchanged from pre-Q05; x86_64 binary size NOT remeasured locally (qwen4/split-gguf features default off; code cfg-gated).
+- python3 -m unittest discover -s scripts -p 'test_*.py' -q -> 21 tests OK; JSON/TSV/local-link checks and git diff --check -> OK.
+- Skips/not run: official tiktoken Qwen4Tokenizer / Transformers apply_chat_template not executable locally (no tiktoken/regex/torch wheels on Termux); real Qwen4 full split not loaded through Qwen4Config::from_shards (real shape checks use Q02 TSV with reference config); no generation/forward; x86_64 size not remeasured.
+Expected vs observed; first discrepancy if any:
+- Actual attn_qkv_gate.weight is [hidden, 12288] = merged qkv(2*key_dim+value_dim) + gate (value_dim) = 2*key_dim + 2*value_dim; initial formula 3*key_dim+value_dim gave 10240 and was corrected. Real inventory test then passed all 882 tensors with exact byte total.
+- Tiny synthetic layout initially had hc_lowrank=4 giving Q8_0 cols not divisible by 32 (zero row bytes -> overlap); set hc_lowrank=32 and added Q8_0 block-divisibility validation.
+- Official README tokenizer compatibility example prefix IDs matched the independent Python reference exactly (12/12), confirming regex/ignore_merges/special handling on the fixture cases.
+Remaining risk or blocker:
+- Tokenizer parity against the custom tiktoken Qwen4Tokenizer is still unverified; README warns tokenizer-compat Jinja tokenization can differ in control-token cases. Independent oracle uses official tokenizer-compat BPE assets, not executed tiktoken.
+- Qwen4Config validates only pinned general.file_type=15 (Q4_K_M) and generic 40-layer hybrid structural rules; other quant releases unsupported until explicit tests. Generation is intentionally disabled; Q06–Q11 operators and I01 wiring remain.
+- `\p{M}` mark ranges generated from local Python unicodedata; upstream Unicode version differences not audited.
+NEXT: Q06 — read docs/qwen4/{FIXTURES.md,LOAD_ONLY.md}, crates/kernels/src/gdn.rs and the Q03 gdn fixture; implement production Gated DeltaNet stages (conv, gates, recurrence/state, gated norm, out projection) behind the opt-in kernel feature, matching Q03 fixtures with no per-token allocation before engine integration.
 ```
