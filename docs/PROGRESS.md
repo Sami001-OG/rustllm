@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Q01 — pin and inspect one real Qwen4 text GGUF release.
+NEXT: Q02 — inspect real Qwen4 GGUF metadata with a bounded, metadata-only range inspector; start by reading this handoff and `docs/qwen4/{manifest.json,COMPATIBILITY.md}`.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -32,3 +32,30 @@ NEXT: <one task ID and first action>
 ```
 
 Replace the top NEXT line after each entry. For parallel branches, reconcile entries at integration. Do not delete failed measurements.
+
+## Completed tasks
+
+```text
+Task / status / date: Q01 — pin and inspect one real Qwen4 text GGUF release / DONE / 2026-12-30
+Base commit and branch: 2c10a4b + bootstrap docs commit 9b0c3c2 / qwen4-q01-checkpoint
+Files changed: START_HERE.md, docs/PROGRESS.md, docs/DELIVERY.md (bootstrap commit 9b0c3c2); docs/qwen4/manifest.json, docs/qwen4/COMPATIBILITY.md (this task)
+Reference revision, fixture, or benchmark run:
+- Official Qwen/Qwen4-35B-A3B revision c93e56b88723044caa5fb44d752795e41f7a0cc8 (Apache-2.0; config text_config.model_type qwen4_moe; 33 safetensors = 113,646,722,552 B).
+- ggml-org/Qwen4-35B-A3B-GGUF revision 3491e7cd686ae33d406931faf76db98fc6cb9c06; general.architecture = qwen4exp; selected Q4_K_M = 3 shards = 32,897,838,496 B (30.6385 GiB), 882 tensors; Q4_K files are byte-identical aliases.
+- Transformers reference commit 312d00aad03056da5ae56c1302b5db594b92e711; llama.cpp PR #33626 merge 74e7f44650e264c311e777cd894e24f9847dc050 and convert.log build d6affb538d63b02a8d7166b8a0ff3a1add18d522.
+Commands actually run and outcomes (including skips):
+- curl HF API model/tree metadata and raw config/README/convert.log to $PREFIX/tmp/opencode/qwen4-q01 (no weights downloaded).
+- curl GitHub API PR/commit/raw source checks: Transformers modeling file exists at pinned commit (blob bf84828e...); llama.cpp source at d6affb5 contains conversion/qwen4exp.py and src/models/qwen4exp.cpp.
+- python3 -m json.tool docs/qwen4/manifest.json -> OK.
+- Fresh HF tree API cross-check against manifest: 3 unique sequential shards, LFS sizes/digests/URLs match, tensor type counts sum to 882, auxiliary and alternative release metadata match; pinned document SHA-256 checks (config, generation config, README, convert.log, Transformers files) -> OK.
+- git diff --check -> OK.
+- Skips/not run: no model execution, no full weight download, no hosted storage check; Q01 required no Rust changes/tests.
+Expected vs observed; first discrepancy if any:
+- Expected model_type qwen4_moe from official config, but GGUF general.architecture is qwen4exp (and quantizer metadata uses qwen4exp keys). Recorded both; Q02/Q05 must use the GGUF key, not alias qwen4_moe.
+- Separate converter invocations show --no-mtp main, --mtp sidecar and --mmproj vision; PLE table is inside main Q4_K_M as per_layer_token_embd.weight IQ4_NL (~10.73 GiB). Text-only execution is inferred, NOT RUN.
+Remaining risk or blocker:
+- Tokenizer parity: official tiktoken Qwen4Tokenizer vs GGUF GPT-2-style qwen4 metadata and compatibility-only Jinja tokenization may differ; EOS differs across config/generation_config/GGUF and needs Q05 resolution.
+- No free hosted storage/RAM/bandwidth verified; 40 GiB free recommended (30.64 GiB artifact + ~9.36 GiB headroom). No local download.
+- No rustllm Qwen4 architecture support yet.
+NEXT: Q02 — read docs/qwen4/manifest.json and docs/qwen4/COMPATIBILITY.md, then build the bounded metadata-only GGUF inspector in scripts/ with synthetic tests and inspect the pinned Q4_K_M shards via HTTP Range.
+```

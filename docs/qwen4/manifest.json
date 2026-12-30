@@ -1,0 +1,356 @@
+{
+  "schema_version": 1,
+  "task": "Q01",
+  "status": "pinned",
+  "verified_on": "2026-12-30",
+  "model": {
+    "name": "Qwen4-35B-A3B",
+    "license": "apache-2.0",
+    "hf_architecture": "Qwen4MoeForConditionalGeneration",
+    "hf_model_type": "qwen4_moe",
+    "gguf_architecture": "qwen4exp",
+    "text_only_candidate": true,
+    "text_only_execution_verified": false,
+    "release_notes": [
+      "35B backbone with 3B activated parameters; 40 layers; 256 routed experts/top-8 plus 1 shared expert per layer.",
+      "Separate 20B-parameter PLE n-gram embedding table is stored inside the main GGUF as tensor per_layer_token_embd.weight at IQ4_NL.",
+      "Vision encoder is a separate Q8_0 mmproj; MTP is a separate sidecar. Neither is required for plain base text generation."
+    ]
+  },
+  "official_source": {
+    "repo": "Qwen/Qwen4-35B-A3B",
+    "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+    "resolved_from": "main",
+    "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "last_modified": "2026-12-08T06:25:25.000Z",
+    "gated": false,
+    "private": false,
+    "pipeline_tag": "image-text-to-text",
+    "config_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/config.json",
+    "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    "generation_config_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/generation_config.json",
+    "generation_config_sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+    "source_safetensors_count": 33,
+    "source_safetensors_bytes": 113646722552,
+    "source_conversion_note": "GGUF .src_sha is PRIMARY=c93e56b88723044caa5fb44d752795e41f7a0cc8, matching the official repo revision; convert.log indexes model-00001-of-00033 through model-00033-of-00033.",
+    "tokenizer_reference_note": "Official tokenizer is custom Qwen4Tokenizer with tiktoken and trust_remote_code=True; tokenizer-compat/ Jinja tokenization can produce different IDs from the reference tokenizer (README-tokenizer.md)."
+  },
+  "gguf_repository": {
+    "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+    "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF",
+    "resolved_from": "main",
+    "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+    "last_modified": "2026-12-13T11:34:12.000Z",
+    "gated": false,
+    "private": false,
+    "base_model": "Qwen/Qwen4-35B-A3B",
+    "base_model_revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "tree_api_url": "https://huggingface.co/api/models/ggml-org/Qwen4-35B-A3B-GGUF/tree/main?recursive=true&expand=false",
+    "readme_url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/README.md",
+    "readme_sha256": "c05be12a71ea58bfa2bb3a477319d7ed93d77ebf068c2112a62b49c5be562a8a",
+    "convert_log_url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/convert.log",
+    "convert_log_sha256": "f09e13a82ef36e034cf1c14b1785f37eada8718ba4b3e3248b84a1f4e77963f5",
+    "src_sha_url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/.src_sha"
+  },
+  "references": {
+    "transformers": {
+      "repo": "huggingface/transformers",
+      "revision": "312d00aad03056da5ae56c1302b5db594b92e711",
+      "modeling_file": "src/transformers/models/qwen4_moe/modeling_qwen4_moe.py",
+      "modeling_url": "https://github.com/huggingface/transformers/blob/312d00aad03056da5ae56c1302b5db594b92e711/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py",
+      "modeling_blob_sha1": "bf84828e31f7c0ca03f5e655b5df46cb2bda1475",
+      "modeling_sha256": "c2db686744c4bec884daf5b17e626788e94b61a2a4828b2ac4f13bb6071d9432",
+      "configuration_file": "src/transformers/models/qwen4_moe/configuration_qwen4_moe.py",
+      "configuration_url": "https://github.com/huggingface/transformers/blob/312d00aad03056da5ae56c1302b5db594b92e711/src/transformers/models/qwen4_moe/configuration_qwen4_moe.py",
+      "configuration_sha256": "5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a",
+      "executed_by_rustllm": false,
+      "notes": "Pinned reference source for independent numerical fixtures (Q03). Verify the actual file at this revision before using equations."
+    },
+    "llama_cpp": {
+      "repo": "ggml-org/llama.cpp",
+      "initial_support_pr_url": "https://github.com/ggml-org/llama.cpp/pull/33626",
+      "initial_support_pr_merged_at": "2026-12-03T18:18:57Z",
+      "initial_support_merge_commit": "74e7f44650e264c311e777cd894e24f9847dc050",
+      "conversion_build_commit": "d6affb538d63b02a8d7166b8a0ff3a1add18d522",
+      "conversion_build_commit_short": "d6affb5",
+      "conversion_build_commit_date": "2026-12-13T09:58:13Z",
+      "supporting_files_at_conversion_build": [
+        "conversion/qwen4exp.py",
+        "src/models/qwen4exp.cpp",
+        "gguf-py/gguf/constants.py"
+      ],
+      "evidence": [
+        "GGUF README.md line 32 links PR #33626 for qwen4_moe support.",
+        "GGUF convert.log records quantizer build: version: 1.1.1-dev (build 1, commit d6affb5) (lines 2235, 3309, 4687, 7254, 7351).",
+        "Commit d6affb538d63b02a8d7166b8a0ff3a1add18d522 modifies conversion/qwen4exp.py and src/models/qwen4exp.cpp and contains qwen4exp registration."
+      ],
+      "recommended_reference_revision": "d6affb538d63b02a8d7166b8a0ff3a1add18d522",
+      "notes": "The initial PR merge commit introduced qwen4 support, while convert.log records the later d6affb5 build that produced the published shards. Verify any newer revision before using it for comparison."
+    }
+  },
+  "text_only_requirements": {
+    "required_assets": [
+      "selected_release.shards[0]",
+      "selected_release.shards[1]",
+      "selected_release.shards[2]"
+    ],
+    "required_shards": [
+      "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+      "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+      "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf"
+    ],
+    "vision_encoder_required": false,
+    "mtp_sidecar_required": false,
+    "ple_embedding_embedded_in_main_gguf": true,
+    "ple_tensor": {
+      "name": "per_layer_token_embd.weight",
+      "type": "IQ4_NL",
+      "recorded_shape": "[128, 160003584, 1, 1]",
+      "recorded_size_mib": {
+        "bf16_source": 39063.38,
+        "iq4_nl": 10986.57
+      },
+      "evidence": "convert.log line 3802; README.md lines 26 and 30"
+    },
+    "tokenizer_embedded_in_main_gguf": true,
+    "tokenizer_metadata_observed": [
+      "tokenizer.ggml.model = gpt2",
+      "tokenizer.ggml.pre = qwen4",
+      "tokenizer.ggml.tokens count = 248320",
+      "tokenizer.ggml.merges count = 247587",
+      "tokenizer.ggml.eos_token_id = 248046",
+      "tokenizer.ggml.padding_token_id = 248044",
+      "tokenizer.chat_template present"
+    ],
+    "evidence": [
+      "convert.log line 5: main conversion uses --no-mtp and writes Qwen4-35B-A3B-BF16; lines 1187-1189 report three GGUF shards with 118 + 764 = 882 tensors.",
+      "convert.log line 1465: MTP is converted separately with --mtp into mtp-Qwen4-35B-A3B-BF16.gguf.",
+      "convert.log line 1806: vision encoder is converted separately with --mmproj into mmproj-Qwen4-35B-A3B-Q8_0.gguf.",
+      "GGUF README.md lines 25-32: MTP sidecars are for speculative decoding, mmproj is for the vision encoder, and PLE table is lazy-loaded from disk.",
+      "Main GGUF metadata in convert.log lines 3365-3378 embeds the GPT-2-style tokenizer and chat template."
+    ],
+    "unverified": [
+      "No text-only run has been executed by rustllm or by the independent reference yet.",
+      "Whether llama.cpp text-only execution works without passing --mmproj or an MTP sidecar is inferred from the separate conversion outputs and README, not yet executed in Q01."
+    ]
+  },
+  "selected_release": {
+    "name": "Q4_K_M",
+    "quantization_label": "Q4_K_M",
+    "llama_quantize_type_argument": "Q4_K",
+    "role": "main_text_and_ple",
+    "required_for_text": true,
+    "reason_selected": "Q4_K_M is the smallest Q4-class release listed by ggml-org and uses q4_K/q8_0/IQ4_NL/bf16/f32 tensors, all of which have at least a rustllm dequantization or kernel path; no imatrix is required. Q2_K is smaller but uses Q2_K expert tensors; Q8_0 is much larger.",
+    "split_count": 3,
+    "tensor_count": 882,
+    "total_bytes": 32897838496,
+    "total_gib": 30.638499647379,
+    "tensor_types_from_conversion_log": {
+      "q8_0": 304,
+      "q4_K": 120,
+      "iq4_nl": 1,
+      "f32": 324,
+      "bf16": 133
+    },
+    "tensor_count_check": "304+120+1+324+133 = 882 (from convert.log Q4_K_M quantizer section)",
+    "shards": [
+      {
+        "index": 1,
+        "of": 3,
+        "filename": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+        "bytes": 10948032,
+        "lfs_sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+        "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+        "required_for_text": true
+      },
+      {
+        "index": 2,
+        "of": 3,
+        "filename": "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+        "bytes": 27989660224,
+        "lfs_sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+        "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+        "required_for_text": true
+      },
+      {
+        "index": 3,
+        "of": 3,
+        "filename": "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+        "bytes": 4897230240,
+        "lfs_sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+        "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+        "required_for_text": true
+      }
+    ],
+    "quantization_evidence": "convert.log line 3308 runs llama-quantize --keep-split --pure ... --outfile Qwen4-35B-A3B-Q4_K_M.gguf Q4_K; line 3802 records per_layer_token_embd.weight converting to iq4_nl; README.md line 26 describes the release."
+  },
+  "auxiliary_assets": [
+    {
+      "filename": "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+      "role": "vision_encoder_mmproj",
+      "bytes": 614194208,
+      "lfs_sha256": "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491",
+      "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+      "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+      "required_for_text": false,
+      "evidence": "convert.log line 1806 runs convert_hf_to_gguf.py ... --mmproj; README.md line 31 calls it the optional Q8_0 mmproj for the vision encoder."
+    },
+    {
+      "filename": "mtp-Qwen4-35B-A3B-BF16.gguf",
+      "role": "mtp_sidecar_bf16",
+      "bytes": 3763560128,
+      "lfs_sha256": "1897fef74c257e268b30741b90b53437ffeaaab75fc1b25edfb3aebbf67520b9",
+      "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+      "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/mtp-Qwen4-35B-A3B-BF16.gguf",
+      "required_for_text": false,
+      "evidence": "convert.log line 1465 runs convert_hf_to_gguf.py ... --mtp separately from the --no-mtp main conversion; README.md line 31 calls MTP sidecars optional for speculative decoding."
+    },
+    {
+      "filename": "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+      "role": "mtp_sidecar_q8_0",
+      "bytes": 2006806176,
+      "lfs_sha256": "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2",
+      "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+      "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+      "required_for_text": false,
+      "evidence": "convert.log line 7253 quantizes the separate MTP BF16 sidecar to Q8_0; README.md line 31 describes MTP sidecars for speculative decoding."
+    },
+    {
+      "filename": "mtp-Qwen4-35B-A3B-Q4_0.gguf",
+      "role": "mtp_sidecar_q4_0",
+      "bytes": 1087188640,
+      "lfs_sha256": "a0ffbc982c16e9a51d47a1cd71259ee1aef68bcf37f1435b1d6df23949e2ae57",
+      "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+      "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/mtp-Qwen4-35B-A3B-Q4_0.gguf",
+      "required_for_text": false,
+      "evidence": "convert.log line 7350 quantizes the separate MTP BF16 sidecar to Q4_0; README.md line 31 describes MTP sidecars for speculative decoding."
+    }
+  ],
+  "other_gguf_releases": [
+    {
+      "name": "Q2_K",
+      "quantization_label": "Q2_K",
+      "role": "main_text_and_ple_alternative",
+      "required_for_text": false,
+      "total_bytes": 27864673920,
+      "shards": [
+        {
+          "index": 1,
+          "of": 3,
+          "filename": "Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf",
+          "bytes": 10948256,
+          "lfs_sha256": "6461af7b5ba3b888925e85cfbd15834705e30e69234c528963170b1ee051efd1",
+          "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+          "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf",
+          "required_for_text": false
+        },
+        {
+          "index": 2,
+          "of": 3,
+          "filename": "Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf",
+          "bytes": 23459811904,
+          "lfs_sha256": "71b83f6501e5356adffa7ae5c4dbb485018e2c47b9c1784b44d903cc31af174f",
+          "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+          "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf",
+          "required_for_text": false
+        },
+        {
+          "index": 3,
+          "of": 3,
+          "filename": "Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf",
+          "bytes": 4393913760,
+          "lfs_sha256": "92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f",
+          "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+          "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf",
+          "required_for_text": false
+        }
+      ],
+      "notes": "Selected release is Q4_K_M. README.md lines 26-28: routed gate/up at Q2_K, routed down stays Q4_K; gate/up calibrated with an imatrix; small non-expert tensors Q8_0, hyper-connections BF16."
+    },
+    {
+      "name": "Q8_0",
+      "quantization_label": "Q8_0",
+      "role": "main_text_and_ple_alternative",
+      "required_for_text": false,
+      "total_bytes": 49003965856,
+      "shards": [
+        {
+          "index": 1,
+          "of": 3,
+          "filename": "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+          "bytes": 10948032,
+          "lfs_sha256": "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97",
+          "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+          "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+          "required_for_text": false
+        },
+        {
+          "index": 2,
+          "of": 3,
+          "filename": "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+          "bytes": 42619392576,
+          "lfs_sha256": "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7",
+          "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+          "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+          "required_for_text": false
+        },
+        {
+          "index": 3,
+          "of": 3,
+          "filename": "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+          "bytes": 6373625248,
+          "lfs_sha256": "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d",
+          "revision": "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+          "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+          "required_for_text": false
+        }
+      ],
+      "notes": "README.md line 26: Q8_0 without an imatrix; PLE n-gram table at IQ4_NL; small non-expert tensors Q8_0, hyper-connections BF16."
+    }
+  ],
+  "aliases": [
+    {
+      "name": "Q4_K",
+      "alias_of": "Q4_K_M",
+      "byte_identical": true,
+      "evidence": "HF tree API LFS SHA-256 and byte sizes for all three Q4_K shards equal the corresponding Q4_K_M shards; do not mix shards or count both releases separately.",
+      "shard_filenames": [
+        "Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf",
+        "Qwen4-35B-A3B-Q4_K-00002-of-00003.gguf",
+        "Qwen4-35B-A3B-Q4_K-00003-of-00003.gguf"
+      ]
+    }
+  ],
+  "not_selected_source_checkpoint": {
+    "repo": "Qwen/Qwen4-35B-A3B",
+    "reason": "Official BF16 safetensors checkpoint is 113,646,722,552 bytes (105.84 GiB) across 33 shards; too large for local storage and not the initial low-memory target. Use the pinned GGUF above.",
+    "source_shard_count": 33,
+    "source_total_bytes": 113646722552
+  },
+  "storage": {
+    "selected_download_bytes": 32897838496,
+    "selected_download_gib": 30.638499647379,
+    "minimum_free_bytes_for_artifact_only": 32897838496,
+    "recommended_free_bytes_for_artifact_plus_workspace": 42949672960,
+    "recommended_free_gib": 40,
+    "workspace_headroom_gib": 9.362,
+    "hosted_free_bytes_verified": null,
+    "hosted_feasibility_status": "NOT VERIFIED (I02)",
+    "notes": [
+      "The complete 3-shard artifact must remain on storage during inference; 30.64 GiB is the artifact floor before any temporary download/toolchain/workspace files.",
+      "Reserve at least 40 GiB free before a hosted run (artifact + ~9.36 GiB headroom) and verify actual free space on the chosen free host before downloading.",
+      "Do not download this artifact on the phone: local GGUF budget is under 400 MB total."
+    ]
+  },
+  "unknowns": [
+    "Exact per-tensor shapes, offsets, quant types and shard ownership have not been extracted from the GGUF; Q02 must do that with a bounded inspector.",
+    "Text-only execution without mmproj/MTP has not been independently run.",
+    "Tokenizer parity between GGUF metadata and the official tiktoken Qwen4Tokenizer is unverified; official docs warn Jinja compatibility tokenization can differ from reference IDs.",
+    "llama.cpp d6affb5 is evidenced by convert.log; whether a newer revision is needed for a specific reference run is not tested here.",
+    "Free hosted storage capacity and sustained storage bandwidth for the 30.64 GiB artifact are not verified.",
+    "No Qwen4 architecture, GDN/QSA production path, hyper-connections, PLE loader or qwen4 tokenizer support exists in rustllm yet."
+  ]
+}
