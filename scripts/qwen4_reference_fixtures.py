@@ -264,7 +264,8 @@ def _gdn_forward(hidden, weights, cfg, initial_conv_state=None, initial_recurren
     flat = core.reshape(-1, vd)
     z_flat = z.reshape(-1, vd)
     normed_flat = _rms_norm_gated(
-        flat, z_flat, np.ones(vd, dtype=np.float32), eps=float(cfg["rms_norm_eps"]),
+        flat, z_flat, np.asarray(weights["norm.weight"], dtype=np.float32),
+        eps=float(cfg["rms_norm_eps"]),
         activation="sigmoid" if cfg.get("output_gate_type") == "sigmoid" else "silu",
     )
     normed = normed_flat.reshape(B, T, value_dim)

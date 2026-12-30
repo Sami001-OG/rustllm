@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Q06 — complete one linear-attention block (Gated DeltaNet); start by reading `docs/qwen4/FIXTURES.md` (gdn), `LOAD_ONLY.md`, `crates/kernels/src/gdn.rs`, and comparing each stage to the Q03 fixture before integrating.
+NEXT: Q07 — complete one sparse-attention block (Qwen Sparse Attention + QSA indexer); start by reading `docs/qwen4/FIXTURES.md` (qsa), `crates/kernels/src/qwen4_qsa.rs`, and comparing selected indices/stages to the Q03 fixture before integrating.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -163,4 +163,29 @@ Remaining risk or blocker:
 - Qwen4Config validates only pinned general.file_type=15 (Q4_K_M) and generic 40-layer hybrid structural rules; other quant releases unsupported until explicit tests. Generation is intentionally disabled; Q06–Q11 operators and I01 wiring remain.
 - `\p{M}` mark ranges generated from local Python unicodedata; upstream Unicode version differences not audited.
 NEXT: Q06 — read docs/qwen4/{FIXTURES.md,LOAD_ONLY.md}, crates/kernels/src/gdn.rs and the Q03 gdn fixture; implement production Gated DeltaNet stages (conv, gates, recurrence/state, gated norm, out projection) behind the opt-in kernel feature, matching Q03 fixtures with no per-token allocation before engine integration.
+```
+
+```text
+Task / status / date: Q06 — complete one linear-attention block (Gated DeltaNet) / DONE / 2026-12-31
+Base commit and branch: 6673c3a (Q05 commit) / qwen4-q01-checkpoint
+Files changed: crates/kernels/src/gdn.rs, crates/kernels/tests/gdn_block.rs, crates/kernels/tests/gdn_block_zero_alloc.rs, crates/kernels/Cargo.toml, Cargo.lock (serde_json dev-dependency for fixture tests); scripts/qwen4_reference_fixtures.py (Q03 norm-weight bug fix), docs/qwen4/fixtures/gdn.json (regenerated), docs/qwen4/FIXTURES.md, docs/qwen4/GDN_BLOCK.md, docs/qwen4/COMPATIBILITY.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Q03 gdn fixture source revision 312d00aad03056da5ae56c1302b5db594b92e711; corrected fixture 104,426 bytes sha256 ee2764dc95919e8fe9b443d5bc6568f584ceeb174c39b1d09212cbc1f65d49d6.
+- Tiny fixture shape hidden=12, Hk=2, Hv=4, Dk=Dv=4, K=4; real-dimension assertions hidden=2048, Hk=16, Hv=32, Dk=Dv=128, K=4 -> 2 MiB recurrent + 96 KiB conv state = 2,195,456 B per linear layer/sequence.
+Commands actually run and outcomes (including skips):
+- python3 scripts/qwen4_reference_fixtures.py --out docs/qwen4/fixtures -> regenerated gdn fixture after generator fix; other four fixtures byte-identical.
+- python3 -m unittest discover -s scripts -p 'test_*.py' -q -> 21 tests OK.
+- cargo test --locked -p rustllm-kernels --release --features gdn,qwen4-qsa -> lib 31 passed, gdn_block 1 passed, gdn_block_zero_alloc 1 passed, 0 failed.
+- cargo clippy --locked -p rustllm-kernels --features gdn,qwen4-qsa --all-targets -- -D warnings -> clean.
+- cargo test --locked --workspace --release (default features) -> EXIT=0, no FAILED lines.
+- cargo clippy --locked --workspace --all-targets -- -D warnings -> EXIT=0.
+- cargo build --locked --release -p rustllm-cli -> stripped AArch64 761,240 bytes (limit 920,000), unchanged; x86_64 size NOT remeasured locally (gdn feature off by default).
+- Skips/not run: no engine/model integration; FP32 block weights only (real Q8_0/BF16 tensors not yet wrapped); official Transformers upstream execution still unavailable; x86_64 binary size not remeasured.
+Expected vs observed; first discrepancy if any:
+- First parity run matched conv/beta/g/query/key/value/core/state exactly, but normed_output max_abs was 0.108 (cosine 0.99836). Root cause: Q03 generator `_gdn_forward` passed `np.ones(vd)` as gated-norm weight and ignored fixture `weights["norm.weight"]`; pinned Transformers RMSNormGated multiplies by self.weight. Fixed generator to use weights["norm.weight"], regenerated gdn.json; all stages now pass fixture fp32 tolerance (1e-4 / cosine >=0.9999).
+- Tiny state assertion initially expected 256 recurrent elements instead of 4*4*4=64; corrected (real dims 524,288 elements = 2 MiB).
+Remaining risk or blocker:
+- GDN block currently consumes FP32 borrowed weights; Q11/I01 must dequantize/wrap Q8_0 (attn_qkv_gate, ssm_out), BF16 (ssm_beta_alpha) and F32 tensors without per-token allocation. Quantized tolerance is separate.
+- Output gated norm is fixed to sigmoid (matches Qwen4 config); SiLU fallback not exposed. Workspace must be sized to max prefill token count; incremental decode reuses it. State rollback/speculation, engine scheduling and budget accounting remain Q11/I01.
+NEXT: Q07 — read docs/qwen4/{FIXTURES.md,GDN_BLOCK.md}, crates/kernels/src/qwen4_qsa.rs and the Q03 qsa fixture; implement cached group summaries, tail handling, causal selection, Q/K norm/rotary, grouped KV gather, stable softmax, gate and projection behind opt-in feature, matching Q03 selected indices and outputs before/at/after group boundaries and budget overflow.
 ```

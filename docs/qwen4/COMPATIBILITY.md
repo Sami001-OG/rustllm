@@ -13,6 +13,8 @@ This document identifies the exact artifact, the independent reference sources, 
 
 > **Q05 update:** experimental load-only validation and Qwen4 tokenizer support are implemented behind opt-in features (`rustllm-core/qwen4`, `rustllm-tokenizer/qwen4`). See [`LOAD_ONLY.md`](LOAD_ONLY.md). Generation remains disabled; Q06–Q11 operators are still missing.
 
+> **Q06 update:** the complete FP32 Gated DeltaNet block (projections, causal conv, gates, grouped recurrence/state, gated norm, output projection) is implemented behind `rustllm-kernels/gdn`; see [`GDN_BLOCK.md`](GDN_BLOCK.md). Engine/model integration remains pending.
+
 ## 1. Pinned sources
 
 | Item | Pinned value |

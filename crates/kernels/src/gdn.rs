@@ -828,3 +828,489 @@ mod tests {
         );
     }
 }
+
+// ===========================================================================
+// Complete single-layer Gated DeltaNet block (production preallocated path)
+// ===========================================================================
+
+/// Shape of one complete Qwen4 linear-attention block.
+///
+/// Real Qwen4-35B-A3B: `hidden_size=2048`, `num_k_heads=16`, `num_v_heads=32`,
+/// `key_dim=128`, `value_dim=128`, `conv_kernel=4`. The per-sequence state is
+/// `num_v_heads * key_dim * value_dim` FP32 recurrent values (2,097,152 bytes =
+/// 2 MiB for real dimensions) plus `(conv_kernel - 1) * conv_dim` FP32
+/// convolution-history values (98,304 bytes = 96 KiB for real dimensions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdnBlockShape {
+    pub hidden_size: usize,
+    pub num_k_heads: usize,
+    pub num_v_heads: usize,
+    pub key_dim: usize,
+    pub value_dim: usize,
+    pub conv_kernel: usize,
+}
+
+impl GdnBlockShape {
+    pub fn validate(self) {
+        assert!(self.hidden_size > 0, "hidden_size must be positive");
+        assert!(self.num_k_heads > 0, "num_k_heads must be positive");
+        assert!(self.num_v_heads > 0, "num_v_heads must be positive");
+        assert!(
+            self.num_v_heads.is_multiple_of(self.num_k_heads),
+            "num_v_heads must be a multiple of num_k_heads"
+        );
+        assert!(self.key_dim > 0, "key_dim must be positive");
+        assert!(self.value_dim > 0, "value_dim must be positive");
+        assert!(self.conv_kernel >= 2, "conv_kernel must be at least 2");
+    }
+
+    pub fn group_size(self) -> usize {
+        self.validate();
+        self.num_v_heads / self.num_k_heads
+    }
+
+    pub fn key_total(self) -> usize {
+        self.num_k_heads * self.key_dim
+    }
+
+    pub fn value_total(self) -> usize {
+        self.num_v_heads * self.value_dim
+    }
+
+    /// Width of the pre-convolution q/k/v projection (`2*key_total + value_total`).
+    pub fn conv_dim(self) -> usize {
+        2 * self.key_total() + self.value_total()
+    }
+
+    pub fn conv_state_len(self) -> usize {
+        (self.conv_kernel - 1) * self.conv_dim()
+    }
+
+    pub fn recurrent_len(self) -> usize {
+        self.num_v_heads * self.key_dim * self.value_dim
+    }
+
+    pub fn gdn_shape(self) -> GdnShape {
+        GdnShape {
+            num_k_heads: self.num_k_heads,
+            num_v_heads: self.num_v_heads,
+            key_dim: self.key_dim,
+            value_dim: self.value_dim,
+        }
+    }
+
+    /// Total FP32 state bytes per layer per sequence (recurrent + conv history).
+    pub fn state_bytes(self) -> usize {
+        (self.conv_state_len() + self.recurrent_len()) * core::mem::size_of::<f32>()
+    }
+}
+
+/// Read-only block weights in FP32, laid out in the Q03 fixture / HF linear
+/// convention (output-major matrices: `[out_features, in_features]`).
+///
+/// The convolution weight is flattened `[conv_dim, conv_kernel]` row-major,
+/// matching GGUF `ssm_conv1d.weight` memory order (`ne0=conv_kernel`).
+pub struct GdnBlockWeights<'a> {
+    pub in_proj_qkv: &'a [f32],
+    pub in_proj_z: &'a [f32],
+    pub in_proj_b: &'a [f32],
+    pub in_proj_a: &'a [f32],
+    pub conv1d: &'a [f32],
+    pub dt_bias: &'a [f32],
+    pub a_log: &'a [f32],
+    pub norm_weight: &'a [f32],
+    pub out_proj: &'a [f32],
+}
+
+/// Persistent state of one Gated DeltaNet block: FP32 recurrent state plus the
+/// raw pre-convolution history used for incremental decoding.
+pub struct GdnBlockState {
+    shape: GdnBlockShape,
+    recurrent: GdnState,
+    /// `[conv_kernel - 1, conv_dim]` row-major, oldest row first.
+    conv_state: Vec<f32>,
+}
+
+impl GdnBlockState {
+    pub fn new(shape: GdnBlockShape) -> Self {
+        shape.validate();
+        let conv_len = shape.conv_state_len();
+        let recurrent = GdnState::zeros(shape.gdn_shape());
+        Self {
+            shape,
+            recurrent,
+            conv_state: vec![0.0; conv_len],
+        }
+    }
+
+    pub fn shape(&self) -> GdnBlockShape {
+        self.shape
+    }
+
+    pub fn reset(&mut self) {
+        self.recurrent.reset();
+        self.conv_state.fill(0.0);
+    }
+
+    pub fn recurrent_state(&self) -> &[f32] {
+        self.recurrent.as_slice()
+    }
+
+    pub fn conv_state(&self) -> &[f32] {
+        &self.conv_state
+    }
+
+    pub fn state_bytes(&self) -> usize {
+        (self.recurrent.as_slice().len() + self.conv_state.len()) * core::mem::size_of::<f32>()
+    }
+}
+
+/// Preallocated scratch for [`gdn_block_forward`]. Allocate once per maximum
+/// prefill token count; incremental decode reuses the same buffers without
+/// allocating.
+pub struct GdnWorkspace {
+    shape: GdnBlockShape,
+    max_tokens: usize,
+    proj_qkv: Vec<f32>,
+    conv_out: Vec<f32>,
+    z: Vec<f32>,
+    beta: Vec<f32>,
+    g: Vec<f32>,
+    query: Vec<f32>,
+    key: Vec<f32>,
+    value: Vec<f32>,
+    core: Vec<f32>,
+    normed: Vec<f32>,
+    delta: Vec<f32>,
+}
+
+impl GdnWorkspace {
+    pub fn new(shape: GdnBlockShape, max_tokens: usize) -> Self {
+        shape.validate();
+        let t = max_tokens.max(1);
+        let conv_dim = shape.conv_dim();
+        let vtotal = shape.value_total();
+        let qn_len = t * shape.num_v_heads * shape.key_dim;
+        Self {
+            shape,
+            max_tokens,
+            proj_qkv: vec![0.0; t * conv_dim],
+            conv_out: vec![0.0; t * conv_dim],
+            z: vec![0.0; t * vtotal],
+            beta: vec![0.0; t * shape.num_v_heads],
+            g: vec![0.0; t * shape.num_v_heads],
+            query: vec![0.0; qn_len],
+            key: vec![0.0; qn_len],
+            value: vec![0.0; t * vtotal],
+            core: vec![0.0; t * vtotal],
+            normed: vec![0.0; t * vtotal],
+            delta: vec![0.0; shape.value_dim],
+        }
+    }
+
+    pub fn shape(&self) -> GdnBlockShape {
+        self.shape
+    }
+
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
+    pub fn scratch_bytes(&self) -> usize {
+        let elems = self.proj_qkv.len()
+            + self.conv_out.len()
+            + self.z.len()
+            + self.beta.len()
+            + self.g.len()
+            + self.query.len()
+            + self.key.len()
+            + self.value.len()
+            + self.core.len()
+            + self.normed.len()
+            + self.delta.len();
+        elems * core::mem::size_of::<f32>()
+    }
+}
+
+/// Stage outputs of a block forward pass (all borrow the caller's workspace or
+/// output buffer; no values are copied). Shapes use token-major row-major order:
+/// `conv_output` `[T, conv_dim]`, `beta`/`g` `[T, H_v]`, `query`/`key` `[T, H_v, D_k]`,
+/// `value`/`core_attn_output` `[T, H_v, D_v]`, `normed_output` `[T, H_v*D_v]`,
+/// `output` `[T, hidden_size]`.
+pub struct GdnBlockStages<'a> {
+    pub conv_output: &'a [f32],
+    pub beta: &'a [f32],
+    pub g: &'a [f32],
+    pub query: &'a [f32],
+    pub key: &'a [f32],
+    pub value: &'a [f32],
+    pub core_attn_output: &'a [f32],
+    pub normed_output: &'a [f32],
+    pub output: &'a [f32],
+}
+
+#[inline]
+fn sigmoid_f32(x: f32) -> f32 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+#[inline]
+fn softplus_f32(x: f32) -> f32 {
+    if x > 0.0 {
+        x + (-x).exp().ln_1p()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+fn linear_into(x: &[f32], weight: &[f32], out: &mut [f32], tokens: usize, rows_out: usize, cols: usize) {
+    assert_eq!(weight.len(), rows_out * cols, "linear weight length");
+    assert_eq!(x.len(), tokens * cols, "linear input length");
+    assert_eq!(out.len(), tokens * rows_out, "linear output length");
+    for t in 0..tokens {
+        let xt = &x[t * cols..(t + 1) * cols];
+        let ot = &mut out[t * rows_out..(t + 1) * rows_out];
+        for o in 0..rows_out {
+            let w = &weight[o * cols..(o + 1) * cols];
+            let mut acc = 0.0f32;
+            for i in 0..cols {
+                acc += w[i] * xt[i];
+            }
+            ot[o] = acc;
+        }
+    }
+}
+
+fn write_l2norm_scaled(src: &[f32], dst: &mut [f32], post_scale: f32) {
+    let mut sum = 0.0f32;
+    for &x in src {
+        sum += x * x;
+    }
+    let scale = (sum + 1e-6f32).sqrt().recip() * post_scale;
+    for (d, &x) in dst.iter_mut().zip(src) {
+        *d = x * scale;
+    }
+}
+
+/// Run one complete Gated DeltaNet block on `tokens = hidden.len() / hidden_size`
+/// tokens using the preallocated workspace and persistent state, writing
+/// `[tokens, hidden_size]` to `out`.
+///
+/// The preprocessing order matches the pinned Transformers module and the Q03
+/// `gdn` fixture: input projections → causal depthwise conv + SiLU → split
+/// q/k/v → sigmoid beta / `-exp(A_log)*softplus(a+dt_bias)` decay → grouped
+/// L2-normalized q/k recurrence → sigmoid-gated RMSNorm per value head → output
+/// projection. No heap allocation occurs in this function.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_block_forward<'a>(
+    state: &mut GdnBlockState,
+    workspace: &'a mut GdnWorkspace,
+    weights: &GdnBlockWeights<'_>,
+    hidden: &[f32],
+    out: &'a mut [f32],
+) -> GdnBlockStages<'a> {
+    let shape = state.shape;
+    shape.validate();
+    assert_eq!(shape, workspace.shape, "workspace/state shape mismatch");
+    let h = shape.hidden_size;
+    let tokens = hidden.len() / h;
+    assert_eq!(hidden.len(), tokens * h, "hidden length must be a multiple of hidden_size");
+    assert!(tokens <= workspace.max_tokens, "token count exceeds workspace capacity");
+    assert_eq!(out.len(), tokens * h, "output length mismatch");
+    let vh = shape.num_v_heads;
+    let kd = shape.key_dim;
+    let vd = shape.value_dim;
+    let group = shape.group_size();
+    let conv_kernel = shape.conv_kernel;
+    let conv_dim = shape.conv_dim();
+    let key_total = shape.key_total();
+    let value_total = shape.value_total();
+    let conv_state_len = conv_kernel - 1;
+
+    if tokens == 0 {
+        return GdnBlockStages {
+            conv_output: &workspace.conv_out[..0],
+            beta: &workspace.beta[..0],
+            g: &workspace.g[..0],
+            query: &workspace.query[..0],
+            key: &workspace.key[..0],
+            value: &workspace.value[..0],
+            core_attn_output: &workspace.core[..0],
+            normed_output: &workspace.normed[..0],
+            output: &out[..0],
+        };
+    }
+
+    assert_eq!(weights.in_proj_qkv.len(), conv_dim * h, "in_proj_qkv length");
+    assert_eq!(weights.in_proj_z.len(), value_total * h, "in_proj_z length");
+    assert_eq!(weights.in_proj_b.len(), vh * h, "in_proj_b length");
+    assert_eq!(weights.in_proj_a.len(), vh * h, "in_proj_a length");
+    assert_eq!(weights.conv1d.len(), conv_dim * conv_kernel, "conv1d length");
+    assert_eq!(weights.dt_bias.len(), vh, "dt_bias length");
+    assert_eq!(weights.a_log.len(), vh, "a_log length");
+    assert_eq!(weights.norm_weight.len(), vd, "norm_weight length");
+    assert_eq!(weights.out_proj.len(), h * value_total, "out_proj length");
+
+    // 1. Input projections.
+    linear_into(hidden, weights.in_proj_qkv, &mut workspace.proj_qkv[..tokens * conv_dim], tokens, conv_dim, h);
+    linear_into(hidden, weights.in_proj_z, &mut workspace.z[..tokens * value_total], tokens, value_total, h);
+    linear_into(hidden, weights.in_proj_b, &mut workspace.beta[..tokens * vh], tokens, vh, h);
+    linear_into(hidden, weights.in_proj_a, &mut workspace.g[..tokens * vh], tokens, vh, h);
+    for t in 0..tokens {
+        for v in 0..vh {
+            let idx = t * vh + v;
+            let a_val = workspace.g[idx];
+            workspace.beta[idx] = sigmoid_f32(workspace.beta[idx]);
+            let z = a_val + weights.dt_bias[v];
+            workspace.g[idx] = -weights.a_log[v].exp() * softplus_f32(z);
+        }
+    }
+
+    // 2. Causal depthwise convolution (SiLU) over the raw qkv projection;
+    //    state.conv_state keeps the last K-1 raw rows for incremental calls.
+    {
+        let proj = &workspace.proj_qkv[..tokens * conv_dim];
+        let conv_out = &mut workspace.conv_out[..tokens * conv_dim];
+        for t in 0..tokens {
+            let mixed = &proj[t * conv_dim..(t + 1) * conv_dim];
+            for c in 0..conv_dim {
+                let wrow = &weights.conv1d[c * conv_kernel..(c + 1) * conv_kernel];
+                let mut acc = 0.0f32;
+                for j in 0..conv_state_len {
+                    acc += wrow[j] * state.conv_state[j * conv_dim + c];
+                }
+                acc += wrow[conv_state_len] * mixed[c];
+                conv_out[t * conv_dim + c] = acc / (1.0 + (-acc).exp());
+            }
+            // Shift the history one row and append this token's raw projection.
+            state.conv_state.copy_within(conv_dim.., 0);
+            let last = (conv_state_len - 1) * conv_dim;
+            state.conv_state[last..last + conv_dim].copy_from_slice(mixed);
+        }
+    }
+
+    // 3. Split q/k/v, repeat q/k across grouped value heads, and L2-normalize.
+    {
+        let conv_out = &workspace.conv_out[..tokens * conv_dim];
+        let query = &mut workspace.query[..tokens * vh * kd];
+        let key = &mut workspace.key[..tokens * vh * kd];
+        let value = &mut workspace.value[..tokens * value_total];
+        let inv_sqrt_dk = 1.0f32 / (kd as f32).sqrt();
+        for t in 0..tokens {
+            let row = &conv_out[t * conv_dim..(t + 1) * conv_dim];
+            let q_all = &row[..key_total];
+            let k_all = &row[key_total..2 * key_total];
+            let v_all = &row[2 * key_total..];
+            value[t * value_total..(t + 1) * value_total].copy_from_slice(v_all);
+            for hv in 0..vh {
+                let hk = hv / group;
+                let q_dst = &mut query[(t * vh + hv) * kd..(t * vh + hv + 1) * kd];
+                let k_dst = &mut key[(t * vh + hv) * kd..(t * vh + hv + 1) * kd];
+                write_l2norm_scaled(&q_all[hk * kd..(hk + 1) * kd], q_dst, inv_sqrt_dk);
+                write_l2norm_scaled(&k_all[hk * kd..(hk + 1) * kd], k_dst, 1.0);
+            }
+        }
+    }
+
+    // 4. Token-by-token grouped recurrence with persistent FP32 state.
+    {
+        let beta = &workspace.beta[..tokens * vh];
+        let g = &workspace.g[..tokens * vh];
+        let query = &workspace.query[..tokens * vh * kd];
+        let key = &workspace.key[..tokens * vh * kd];
+        let value = &workspace.value[..tokens * value_total];
+        let core = &mut workspace.core[..tokens * value_total];
+        let delta = &mut workspace.delta[..vd];
+        let state_data = state.recurrent.as_mut_slice();
+        for t in 0..tokens {
+            for hv in 0..vh {
+                let s_off = hv * kd * vd;
+                let s = &mut state_data[s_off..s_off + kd * vd];
+                let decay = g[t * vh + hv].exp();
+                for x in s.iter_mut() {
+                    *x *= decay;
+                }
+                let k_row = &key[(t * vh + hv) * kd..(t * vh + hv + 1) * kd];
+                let q_row = &query[(t * vh + hv) * kd..(t * vh + hv + 1) * kd];
+                let v_row = &value[(t * vh + hv) * vd..(t * vh + hv + 1) * vd];
+                let beta_t = beta[t * vh + hv];
+                for dv_i in 0..vd {
+                    let mut mem = 0.0f32;
+                    for dk_i in 0..kd {
+                        mem += s[dk_i * vd + dv_i] * k_row[dk_i];
+                    }
+                    delta[dv_i] = (v_row[dv_i] - mem) * beta_t;
+                }
+                for dk_i in 0..kd {
+                    let kd_val = k_row[dk_i];
+                    let row = &mut s[dk_i * vd..(dk_i + 1) * vd];
+                    for dv_i in 0..vd {
+                        row[dv_i] += kd_val * delta[dv_i];
+                    }
+                }
+                let out_row = &mut core[(t * vh + hv) * vd..(t * vh + hv + 1) * vd];
+                for dv_i in 0..vd {
+                    let mut acc = 0.0f32;
+                    for dk_i in 0..kd {
+                        acc += s[dk_i * vd + dv_i] * q_row[dk_i];
+                    }
+                    out_row[dv_i] = acc;
+                }
+            }
+        }
+    }
+
+    // 5. Gated RMSNorm per value head (sigmoid gate) and output projection.
+    {
+        let core = &workspace.core[..tokens * value_total];
+        let z = &workspace.z[..tokens * value_total];
+        let normed = &mut workspace.normed[..tokens * value_total];
+        let inv_vd = 1.0f32 / vd as f32;
+        let eps = 1e-6f32;
+        for row_i in 0..tokens * vh {
+            let src = &core[row_i * vd..(row_i + 1) * vd];
+            let gate = &z[row_i * vd..(row_i + 1) * vd];
+            let dst = &mut normed[row_i * vd..(row_i + 1) * vd];
+            let mut var = 0.0f32;
+            for &x in src {
+                var += x * x;
+            }
+            let inv = (var * inv_vd + eps).sqrt().recip();
+            for j in 0..vd {
+                dst[j] = src[j] * inv * weights.norm_weight[j] * sigmoid_f32(gate[j]);
+            }
+        }
+    }
+    {
+        let normed = &workspace.normed[..tokens * value_total];
+        for t in 0..tokens {
+            let xt = &normed[t * value_total..(t + 1) * value_total];
+            let ot = &mut out[t * h..(t + 1) * h];
+            for o in 0..h {
+                let w = &weights.out_proj[o * value_total..(o + 1) * value_total];
+                let mut acc = 0.0f32;
+                for i in 0..value_total {
+                    acc += w[i] * xt[i];
+                }
+                ot[o] = acc;
+            }
+        }
+    }
+
+    GdnBlockStages {
+        conv_output: &workspace.conv_out[..tokens * conv_dim],
+        beta: &workspace.beta[..tokens * vh],
+        g: &workspace.g[..tokens * vh],
+        query: &workspace.query[..tokens * vh * kd],
+        key: &workspace.key[..tokens * vh * kd],
+        value: &workspace.value[..tokens * value_total],
+        core_attn_output: &workspace.core[..tokens * value_total],
+        normed_output: &workspace.normed[..tokens * value_total],
+        output: &out[..tokens * h],
+    }
+}

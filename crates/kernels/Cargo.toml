@@ -8,6 +8,9 @@ description = "ARM64 NEON + portable scalar inference kernels for rustllm"
 [dependencies]
 bytemuck = { workspace = true }
 
+[dev-dependencies]
+serde_json = "1"
+
 [features]
 default = []
 # Standalone synthetic-tensor Gated DeltaNet state primitive; off by default
@@ -16,3 +19,11 @@ gdn = []
 # Standalone reference-only FP32 Qwen4 QSA indexer selection primitive; off by
 # default and not wired into the engine, model loader, or CLI.
 qwen4-qsa = []
+
+[[test]]
+name = "gdn_block"
+required-features = ["gdn"]
+
+[[test]]
+name = "gdn_block_zero_alloc"
+required-features = ["gdn"]
