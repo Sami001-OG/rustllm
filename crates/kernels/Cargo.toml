@@ -13,3 +13,6 @@ default = []
 # Standalone synthetic-tensor Gated DeltaNet state primitive; off by default
 # so default production binaries are unchanged until a caller opts in.
 gdn = []
+# Standalone reference-only FP32 Qwen4 QSA indexer selection primitive; off by
+# default and not wired into the engine, model loader, or CLI.
+qwen4-qsa = []
