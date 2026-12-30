@@ -1040,6 +1040,14 @@ instead of 34.0 GiB and took 161 seconds instead of 88. Use the manual
 `large-model.yml` option `memory_benchmark=qwen2.5-7b-4gib` to reproduce
 the [measurement](bench/results/phase14_memory/README.md).
 
+In a [second cold trial on a Xeon 6975P-C](bench/results/phase14_memory/52720748676/README.md),
+`--stream-weights --max-ram 4096` reduced peak memory including file cache
+from 3,969 to 3,636 MiB versus `--no-repack` on the same host. Storage reads
+fell from 34.46 to 14.48 GiB and wall time from 76.84 to 32.72 seconds for
+the same 16 generated tokens. First-token latency increased from 7.63 to
+8.97 seconds. This was one run per mode; llama-bench timed out, so there
+is no paired llama.cpp speed result.
+
 ### Phase 13 — Hosted CPU results (`b65b220`)
 
 On EPYC 9V74 with VNNI, rustllm beat llama.cpp in all 18 prefill pairs across three
