@@ -46,6 +46,8 @@ pub mod split_gguf;
 pub mod qwen4_ple;
 #[cfg(feature = "qwen4")]
 mod qwen4_shapes;
+#[cfg(feature = "qwen4")]
+pub mod qwen4_model;
 pub mod scratch;
 pub mod speculative;
 
@@ -81,6 +83,10 @@ pub use sampler::{
 pub use split_gguf::{SplitGguf, SplitTensorLocation, SplitTensorView};
 #[cfg(feature = "qwen4")]
 pub use qwen4_ple::Qwen4PleTable;
+#[cfg(feature = "qwen4")]
+pub use qwen4_model::{
+    Qwen4AttentionWeights, Qwen4LayerObserver, Qwen4LayerWeights, Qwen4Model, Qwen4Weights,
+};
 #[cfg(feature = "qwen4")]
 pub use budget::{plan_qwen4_memory, Qwen4MemoryInputs, Qwen4MemoryPlan, QWEN4_PAGE_BYTES};
 #[cfg(feature = "qwen4")]

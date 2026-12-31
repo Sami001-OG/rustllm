@@ -23,7 +23,9 @@ This document identifies the exact artifact, the independent reference sources, 
 
 > **Q10 update:** Qwen4 routed/shared MoE block and cache/direct/disabled-cache fixture verification are implemented behind `rustllm-kernels/qwen4-moe` and `rustllm-core/qwen4`; see [`MOE_BLOCK.md`](MOE_BLOCK.md). Engine/model integration remains pending.
 
-> **Q11 update:** hybrid per-layer state, shared reusable workspaces, exact allocation-size prediction, reset/prompt-splitting/session checks, explicit rollback/GPU/speculation rejection, and CPU memory planning are implemented behind `rustllm-core/qwen4`; see [`HYBRID_STATE.md`](HYBRID_STATE.md). Full model wiring/generation remains pending (I01).
+> **Q11 update:** hybrid per-layer state, shared reusable workspaces, exact allocation-size prediction, reset/prompt-splitting/session checks, explicit rollback/GPU/speculation rejection, and CPU memory planning are implemented behind `rustllm-core/qwen4`; see [`HYBRID_STATE.md`](HYBRID_STATE.md).
+
+> **I01 update:** complete tiny Qwen4 FP32 model wiring (both attention types, PLE, hyper-connections, routed/shared MoE, final mixer, lm_head, split prefill and incremental decode) passes the independent composite fixture with zero-allocation forward after warmup; see [`MODEL_TINY.md`](MODEL_TINY.md). CLI generation remains disabled and real Q4_K_M loading is later work.
 
 ## 1. Pinned sources
 

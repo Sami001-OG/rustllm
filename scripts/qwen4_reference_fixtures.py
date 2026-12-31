@@ -1224,12 +1224,366 @@ def build_moe_fixture():
     return out
 
 
+
+# ---------------------------------------------------------------------------
+# Complete tiny hybrid model (I01)
+# ---------------------------------------------------------------------------
+def _model_hc_weights(rng, hc_dim, lowrank, hc, with_block):
+    w = {
+        "hc_norm.weight": _randn(rng, (hc_dim,), 0.10),
+        "input_mix_weight_down.weight": _randn(rng, (lowrank, hc_dim), 0.22),
+        "input_mix_weight_up.weight": _randn(rng, (hc_dim, lowrank), 0.22),
+    }
+    if with_block:
+        w["block_inject_weight.weight"] = _randn(rng, (hc, hc_dim), 0.22)
+    return w
+
+
+def _model_reference_configs(cfg):
+    H = int(cfg["n_embd"])
+    return {
+        "gdn": {
+            "hidden_size": H,
+            "linear_num_key_heads": int(cfg["linear_key_heads"]),
+            "linear_num_value_heads": int(cfg["linear_value_heads"]),
+            "linear_key_head_dim": int(cfg["linear_key_head_dim"]),
+            "linear_value_head_dim": int(cfg["linear_value_head_dim"]),
+            "linear_conv_kernel_dim": int(cfg["linear_conv_kernel"]),
+            "rms_norm_eps": float(cfg["rms_eps"]),
+            "hidden_act": "silu",
+            "output_gate_type": "sigmoid",
+        },
+        "qsa": {
+            "hidden_size": H,
+            "num_attention_heads": int(cfg["head_count"]),
+            "num_key_value_heads": int(cfg["head_count_kv"]),
+            "head_dim": int(cfg["head_dim"]),
+            "partial_rotary_factor": float(cfg["rope_dim"]) / float(cfg["head_dim"]),
+            "rope_theta": float(cfg["rope_theta"]),
+            "rms_norm_eps": float(cfg["rms_eps"]),
+            "indexer_n_heads": int(cfg["indexer_heads"]),
+            "indexer_kv_heads": int(cfg["indexer_kv_heads"]),
+            "indexer_head_dim": int(cfg["indexer_head_dim"]),
+            "indexer_compress_ratio": int(cfg["indexer_compress_ratio"]),
+            "indexer_budget": int(cfg["indexer_top_k"]),
+            "hidden_act": "silu",
+            "output_gate_type": "sigmoid",
+        },
+        "hc": {
+            "hidden_size": H,
+            "hc_count": int(cfg["hc_count"]),
+            "hc_lowrank": int(cfg["hc_lowrank"]),
+            "rms_norm_eps": float(cfg["rms_eps"]),
+        },
+        "ple": {
+            "hidden_size": H,
+            "hc_count": int(cfg["hc_count"]),
+            "ple_embed_dim": int(cfg["ple_embed_dim"]),
+            "ple_conv_kernel_size": int(cfg["ple_conv_kernel"]),
+            "ngram_size": int(cfg["ngram_size"]),
+            "heads_per_ngram": int(cfg["heads_per_ngram"]),
+            "eos_token_id": int(cfg["ple_eos_token_id"]),
+            "rms_norm_eps": float(cfg["rms_eps"]),
+            "layer_multipliers": [int(x) for x in cfg["ple_multipliers"]],
+            "head_vocab_sizes": [int(x) for x in cfg["ple_vocab_sizes"]],
+            "head_offsets": [int(x) for x in cfg["ple_offsets"]],
+        },
+        "moe": {
+            "hidden_size": H,
+            "num_experts": int(cfg["expert_count"]),
+            "num_experts_per_tok": int(cfg["expert_used_count"]),
+            "moe_intermediate_size": int(cfg["expert_ff_exp"]),
+            "shared_expert_intermediate_size": int(cfg["expert_ff_shexp"]),
+            "hidden_act": "silu",
+            "norm_topk_prob": True,
+        },
+    }
+
+
+def _qwen4_model_forward(tokens, weights, table, cfg):
+    """Independent FP32 complete tiny Qwen4 forward (text-only, causal)."""
+    ref = _model_reference_configs(cfg)
+    tokens = np.asarray(tokens, dtype=np.int64)
+    B, T = tokens.shape
+    H = int(cfg["n_embd"])
+    hc = int(cfg["hc_count"])
+    hc_dim = hc * H
+    positions = np.broadcast_to(np.arange(T, dtype=np.int64)[None, :], (B, T))
+    embed = _f32(weights["token_embd.weight"])[tokens]  # [B,T,H]
+    # torch repeat(1, 1, hc_count) repeats the hidden dimension hc times.
+    hyper = np.tile(embed, (1, 1, hc)).astype(np.float32)
+    eos_ctx = np.full((B, int(cfg["ngram_size"]) - 1), int(cfg["ple_eos_token_id"]), dtype=np.int64)
+    traces = []
+    for layer_idx in range(int(cfg["n_layers"])):
+        lw = weights["layers"][layer_idx]
+        tr = {"hyper_in": hyper.copy()}
+        if "ple" in lw:
+            ple = _ple_forward(hyper, tokens, table, lw["ple"], ref["ple"], previous_context=eos_ctx)
+            tr["ple_output"] = ple["output"]
+            tr["ple_ngram_ids"] = ple["ngram_ids"]
+            hyper = (hyper + ple["output"]).astype(np.float32)
+            tr["hyper_after_ple"] = hyper.copy()
+        attn_hc = _gated_residual(hyper, lw["attn_hyper_connection"], ref["hc"], use_combine=True)
+        if cfg["recurrent_layers"][layer_idx]:
+            attn_res = _gdn_forward(attn_hc["mixed_input"], lw["attention"], ref["gdn"])
+            attn_out = attn_res["output"]
+        else:
+            attn_res = _qsa_forward(attn_hc["mixed_input"], lw["attention"], ref["qsa"], positions=positions)
+            attn_out = attn_res["block_output"]
+            tr["selected_indices"] = attn_res["selected_indices"]
+        tr["attn_mixed_input"] = attn_hc["mixed_input"]
+        tr["attn_injection"] = attn_hc["injection_weights"]
+        tr["attn_output"] = attn_out
+        hyper_attn = _join_hc(attn_out, hyper, attn_hc["injection_weights"], ref["hc"])
+        tr["hyper_after_attn"] = hyper_attn
+        mlp_hc = _gated_residual(hyper_attn, lw["mlp_hyper_connection"], ref["hc"], use_combine=True)
+        moe_res, min_gap = _moe_forward(mlp_hc["mixed_input"], lw["mlp"], ref["moe"])
+        tr["mlp_mixed_input"] = mlp_hc["mixed_input"]
+        tr["mlp_injection"] = mlp_hc["injection_weights"]
+        tr["mlp_output"] = moe_res["output"]
+        tr["selected_experts"] = moe_res["selected_experts"]
+        tr["routing_weights"] = moe_res["routing_weights"]
+        tr["min_router_probability_gap"] = min_gap
+        hyper_out = _join_hc(moe_res["output"], hyper_attn, mlp_hc["injection_weights"], ref["hc"])
+        tr["hyper_out"] = hyper_out
+        hyper = hyper_out
+        traces.append(tr)
+    final = _gated_residual(hyper, weights["hyper_connection_mixer"], ref["hc"], use_combine=False)
+    final_hidden = final["mixed_input"]
+    logits = _linear(final_hidden, weights["output.weight"])
+    greedy = np.argmax(logits, axis=-1).astype(np.int64)
+    return {
+        "layer_outputs": np.stack([tr["hyper_out"] for tr in traces], axis=0),
+        "final_hidden": final_hidden,
+        "logits": logits,
+        "greedy_tokens": greedy,
+        "traces": traces,
+    }
+
+
+def _model_summary(result):
+    return {
+        "layer_outputs": result["layer_outputs"],
+        "final_hidden": result["final_hidden"],
+        "logits": result["logits"],
+        "greedy_tokens": result["greedy_tokens"],
+    }
+
+
+def build_model_fixture():
+    seed = 0x1A01
+    rng = np.random.default_rng(seed)
+    H = 8
+    hc = 2
+    lr = 3
+    hc_dim = hc * H
+    V = 32
+    ngram_size, heads_per_ngram = 3, 2
+    ngram_heads = (ngram_size - 1) * heads_per_ngram
+    ple_embed_dim = 8
+    ple_head_dim = ple_embed_dim // ngram_heads
+    ngram_base = 101
+    divisor = 8
+    seed_cfg = 12345
+    sizes, offsets = [], []
+    total = 0
+    for head_idx in range(ngram_heads):
+        size = _find_nth_prime_after(ngram_base - 1, head_idx + 1)
+        sizes.append(size)
+        offsets.append(total)
+        total += size
+    padded = math.ceil(total / divisor) * divisor
+    multipliers = [int(x) for x in _build_layer_multipliers(V, ngram_size, 0, seed_cfg)]
+    eos = 1
+    cfg = {
+        "n_layers": 2,
+        "n_embd": H,
+        "n_ctx_train": 32,
+        "n_vocab": V,
+        "head_count": 2,
+        "head_count_kv": 1,
+        "head_dim": 4,
+        "q_dim": 8,
+        "kv_dim": 4,
+        "rope_dim": 2,
+        "rope_sections": [1, 0, 0, 0],
+        "rope_theta": 1000000.0,
+        "rms_eps": 1e-6,
+        "full_attention_interval": 2,
+        "recurrent_layers": [True, False],
+        "compress_ratios": [0, 2],
+        "indexer_compress_ratio": 2,
+        "expert_count": 4,
+        "expert_used_count": 2,
+        "expert_ff_exp": 4,
+        "expert_ff_shexp": 4,
+        "linear_key_heads": 1,
+        "linear_value_heads": 2,
+        "linear_key_head_dim": 2,
+        "linear_value_head_dim": 2,
+        "linear_conv_kernel": 3,
+        "key_dim": 2,
+        "value_dim": 4,
+        "conv_dim": 8,
+        "ssm_inner_size": 4,
+        "ssm_group_count": 1,
+        "ssm_time_step_rank": 2,
+        "ssm_state_size": 2,
+        "hc_count": hc,
+        "hc_lowrank": lr,
+        "hc_dim": hc_dim,
+        "indexer_heads": 1,
+        "indexer_head_dim": 2,
+        "indexer_top_k": 2,
+        "indexer_kv_heads": 1,
+        "ple_layers": [1],
+        "ngram_size": ngram_size,
+        "heads_per_ngram": heads_per_ngram,
+        "ple_conv_kernel": 4,
+        "ple_eos_token_id": eos,
+        "ple_image_token_id": 2,
+        "ple_head_dim": ple_head_dim,
+        "ple_embed_dim": ple_embed_dim,
+        "ple_offsets": offsets,
+        "ple_vocab_sizes": sizes,
+        "ple_multipliers": multipliers,
+        "ple_padded_rows": padded,
+        "file_type": 15,
+    }
+    table = _randn(rng, (padded, ple_head_dim), 0.35)
+    weights = {
+        "token_embd.weight": _randn(rng, (V, H), 0.40),
+        "output.weight": _randn(rng, (V, H), 0.35),
+        "hyper_connection_mixer": _model_hc_weights(rng, hc_dim, lr, hc, False),
+    }
+    layers = []
+    for layer_idx in range(int(cfg["n_layers"])):
+        lw = {
+            "attn_hyper_connection": _model_hc_weights(rng, hc_dim, lr, hc, True),
+            "mlp_hyper_connection": _model_hc_weights(rng, hc_dim, lr, hc, True),
+        }
+        if cfg["recurrent_layers"][layer_idx]:
+            kh, vh = int(cfg["linear_key_heads"]), int(cfg["linear_value_heads"])
+            kd, vd = int(cfg["linear_key_head_dim"]), int(cfg["linear_value_head_dim"])
+            key_dim, value_dim = kh * kd, vh * vd
+            conv_dim = 2 * key_dim + value_dim
+            lw["attention"] = {
+                "in_proj_qkv.weight": _randn(rng, (conv_dim, H), 0.20),
+                "in_proj_z.weight": _randn(rng, (value_dim, H), 0.20),
+                "in_proj_b.weight": _randn(rng, (vh, H), 0.20),
+                "in_proj_a.weight": _randn(rng, (vh, H), 0.20),
+                "conv1d.weight": _randn(rng, (conv_dim, 1, int(cfg["linear_conv_kernel"])), 0.25),
+                "dt_bias": _randn(rng, (vh,), 0.20),
+                "A_log": np.log(rng.uniform(0.2, 4.0, size=(vh,))).astype(np.float32),
+                "norm.weight": (1.0 + _randn(rng, (vd,), 0.10)).astype(np.float32),
+                "out_proj.weight": _randn(rng, (H, value_dim), 0.20),
+            }
+        else:
+            hq, hkv, hd = int(cfg["head_count"]), int(cfg["head_count_kv"]), int(cfg["head_dim"])
+            idxh, idxd = int(cfg["indexer_heads"]), int(cfg["indexer_head_dim"])
+            lw["attention"] = {
+                "q_proj.weight": _randn(rng, (hq * hd * 2, H), 0.22),
+                "k_proj.weight": _randn(rng, (hkv * hd, H), 0.22),
+                "v_proj.weight": _randn(rng, (hkv * hd, H), 0.22),
+                "o_proj.weight": _randn(rng, (H, hq * hd), 0.22),
+                "q_norm.weight": _randn(rng, (hd,), 0.10),
+                "k_norm.weight": _randn(rng, (hd,), 0.10),
+                "indexer.index_qk_proj.weight": _randn(rng, ((idxh + int(cfg["indexer_kv_heads"])) * idxd, H), 0.25),
+                "indexer.q_layernorm.weight": _randn(rng, (idxd,), 0.10),
+                "indexer.k_layernorm.weight": _randn(rng, (idxd,), 0.10),
+            }
+        E, topk = int(cfg["expert_count"]), int(cfg["expert_used_count"])
+        inter, sinter = int(cfg["expert_ff_exp"]), int(cfg["expert_ff_shexp"])
+        lw["mlp"] = {
+            "gate.weight": _randn(rng, (E, H), 0.35),
+            "experts.gate_up_proj": _randn(rng, (E, 2 * inter, H), 0.25),
+            "experts.down_proj": _randn(rng, (E, H, inter), 0.25),
+            "shared_expert.gate_proj.weight": _randn(rng, (sinter, H), 0.25),
+            "shared_expert.up_proj.weight": _randn(rng, (sinter, H), 0.25),
+            "shared_expert.down_proj.weight": _randn(rng, (H, sinter), 0.25),
+            "shared_expert_gate.weight": _randn(rng, (1, H), 0.25),
+        }
+        if layer_idx in cfg["ple_layers"]:
+            lw["ple"] = {
+                "key_proj.weight": _randn(rng, (hc_dim, ple_embed_dim), 0.25),
+                "value_proj.weight": _randn(rng, (H, ple_embed_dim), 0.25),
+                "norm_key.weight": _randn(rng, (hc_dim,), 0.10),
+                "norm_query.weight": _randn(rng, (hc_dim,), 0.10),
+                "norm_conv.weight": _randn(rng, (hc_dim,), 0.10),
+                "conv1d.weight": _randn(rng, (hc_dim, 1, int(cfg["ple_conv_kernel"])), 0.25),
+            }
+        layers.append(lw)
+    weights["layers"] = layers
+
+    tokens_full = np.array([[4, 5, eos, 7, 8, 9, 3]], dtype=np.int64)
+    prefix_len = 5
+    tokens_prefix = tokens_full[:, :prefix_len]
+    full = _qwen4_model_forward(tokens_full, weights, table, cfg)
+    prefix = _qwen4_model_forward(tokens_prefix, weights, table, cfg)
+    # Causal prefix consistency check.
+    checks = {
+        "prefix_vs_full_layer_outputs_max_abs": _max_abs(
+            prefix["layer_outputs"], full["layer_outputs"][:, :, :prefix_len, :]
+        ),
+        "prefix_vs_full_final_hidden_max_abs": _max_abs(
+            prefix["final_hidden"], full["final_hidden"][:, :prefix_len, :]
+        ),
+        "prefix_vs_full_logits_max_abs": _max_abs(
+            prefix["logits"], full["logits"][:, :prefix_len, :]
+        ),
+        "prefix_greedy_matches_full": bool(
+            np.array_equal(prefix["greedy_tokens"], full["greedy_tokens"][:, :prefix_len])
+        ),
+        "router_min_positive_probability_gap": min(
+            tr["min_router_probability_gap"] for tr in full["traces"]
+        ),
+    }
+    assert checks["prefix_vs_full_layer_outputs_max_abs"] < 1e-4, checks
+    assert checks["prefix_vs_full_final_hidden_max_abs"] < 1e-4, checks
+    assert checks["prefix_vs_full_logits_max_abs"] < 1e-4, checks
+    assert checks["prefix_greedy_matches_full"], checks
+    # QSA selection in the full layer must be causal (no future leakage).
+    for layer_idx, tr in enumerate(full["traces"]):
+        if "selected_indices" in tr:
+            sel = np.asarray(tr["selected_indices"])[0]
+            for t in range(sel.shape[0]):
+                valid = [int(x) for x in sel[t] if x >= 0]
+                assert all(x <= t for x in valid), (layer_idx, t, sel[t])
+    out = _fixture_header(
+        "model", seed, cfg,
+        "Complete tiny Qwen4 hybrid model: 2 layers (linear GDN + full QSA), PLE on layer 1, hyper-connections, routed/shared MoE, final mixer and lm_head; independent FP32 forward.",
+    )
+    out.update({
+        "shapes": {
+            "tokens_full": [1, 7],
+            "layer_outputs": [2, 1, 7, hc_dim],
+            "logits": [1, 7, V],
+            "table": [padded, ple_head_dim],
+        },
+        "table": table,
+        "weights": weights,
+        "inputs": {
+            "tokens_full": tokens_full,
+            "tokens_prefix": tokens_prefix,
+            "prefix_length": prefix_len,
+            "continuation_tokens": tokens_full[:, prefix_len:].T.tolist(),
+        },
+        "expected": {
+            "full": _model_summary(full),
+            "prefix": _model_summary(prefix),
+        },
+        "checks": checks,
+    })
+    return out
+
+
 FIXTURE_BUILDERS = {
     "gdn": build_gdn_fixture,
     "qsa": build_qsa_fixture,
     "gated_residual": build_gated_residual_fixture,
     "ple": build_ple_fixture,
     "moe": build_moe_fixture,
+    "model": build_model_fixture,
 }
 
 

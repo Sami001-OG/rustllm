@@ -5,8 +5,8 @@
 //!   cargo test --locked -p rustllm-kernels --release --features qwen4-hc --test qwen4_hc_block
 
 use rustllm_kernels::qwen4_hc::{
-    qwen4_hc_final_mix, qwen4_hc_join, qwen4_hc_prepare, Qwen4HcConfig, Qwen4HcWeights,
-    Qwen4HcWorkspace,
+    qwen4_hc_final_mix, qwen4_hc_join, qwen4_hc_join_in_place, qwen4_hc_prepare, Qwen4HcConfig,
+    Qwen4HcWeights, Qwen4HcWorkspace,
 };
 use serde_json::Value;
 use std::fs;
@@ -171,6 +171,9 @@ fn qwen4_hyper_connections_match_two_block_fixture_and_final_mixer() {
     let mut hyper1 = vec![0.0f32; tokens * hc_dim];
     qwen4_hc_join(cfg, &hyper0, &attn_block, &inj, &mut hyper1);
     check("hyper_after_attn_join", &hyper1, &flatten(&exp["hyper_after_attn_join"]), atol, cos_min);
+    let mut hyper1_inplace = hyper0.clone();
+    qwen4_hc_join_in_place(cfg, &mut hyper1_inplace, &attn_block, &inj);
+    check("hyper_after_attn_join in place", &hyper1_inplace, &hyper1, 1e-6, 0.999999);
 
     // MLP hyper-connection prepare on the joined residual streams.
     let mut mixed_mlp = vec![0.0f32; tokens * hidden];
@@ -221,4 +224,5 @@ fn qwen4_hyper_connections_match_two_block_fixture_and_final_mixer() {
     // Empty input is a no-op.
     qwen4_hc_prepare(cfg, &attn.view(true), &mut ws, &[], &mut [], Some(&mut []), Some(&mut []));
     qwen4_hc_join(cfg, &[], &[], &[], &mut []);
+    qwen4_hc_join_in_place(cfg, &mut [], &[], &[]);
 }

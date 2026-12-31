@@ -13,7 +13,7 @@ Status: **Q03 complete — deterministic FP32 fixtures generated from the pinned
 
 URLs and hashes are repeated inside every fixture under `source`. The revision matches the Transformers reference pinned in [`manifest.json`](manifest.json). `modeling_qwen4_moe.py` and `configuration_qwen4_moe.py` SHA-256 values were also checked against the downloaded pinned files during Q03.
 
-**Important environment caveat:** the Termux lab has neither PyTorch nor Transformers installed, so the pinned Transformers classes were **not executed** here. The reference implementation is a direct NumPy FP32 transcription of the pinned equations, with independent internal cross-checks (GDN chunk vs recurrent, QSA prefix-limited vs full-sequence, PLE manual hash rows, HC join recomputation, MoE output sum). Before I01, a free hosted run should execute the pinned Transformers code on the same seeds/shapes to confirm the transcription byte-for-byte (within FP32 tolerance). This is recorded as an open risk in the handoff.
+**Important environment caveat:** the Termux lab has neither PyTorch nor Transformers installed, so the pinned Transformers classes were **not executed** here. The reference implementation is a direct NumPy FP32 transcription of the pinned equations, with independent internal cross-checks (GDN chunk vs recurrent, QSA prefix-limited vs full-sequence, PLE manual hash rows, HC join recomputation, MoE output sum). Before I03 (real generation/quantized comparisons), a free hosted run should execute the pinned Transformers code on the same seeds/shapes to confirm the transcription within FP32 tolerance. This is recorded as an open risk in the handoff.
 
 ## Generation and verification
 
@@ -22,7 +22,7 @@ python3 scripts/qwen4_reference_fixtures.py --out docs/qwen4/fixtures
 python3 -m unittest discover -s scripts -p 'test_*.py' -v
 ```
 
-The generator is deterministic: `numpy.random.default_rng(PCG64)` with the stored per-fixture seed. `scripts/test_qwen4_reference_fixtures.py` regenerates every fixture into a temporary directory and requires byte-identical JSON. It also checks provenance, finiteness, shapes and structural invariants. On 2026-12-30: **21 script tests pass** (11 GGUF inspector + 10 fixture/reference tests; includes independent reference checks). Regenerating after any change is required and changes the hashes below.
+The generator is deterministic: `numpy.random.default_rng(PCG64)` with the stored per-fixture seed. `scripts/test_qwen4_reference_fixtures.py` regenerates every fixture into a temporary directory and requires byte-identical JSON. It also checks provenance, finiteness, shapes and structural invariants. On 2026-12-31: **22 script tests pass** (11 GGUF inspector + 11 fixture/reference tests, including the I01 composite model fixture; includes independent reference checks). Regenerating after any change is required and changes the hashes below.
 
 ## Stored fixtures
 
@@ -33,6 +33,7 @@ The generator is deterministic: `numpy.random.default_rng(PCG64)` with the store
 | [`fixtures/gated_residual.json`](fixtures/gated_residual.json) | 19473 (`0x4C11`) | hidden 6; HC streams 4; low-rank 5; two HC joins + final mixer; T=3 | 57,610 | `c83e7805ee2605ae5754aa397c66a7f1b78b8e8c791968305b3fc827315602b9` | both join equations recomputed from expected fields; final mixer has no injection weights; all shapes checked |
 | [`fixtures/ple.json`](fixtures/ple.json) | 2846 (`0xB1E`); config seed 12345 | hidden 6; HC 2; PLE dim 8; n-gram size 3; 2 heads/ngram (4 heads); 4 n-gram heads; prime base 101; table 424×2; kernel 4, dilation 3; EOS 1 | 89,019 | `5617ee8b5ac0058c8c7809c690a16a2bf3e8778c28e9627c8b2ea86b2b7412b6` | manual literal n-gram hash check for all 6 prefix tokens; EOS reset row `[7, EOS, EOS]` gives IDs `[83, 137, 245, 406]`; prefix→continuation max_abs 8.94e-8; context [8,9,10] vs reset [EOS,EOS,10] |
 | [`fixtures/moe.json`](fixtures/moe.json) | 782 (`0x30E`) | hidden 8; 6 experts; top-2 + shared expert; routed inter 6; shared inter 5; silu; top-k renormalized; T=3 | 43,834 | `13d3e0d41622af1321300c9c191be512b90107e9365e6c8d816ff4020e378789` | min positive router-probability gap 0.007996 (tie-free at cutoff); selected experts unique per token; routing weights sum to 1; output = expert + shared-gated output |
+| [`fixtures/model.json`](fixtures/model.json) | 6657 (`0x1A01`) | 2 layers: linear GDN + full QSA/PLE; hidden 8; HC 2 (lowrank 3); 4 experts top-2 + shared; PLE 3-gram 4 heads × dim 2 (424 padded rows); vocab 32; T=7 | 184,789 | `bee32142ddf9edb1a6ccab4c12e035a12ffac05be418478e298061e5fd32150d` | prefix (T=5) vs full causal layer outputs/final hidden/logits max_abs 0.0; greedy tokens match; router min positive gap 0.0013999; QSA selected indices causal |
 
 Every fixture also contains `schema_version`, `source`, `generator` (script, seed, RNG, reference dtype), `tolerance`, `config`, `shapes`, `weights`, `inputs`, `expected` and `checks`.
 
@@ -85,6 +86,14 @@ Every fixture also contains `schema_version`, `source`, `generator` (script, see
 - Input `[1,3,8]`; expected router logits `[3,6]`, softmax probabilities, `selected_experts` `[3,2]`, renormalized `routing_weights` `[3,2]`, `expert_output`, shared MLP `shared_output`, `shared_gate` (sigmoid), `shared_gated_output`, and `output` `[1,3,8]`.
 - Top-k selection is tie-free at the recorded 0.007996 probability gap; ordering matches descending top-k. Do not assume a specific order if a future fixture has a tie.
 
+### `model.json` — complete tiny hybrid model (I01)
+
+- Config: 2 layers, layer 0 linear GDN and layer 1 full QSA + PLE (`ple_layers=[1]`), hidden 8, HC 2 streams (lowrank 3), 4 routed experts top-2 with shared expert, PLE 3-gram with 2 heads/ngram (4 heads × dim 2, padded table 424×2), vocab 32.
+- Weights: `token_embd.weight` `[32,8]`, `output.weight` `[32,8]`, `hyper_connection_mixer`, and per-layer `attn_hyper_connection`, `mlp_hyper_connection`, `attention` (GDN or QSA), `mlp` (MoE) and optional `ple`.
+- Inputs: tokens `[4,5,1,7,8,9,3]`, prefix length 5, continuation tokens `[[9],[3]]`; includes PLE EOS at position 2 and QSA group boundaries/tail.
+- Expected: full and prefix `layer_outputs` `[L,1,T,hc_dim]`, `final_hidden` `[1,T,H]`, `logits` `[1,T,32]`, `greedy_tokens`; full greedy IDs `[16,28,6,16,0,25,7]`.
+- Checks: prefix vs full layer outputs/final hidden/logits max_abs 0.0; greedy prefix/full match; router minimum positive probability gap 0.0013999; all selected QSA positions causal.
+
 ## Task consumption map
 
 | Task | Use these fixture fields / checks |
@@ -94,11 +103,11 @@ Every fixture also contains `schema_version`, `source`, `generator` (script, see
 | Q08 hyper-connections | `gated_residual.json` both HC mixers, injection weights, joins and final mixer. |
 | Q09 PLE | `ple.json` ngram_ids exact, embeddings, gated value/norm, short conv, output; prefix/continuation/reset context and state; no table-sized allocation/scan in implementation. |
 | Q10 MoE | `moe.json` selected IDs exact, routing weights, expert output, shared gate/output, final output. |
-| I01 integration | Combine the tiny component dimensions into a small opt-in hybrid model; assign defined FP32 tolerances per stage and compare to these or newly generated composite fixtures. |
+| I01 integration | `model.json` supplies the tiny complete hybrid model (2 layers: GDN and QSA+PLE, HC, MoE, final mixer/head), full/prefix per-layer outputs, logits and greedy IDs for the opt-in `Qwen4Model` split-prefill/incremental tests (`MODEL_TINY.md`). |
 
 ## Remaining risks
 
-- Upstream Transformers was not executed on a machine with torch; a hosted cross-check is recommended before I01. The fixture source/hashes and equations are pinned so this can be automated without changing expected values unless a real transcription discrepancy is found.
+- Upstream Transformers was not executed on a machine with torch; a hosted cross-check is recommended before I03. The fixture source/hashes and equations are pinned so this can be automated without changing expected values unless a real transcription discrepancy is found.
 - These fixtures are intentionally tiny synthetic dimensions, not the real Q4_K_M checkpoint or its quantized/GGUF layout. Real-model parity is I03; quantized/BF16 tolerances are separate.
 - All group/top-k selections are tie-free by construction; tests must not weaken discrete checks to hide a tie.
-- Qwen4 runtime support is still absent in Rust; Q04–Q11 remain to be implemented.
+- The tiny complete FP32 model wiring exists behind `rustllm-core/qwen4` (I01, see [`MODEL_TINY.md`](MODEL_TINY.md)); real Q4_K_M weight wrapping, CLI generation and hosted verification remain later tasks.

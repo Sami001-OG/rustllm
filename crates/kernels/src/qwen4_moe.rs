@@ -138,6 +138,104 @@ impl Qwen4MoeExpertSource for DenseExpertWeights<'_> {
     }
 }
 
+/// Fused stacked expert weights matching the GGUF/HF `experts.gate_up_proj`
+/// `[E, 2*inter, H]` (gate rows then up rows per expert) and `experts.down_proj`
+/// `[E, H, inter]` memory layout. Only the requested expert slice is touched.
+pub struct StackedExpertWeights<'a> {
+    pub gate_up: &'a [f32],
+    pub down: &'a [f32],
+}
+
+impl<'a> StackedExpertWeights<'a> {
+    pub fn validate(&self, config: Qwen4MoeConfig) -> bool {
+        config.validate();
+        let h = config.hidden_size;
+        let inter = config.moe_intermediate;
+        let e = config.num_experts;
+        self.gate_up.len() == e * 2 * inter * h && self.down.len() == e * h * inter
+    }
+
+    pub fn expert_ffn(
+        &self,
+        expert: usize,
+        x: &[f32],
+        gate_scratch: &mut [f32],
+        up_scratch: &mut [f32],
+        out: &mut [f32],
+    ) -> bool {
+        let h = x.len();
+        let inter = gate_scratch.len().min(up_scratch.len());
+        if inter == 0 || out.len() != h {
+            return false;
+        }
+        let Some(per_gate_up) = inter.checked_mul(h).and_then(|v| v.checked_mul(2)) else {
+            return false;
+        };
+        let Some(per_down) = h.checked_mul(inter) else {
+            return false;
+        };
+        let Some(gu_start) = expert.checked_mul(per_gate_up) else {
+            return false;
+        };
+        let Some(dn_start) = expert.checked_mul(per_down) else {
+            return false;
+        };
+        let Some(gate_w) = self.gate_up.get(gu_start..gu_start + inter * h) else {
+            return false;
+        };
+        let Some(up_w) = self.gate_up.get(gu_start + inter * h..gu_start + per_gate_up) else {
+            return false;
+        };
+        let Some(down_w) = self.down.get(dn_start..dn_start + per_down) else {
+            return false;
+        };
+        for o in 0..inter {
+            let wg = &gate_w[o * h..(o + 1) * h];
+            let wu = &up_w[o * h..(o + 1) * h];
+            let mut g = 0.0f32;
+            let mut u = 0.0f32;
+            for i in 0..h {
+                g += wg[i] * x[i];
+                u += wu[i] * x[i];
+            }
+            gate_scratch[o] = g;
+            up_scratch[o] = u;
+        }
+        for o in 0..inter {
+            let g = gate_scratch[o];
+            let sig = if g >= 0.0 {
+                1.0 / (1.0 + (-g).exp())
+            } else {
+                let e = g.exp();
+                e / (1.0 + e)
+            };
+            gate_scratch[o] = g * sig * up_scratch[o];
+        }
+        for o in 0..h {
+            let wd = &down_w[o * inter..(o + 1) * inter];
+            let mut acc = 0.0f32;
+            for i in 0..inter {
+                acc += wd[i] * gate_scratch[i];
+            }
+            out[o] = acc;
+        }
+        true
+    }
+}
+
+impl Qwen4MoeExpertSource for StackedExpertWeights<'_> {
+    fn expert_ffn(
+        &self,
+        expert: usize,
+        x: &[f32],
+        gate_scratch: &mut [f32],
+        up_scratch: &mut [f32],
+        out: &mut [f32],
+    ) -> bool {
+        StackedExpertWeights::expert_ffn(self, expert, x, gate_scratch, up_scratch, out)
+    }
+}
+
 /// Preallocated scratch for a Qwen4 MoE block; no token-sized allocations in
 /// forward after construction.
 pub struct Qwen4MoeWorkspace {

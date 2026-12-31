@@ -269,6 +269,37 @@ pub fn qwen4_hc_join(
     }
 }
 
+/// In-place variant of [`qwen4_hc_join`] for the hybrid model inner loop:
+/// updates each element from itself and the block/injection terms without a
+/// second hyper-stream buffer. No heap allocation.
+pub fn qwen4_hc_join_in_place(
+    config: Qwen4HcConfig,
+    hyper: &mut [f32],
+    block_out: &[f32],
+    injection: &[f32],
+) {
+    config.validate();
+    let h = config.hidden_size;
+    let hc = config.hc_count;
+    let hc_dim = config.hc_dim();
+    assert_eq!(hyper.len() % hc_dim, 0, "hyper must be [T, hc_dim]");
+    let tokens = hyper.len() / hc_dim;
+    assert_eq!(block_out.len(), tokens * h, "block_out must be [T, hidden]");
+    assert_eq!(injection.len(), tokens * hc, "injection must be [T, hc_count]");
+    for t in 0..tokens {
+        let y = &block_out[t * h..(t + 1) * h];
+        let inj = &injection[t * hc..(t + 1) * hc];
+        let dst = &mut hyper[t * hc_dim..(t + 1) * hc_dim];
+        for stream in 0..hc {
+            let scale = inj[stream];
+            let off = stream * h;
+            for d in 0..h {
+                dst[off + d] += y[d] * scale;
+            }
+        }
+    }
+}
+
 /// Final hyper-connection mixer (`use_combine=False`): runs the exact same
 /// grouped norm/down/up/mix path with no block injection and returns
 /// `[T, hidden_size]` in `out`. Pass weights with `block_inject = None`; if a

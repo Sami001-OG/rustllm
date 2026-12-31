@@ -6,6 +6,7 @@
 
 use rustllm_kernels::qwen4_moe::{
     qwen4_moe_forward, DenseExpertWeights, Qwen4MoeConfig, Qwen4MoeWeights, Qwen4MoeWorkspace,
+    StackedExpertWeights,
 };
 use serde_json::Value;
 use std::fs;
@@ -170,6 +171,20 @@ fn qwen4_moe_matches_q03_fixture_selected_weights_shared_and_final() {
     check("shared_gated_output", stages.shared_gated_output, &flatten_f32(&exp["shared_gated_output"]), atol, cos_min);
     check("output", stages.output, &flatten_f32(&exp["output"]), atol, cos_min);
     let _ = stages;
+
+    // Fused stacked layout [E, 2*inter, H] + [E, H, inter] produces identical
+    // outputs without splitting/copying gate and up weights.
+    let stacked = StackedExpertWeights {
+        gate_up: &gate_up,
+        down: &down_all,
+    };
+    assert!(stacked.validate(cfg));
+    let mut out_stacked = vec![0.0f32; tokens * h];
+    let stages_stacked = qwen4_moe_forward(cfg, &weights, &stacked, &mut ws, &hidden, &mut out_stacked);
+    assert_eq!(stages_stacked.selected_experts, flatten_u32(&exp["selected_experts"]).as_slice());
+    check("stacked output", stages_stacked.output, &flatten_f32(&exp["output"]), atol, cos_min);
+    check("stacked vs dense output", stages_stacked.output, &out, 1e-6, 0.999999);
+    let _ = stages_stacked;
 
     // Empty call is a no-op.
     let stages = qwen4_moe_forward(cfg, &weights, &experts, &mut ws, &[], &mut []);

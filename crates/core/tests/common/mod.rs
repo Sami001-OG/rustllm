@@ -822,3 +822,5 @@ fn rand_f32(state: &mut u64, amp: f32) -> f32 {
 
 #[cfg(feature = "qwen4")]
 pub mod qwen4;
+#[cfg(feature = "qwen4")]
+pub mod qwen4_model;

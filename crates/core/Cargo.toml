@@ -58,3 +58,12 @@ required-features = ["qwen4"]
 name = "qwen4_alloc"
 harness = false
 required-features = ["qwen4"]
+
+[[test]]
+name = "qwen4_model"
+required-features = ["qwen4"]
+
+[[test]]
+name = "qwen4_model_alloc"
+harness = false
+required-features = ["qwen4"]

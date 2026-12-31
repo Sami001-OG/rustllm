@@ -282,6 +282,10 @@ impl PleWorkspace {
         self.max_tokens
     }
 
+    pub fn shape(&self) -> PleShape {
+        self.geometry
+    }
+
     /// Exact heap payload bytes allocated by `PleWorkspace::new(config, max_tokens)`.
     pub fn allocation_bytes(config: &PleConfig, max_tokens: usize) -> usize {
         config.validate();

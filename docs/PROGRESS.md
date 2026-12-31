@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: I01 — wire Q04–Q11 behind one opt-in feature for a tiny complete Qwen4 model (both attention types, PLE, hyper-connections, routed/shared MoE and head), compare per-layer outputs/logits/sampled IDs/split-prefill/incremental decode against independent FP32 fixtures, track first divergent layer, add allocation harness and optional-feature CI; generation stays opt-in/disabled until parity passes.
+NEXT: I02 — hosted feasibility for Qwen4 (check free runner disk/RAM/download/time before fetching the pinned 30.64 GiB Q4_K_M artifact; save runnable job/notebook and mark BLOCKED: infrastructure if insufficient); real Q4_K_M weight wrapping remains a prerequisite for I03. M01–M03 can proceed independently on local/CI; M04/M05 need authorized free hosted cgroup runs; D01 metadata feasibility can start independently.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -319,4 +319,31 @@ Remaining risk or blocker:
 - Exact recurrent/convolution/PLE state rollback is not implemented; speculative decoding stays disabled. GPU execution remains unsupported and rejected.
 - tokenizer_bytes and active_weight_bytes must be supplied from measured/conservative estimates in I01/CLI; no real 30.6 GiB download/run done for Q11. x86_64 size not remeasured locally.
 NEXT: I01 — wire Q04–Q11 behind one opt-in feature for a tiny complete Qwen4 model, add independent composite fixture/layer/logit/sampling/split-prefill checks, allocation harness and optional-feature CI.
+```
+
+```text
+Task / status / date: I01 — tiny complete Qwen4 model wiring / DONE / 2026-12-31
+Base commit and branch: 2f243d2 (Q11 commit) / qwen4-q01-checkpoint
+Files changed: crates/core/src/{qwen4_model,lib}.rs, crates/core/tests/{qwen4_model,qwen4_model_alloc,common/qwen4_model,common/mod}.rs, crates/core/Cargo.toml, crates/kernels/src/{qwen4_hc,qwen4_moe,qwen4_ple}.rs, crates/kernels/tests/{qwen4_hc_block,qwen4_moe_block}.rs, scripts/{qwen4_reference_fixtures,test_qwen4_reference_fixtures}.py, docs/qwen4/fixtures/model.json, docs/qwen4/{MODEL_TINY,FIXTURES,COMPATIBILITY}.md, docs/PROGRESS.md, .github/workflows/ci.yml
+Reference revision, fixture, or benchmark run:
+- Q03 pinned Transformers 312d00aad03056da5ae56c1302b5db594b92e711 and independent NumPy generator; new composite fixture model.json seed 0x1A01 (6657), 184,789 B, sha256 bee32142ddf9edb1a6ccab4c12e035a12ffac05be418478e298061e5fd32150d; 2 layers (linear GDN layer 0, full QSA+PLE layer 1), hidden 8, HC 2/lowrank 3, MoE 4 experts top-2 + shared, PLE 3-gram 4 heads x dim 2 (424 padded rows), vocab 32; tokens [4,5,1,7,8,9,3], prefix 5, continuation [9],[3]; greedy [16,28,6,16,0,25,7]. Existing 5 Q03 fixture hashes unchanged.
+- Generator checks: prefix vs full layer_outputs/final_hidden/logits max_abs 0.0; prefix greedy match; router min positive probability gap 0.0013999; QSA selected indices causal.
+Commands actually run and outcomes (including skips):
+- python3 scripts/qwen4_reference_fixtures.py --out docs/qwen4/fixtures -> model fixture written 184,789 B; 5 prior hashes unchanged.
+- python3 -m unittest discover -s scripts -p 'test_*.py' -q -> 22 tests OK (11 GGUF inspector + 11 fixture tests).
+- cargo test --locked -p rustllm-kernels --release --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe -> EXIT=0; lib 31 passed; all block/zero-alloc/allocation integration tests passed including qwen4_allocations; qwen4_hc_block and qwen4_moe_block updated for in-place join and fused stacked experts.
+- cargo test --locked -p rustllm-core --release --features qwen4 -> EXIT=0; qwen4_model 1 passed (full per-layer/logits vs composite fixture within 1e-4/cos>=0.9999, sequential layer checks identify first divergent layer; greedy sample_token matches 7 IDs; split prefill [2,3]+incremental [1,1] matches full and single-chunk; prefix run matches prefix fixture; reset matches; bad token/logits errors do not mutate state); qwen4_model_alloc harness=false passed with 0 heap allocations after warmup across prefill/split/incremental/reset/sampling; qwen4_alloc/qwen4_state/qwen4_config/qwen4_ple_storage/qwen4_moe_cache all pass.
+- cargo clippy --locked -p rustllm-kernels --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe --all-targets -- -D warnings -> clean.
+- cargo clippy --locked -p rustllm-core --features qwen4 --all-targets -- -D warnings -> clean.
+- cargo test --locked --workspace --release (default features) -> EXIT=0, no FAILED lines; cargo clippy --locked --workspace --all-targets -- -D warnings -> EXIT=0; cargo build --locked --release -p rustllm-cli -> stripped AArch64 761,240 bytes (limit 920,000), unchanged; x86_64 binary size not remeasured locally.
+- CI: added linux-x86_64 optional-feature test+clippy step to .github/workflows/ci.yml (YAML parsed locally; not executed on GitHub Actions in this session).
+- Skips/not run: real Q4_K_M tensor loading, CLI generation, hosted runs, official Transformers/torch execution; weights remain FP32 borrowed views.
+Expected vs observed; first discrepancy if any:
+- Complete tiny model matched independent fixture on first run (no model math discrepancy). Added StackedExpertWeights (fused [E,2*I,H]+[E,H,I] layout) and qwen4_hc_join_in_place; kernel tests verify parity with existing paths.
+- Generator initially asserted every tiny QSA query self-selects; that property does not hold when complete groups exceed the tiny group budget (real Qwen4 budget covers all max-context groups), so composite check was narrowed to causal/no-future-leakage; Q03 qsa fixture unchanged. No Rust math discrepancy. Clippy type_complexity fixed via Qwen4LayerObserver alias.
+Remaining risk or blocker:
+- Real Q4_K_M weights are Q4_K/Q8_0/BF16/F32 mixed quant; I01 uses FP32 views and does not yet wrap/dequantize real tensors for Qwen4 kernels -> prerequisite for I03. CLI generation remains disabled.
+- Free hosted storage/RAM/bandwidth for 30.64 GiB model unverified (I02); official Transformers reference parity not executed locally; rollback/speculation and GPU remain explicitly unsupported/rejected for Qwen4.
+- M01–M05, I02–I05, R01–R03, D01+ remain queued; M04/M05 and I03/I04 need authorized free hosted cgroup/model access.
+NEXT: I02 — check free hosted infrastructure feasibility first (disk/RAM/access/time) before fetching pinned Qwen4 Q4_K_M; save runnable job/notebook and mark BLOCKED: infrastructure if insufficient. M01–M03 local/CI work and D01 metadata feasibility can proceed independently; finish real-weight binding before I03.
 ```

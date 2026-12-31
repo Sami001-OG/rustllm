@@ -14,7 +14,7 @@ import qwen4_reference_fixtures as q
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "docs/qwen4/fixtures"
-NAMES = ("gdn", "qsa", "gated_residual", "ple", "moe")
+NAMES = ("gdn", "qsa", "gated_residual", "ple", "moe", "model")
 
 
 def load(name):
@@ -166,6 +166,33 @@ class ReferenceFixtureTests(unittest.TestCase):
         self.assertEqual(np.asarray(full["query_rope"]).shape, (1, 2, 13, 8))
         self.assertEqual(np.asarray(full["key_rope"]).shape, (1, 1, 13, 8))
         self.assertEqual(np.asarray(full["block_output"]).shape, (1, 13, 8))
+
+
+    def test_qwen4_model_composite_fixture(self):
+        d = load("model")
+        cfg = d["config"]
+        self.assertEqual(cfg["n_layers"], 2)
+        self.assertEqual(cfg["recurrent_layers"], [True, False])
+        self.assertEqual(cfg["ple_layers"], [1])
+        self.assertEqual(cfg["hc_count"] * cfg["n_embd"], cfg["hc_dim"])
+        self.assertEqual(len(cfg["ple_multipliers"]), cfg["ngram_size"])
+        chk = d["checks"]
+        self.assertLess(chk["prefix_vs_full_layer_outputs_max_abs"], 1e-4)
+        self.assertLess(chk["prefix_vs_full_final_hidden_max_abs"], 1e-4)
+        self.assertLess(chk["prefix_vs_full_logits_max_abs"], 1e-4)
+        self.assertTrue(chk["prefix_greedy_matches_full"])
+        self.assertGreater(chk["router_min_positive_probability_gap"], 1e-5)
+        for branch in ("full", "prefix"):
+            exp = d["expected"][branch]
+            T = np.asarray(exp["logits"]).shape[1]
+            self.assertEqual(np.asarray(exp["logits"]).shape, (1, T, cfg["n_vocab"]))
+            self.assertEqual(np.asarray(exp["layer_outputs"]).shape, (2, 1, T, cfg["hc_dim"]))
+            greedy = np.asarray(exp["greedy_tokens"])
+            self.assertTrue(np.array_equal(greedy, np.argmax(np.asarray(exp["logits"]), axis=-1)))
+        tokens = np.asarray(d["inputs"]["tokens_full"])[0].tolist()
+        self.assertIn(cfg["ple_eos_token_id"], tokens)
+        self.assertEqual(d["inputs"]["prefix_length"], 5)
+        self.assertEqual(tokens, d["inputs"]["tokens_prefix"][0] + [x[0] for x in d["inputs"]["continuation_tokens"]])
 
     def test_gated_residual_two_block_joins(self):
         d = load("gated_residual")
