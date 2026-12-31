@@ -622,7 +622,9 @@ jobs:
           set -euo pipefail
           rustc --version | tee logs/rustc-version.txt
           cargo --version | tee logs/cargo-version.txt
-          cargo build --release --locked --bin rustllm --bin rustllm-bench 2>&1 | tee logs/build-rustllm.log
+          # Memory profiles require opt-in sampled token-ID traces (M01).
+          cargo build --release --locked -p rustllm-cli --features bench-trace --bin rustllm 2>&1 | tee logs/build-rustllm.log
+          cargo build --release --locked --bin rustllm-bench 2>&1 | tee -a logs/build-rustllm.log
           test -x target/release/rustllm
           test -x target/release/rustllm-bench
           stat -c%s target/release/rustllm | tee logs/cpu-binary-bytes.txt
@@ -636,6 +638,7 @@ jobs:
             ./target/release/rustllm "$cmd" --help > "logs/help-$cmd.txt" 2>&1
             grep -q -- '--stream-weights' "logs/help-$cmd.txt"
           done
+          grep -q -- '--token-trace' logs/help-run.txt
           ./target/release/rustllm-bench --help > logs/help-rustllm-bench.txt 2>&1
           grep -q -- '--stream-weights' logs/help-rustllm-bench.txt
           grep -q -- '--json' logs/help-rustllm-bench.txt

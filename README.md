@@ -1009,7 +1009,7 @@ The x86_64 release binary measured **954,408 bytes** in these runs (<1,000,000 a
 <960 KiB), local AArch64 Termux release is **758,272 bytes**, and default
 `cargo tree -p rustllm-cli` contains zero GPU crates. All 14 listed runs pass scalar
 logit parity (cosine 0.995–1.000, identical top token), byte-identical eight-token
-greedy text, tokenizer ID equality, and the non-ignored packed/prefill parity tests;
+greedy text, prompt tokenizer ID equality, and the non-ignored packed/prefill parity tests;
 `zero_alloc`, `moe_zero_alloc`, and `speculative_zero_alloc` remain zero-allocation.
 Honest scope: rustllm now beats llama.cpp in both phases on the measured EPYC 9V74,
 AMX Xeon 6975P, and non-AMX Xeon 8370C rows and on EPYC 9V45 1.5B/3B, with 7B EPYC
@@ -1052,9 +1052,13 @@ trial has no llama.cpp result.
 
 A [matched 4 GiB 7B run on AVX2-only EPYC 7763](bench/results/phase14_memory/52741967112/README.md)
 completed all cases without OOM or swap. With `--stream-weights --max-ram 4096`,
-rustllm matched llama.cpp's exact token IDs/text, peaked at **3,635 MiB**
+rustllm produced greedy output bytes identical to llama.cpp's and matched the
+shared prompt tokenizer IDs, peaked at **3,635 MiB**
 including file cache versus 3,969 MiB, read **14.473 GiB** versus 18.051 GiB,
 and finished in **41.164 s** versus 47.774 s (decode 0.5 versus 0.46 tok/s).
+That earlier trial compared text bytes, not independent sampled-ID traces; the
+M01 trace harness below adds separate prompt-ID, sampled-ID, length, EOG and
+byte comparisons for new runs.
 llama.cpp remained faster at prefill/TTFT (5.496 versus ~2.0 tok/s; 3.822
 versus 10.311 s). This is one cold run per mode on a shared host; llama.cpp
 process VmHWM was not captured.
@@ -1062,8 +1066,9 @@ process VmHWM was not captured.
 In the [cold 2 GiB OLMoE-1B-7B trial](bench/results/phase14_olmoe/52740895420/README.md)
 on EPYC 9V74, `--stream-weights --moe-cache-mb 0` and the matched pinned
 llama.cpp helper both ran the same five prompt token IDs and eight greedy
-tokens to completion without OOM or swap. Rustllm produced the same token IDs
-and text as llama.cpp, used **142.9 MiB** process VmHWM, read **3.062 GiB**
+tokens to completion without OOM or swap. Rustllm produced greedy text
+byte-identical to llama.cpp's (that historical run did not capture independent
+sampled-ID traces from both engines), used **142.9 MiB** process VmHWM, read **3.062 GiB**
 from storage versus 6.979 GiB, finished in **7.735 s** versus 18.077 s, and
 decoded **2.4 tok/s** versus 1.728 tok/s. Its prefill/TTFT was slower
 (4.724 s versus 3.767 s). Both cgroups peaked near 1,921 MiB including file
@@ -1127,6 +1132,19 @@ without failing the run by itself; malformed or mismatched helper output
 fails the benchmark. `--llama-bench` remains supported as an optional
 synthetic comparison and is still built for the standard compare job.
 
+Memory profiles build the CLI with the opt-in `bench-trace` feature and pass
+`--token-trace PATH` for each baseline/stream/budget run. The CLI writes the
+actual sampled token IDs (plus prompt IDs, lengths, EOG token/reason) to JSON;
+the harness validates each trace and compares prompt IDs, generated IDs,
+lengths, EOG/stop reason and output bytes separately against both the other
+rustllm run and the matched llama.cpp helper. Different sampled-ID sequences
+that happen to decode to identical bytes are flagged as failures. The traces
+are disabled in the default build, so default stdout and CPU binary size stay
+unchanged. `rustllm plan` is also logged outside the measured cgroup before
+cold eviction, and reports distinguish post-load TTFT from load-inclusive
+first-token latency (the historical single-run measurements above did not yet
+separate or record all of these fields).
+
 ### Phase 13 — Hosted CPU results (`b65b220`)
 
 On EPYC 9V74 with VNNI, rustllm beat llama.cpp in all 18 prefill pairs across three
@@ -1135,8 +1153,8 @@ four-thread Qwen2.5 Q4_K_M runs. Median paired gains were +19.07 and +19.95 tok/
 Decode gains were smaller (+0.65, +0.82 and +0.24 tok/s); all three 95% intervals
 included zero. Peak RSS was higher for rustllm. The x86_64 CLI was **955,928 bytes**.
 
-All three runs matched tokenizer IDs and produced exact auto/scalar logits and identical
-eight-token greedy text on the full prompt. Earlier `9af37fa` runs on AVX2-only EPYC
+All three runs matched prompt tokenizer IDs and produced exact auto/scalar logits and identical
+eight-token greedy text on the full prompt (historical runs did not capture independent sampled-ID traces). Earlier `9af37fa` runs on AVX2-only EPYC
 7763 trailed in both phases. Shared runners and llama-bench's separate synthetic workloads
 limit comparisons. See [raw data, CPU flags and failed checks](bench/results/hosted_qwen_phase13/README.md).
 

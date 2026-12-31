@@ -74,6 +74,8 @@ def make_llama_run_payload(**overrides):
         "prefill_ms": 2.0,
         "first_sample_ms": 0.1,
         "ttft_ms": 2.1,
+        "post_load_ttft_ms": 2.1,
+        "load_inclusive_ttft_ms": 4.1,
         "decode_ms": 3.0,
         "total_ms": 5.1,
         "prefill_tok_s": 2.5,
@@ -358,6 +360,22 @@ class StatsAndParityTest(unittest.TestCase):
         self.assertAlmostEqual(parsed["decode_tok_s"], 5.0)
         self.assertEqual(parsed["generated"], 16)
         self.assertAlmostEqual(parsed["vm_hwm_mib"], 512.5)
+        self.assertAlmostEqual(parsed["load_ms"], 12.3)
+        self.assertAlmostEqual(parsed["post_load_ttft_ms"], 150.5)
+        self.assertAlmostEqual(parsed["load_inclusive_ttft_ms"], 162.8)
+        self.assertEqual(parsed["ttft_source"], "load_ms_plus_post_load_ttft")
+
+    def test_parse_run_stats_explicit_load_inclusive_first_token(self):
+        stderr = (
+            "loaded in 12.3 ms | prompt_tokens=5 | threads=4 backend=Auto kv=F16 ctx=256\n"
+            "prefill 1.0 ms (5.0 tok/s) | TTFT 1.0 ms | decode 7 tok in 7.0 ms "
+            "(1.0 tok/s) | generated 8 | VmHWM n/a\n"
+            "first_token: post_load_ttft 2.5 ms | load_inclusive 99.5 ms\n"
+        )
+        parsed = ml.parse_rustllm_run_stats(stderr)
+        self.assertAlmostEqual(parsed["post_load_ttft_ms"], 2.5)
+        self.assertAlmostEqual(parsed["load_inclusive_ttft_ms"], 99.5)
+        self.assertEqual(parsed["ttft_source"], "explicit_cli_stats")
 
     def test_parse_run_stats_accepts_unavailable_vmhwm(self):
         stderr = (
@@ -371,6 +389,59 @@ class StatsAndParityTest(unittest.TestCase):
     def test_parse_run_stats_fails_closed_when_missing(self):
         with self.assertRaises(ml.MemoryBenchError):
             ml.parse_rustllm_run_stats("loaded in 1 ms | prompt_tokens=21")
+
+    def test_rustllm_token_trace_validation_and_same_bytes_different_ids(self):
+        prompt_ids = [510, 5347, 273, 6181, 310]
+        trace = {
+            "schema": 1,
+            "engine": "rustllm",
+            "prompt_token_ids": prompt_ids,
+            "prompt_tokens": len(prompt_ids),
+            "generated_token_ids": [10, 11, 12],
+            "generated_tokens": 3,
+            "stopped_on_eog": False,
+            "eog_token": None,
+            "stop_reason": "max_tokens",
+        }
+        parsed = ml.validate_rustllm_token_trace(
+            trace, expected_prompt_token_ids=prompt_ids, expected_decode_tokens=3,
+        )
+        self.assertEqual(parsed["generated_token_ids"], [10, 11, 12])
+        eog = {
+            **trace,
+            "generated_token_ids": [10],
+            "generated_tokens": 1,
+            "stopped_on_eog": True,
+            "eog_token": 2,
+            "stop_reason": "eog",
+        }
+        ml.validate_rustllm_token_trace(
+            eog, expected_prompt_token_ids=prompt_ids, expected_decode_tokens=3,
+        )
+        for patch in (
+            {"prompt_token_ids": [1, 2]},
+            {"generated_tokens": 4},
+            {"stop_reason": "eog"},
+            {"stopped_on_eog": True, "stop_reason": "eog"},
+        ):
+            with self.assertRaises(ml.MemoryBenchError):
+                ml.validate_rustllm_token_trace(
+                    {**trace, **patch},
+                    expected_prompt_token_ids=prompt_ids,
+                    expected_decode_tokens=3,
+                )
+        # Two different ID sequences can decode to identical output bytes.
+        other = {**trace, "generated_token_ids": [10, 13, 12]}
+        bytes_parity = ml.compare_llama_run_text(b"Paris.", "Paris.\n")
+        trace_parity = ml.compare_trace_fields(trace, other)
+        self.assertTrue(bytes_parity["exact_match"])
+        self.assertFalse(trace_parity["exact_match"])
+        self.assertFalse(trace_parity["generated_token_ids_match"])
+        self.assertTrue(trace_parity["generated_lengths_match"])
+        self.assertTrue(trace_parity["prompt_token_ids_match"])
+        self.assertEqual(trace_parity["eog_match"], True)
+        same = ml.compare_trace_fields(trace, trace)
+        self.assertTrue(same["exact_match"])
 
     def test_compare_logits_and_text(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -411,6 +482,11 @@ class StatsAndParityTest(unittest.TestCase):
         self.assertEqual([x for x in base if x != "--no-repack"], [x for x in stream if x != "--stream-weights"])
         self.assertIn("--stats", base)
         self.assertIn("--temp", base)
+        traced = ml.build_run_cmd(
+            rustllm, model, prompt, 16, 4, 2048, stream=False,
+            token_trace=Path("/out/base.trace.json"),
+        )
+        self.assertEqual(traced[traced.index("--token-trace") + 1], "/out/base.trace.json")
 
         budget = ml.build_run_cmd(
             rustllm, model, prompt, 16, 4, 2048, stream=True, max_ram_mb=4096,
@@ -1383,6 +1459,19 @@ class LlamaRunFlowTest(unittest.TestCase):
                 ):
                     result["stdout"] = self.BASELINE_TEXT
                     result["stderr"] = run_stderr
+                    if "--token-trace" in cmd:
+                        trace_path = Path(cmd[cmd.index("--token-trace") + 1])
+                        trace_path.write_text(json.dumps({
+                            "schema": 1,
+                            "engine": "rustllm",
+                            "prompt_token_ids": list(self.PROMPT_IDS),
+                            "prompt_tokens": len(self.PROMPT_IDS),
+                            "generated_token_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+                            "generated_tokens": 8,
+                            "stopped_on_eog": False,
+                            "eog_token": None,
+                            "stop_reason": "max_tokens",
+                        }) + "\n", encoding="utf-8")
                     if name == "baseline-run-no-repack" and scenario == "baseline_aux_fail":
                         result["stderr"] = run_stderr.replace(
                             "capacity 0 experts (0.0 MiB)",
@@ -1441,7 +1530,7 @@ class LlamaRunFlowTest(unittest.TestCase):
                     out_path = Path(cmd[cmd.index("-o") + 1])
                     out_path.write_bytes(struct.pack("<4f", 0.1, 2.0, -1.0, 0.5))
                 elif name == "llama-run-cpu":
-                    if scenario in ("success", "baseline_aux_fail"):
+                    if scenario in ("success", "baseline_aux_fail", "same_bytes_different_ids"):
                         payload = make_llama_run_payload(
                             model=str(model.resolve()),
                             model_file_bytes=model.stat().st_size,
@@ -1449,7 +1538,11 @@ class LlamaRunFlowTest(unittest.TestCase):
                             n_gen=8,
                             threads=4,
                             ctx=256,
-                            generated_token_ids=[1, 2, 3, 4, 5, 6, 7, 8],
+                            generated_token_ids=(
+                                [1, 2, 3, 4, 5, 6, 7, 9]
+                                if scenario == "same_bytes_different_ids"
+                                else [1, 2, 3, 4, 5, 6, 7, 8]
+                            ),
                             generated_bytes=b"Paris.",
                         )
                         result["stdout"] = json.dumps(payload) + "\n"
@@ -1559,12 +1652,28 @@ class LlamaRunFlowTest(unittest.TestCase):
         budget_call = next(
             cmd for name, cmd in calls if name == "stream-weights-max-ram-2048-run"
         )
+        trace_path = Path(budget_call[budget_call.index("--token-trace") + 1])
+        self.assertTrue(str(trace_path).endswith("stream-weights-max-ram-2048-run.trace.json"))
         expected_budget = ml.build_run_cmd(
             Path(summary["manifest"]["tools"]["rustllm"]), model.resolve(),
             Path(summary["manifest"]["prompts"]["prompt"]),
             8, 4, 256, stream=True, max_ram_mb=2048, moe_cache_mb=0,
+            token_trace=trace_path,
         )
         self.assertEqual(budget_call, expected_budget)
+        self.assertEqual(budget_case["token_trace"]["generated_token_ids"], [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertTrue(summary["parity"]["token_trace"]["baseline_vs_stream"]["exact_match"])
+        self.assertTrue(summary["parity"]["token_trace"]["baseline_vs_budget"]["exact_match"])
+        self.assertTrue(summary["parity"]["llama_run_trace"]["exact_match"])
+        plan_logs = summary["manifest"]["plan_logs"]
+        self.assertEqual(
+            [entry["path"] for entry in plan_logs],
+            ["plan-baseline.txt", "plan-stream-max-ram.txt"],
+        )
+        self.assertTrue(all(entry["measured_cgroup"] is False for entry in plan_logs))
+        self.assertTrue(all(entry["before_cold_eviction"] is True for entry in plan_logs))
+        self.assertIn("plan-baseline.txt", report)
+        self.assertIn("plan-stream-max-ram.txt", report)
         self.assertIn("--stream-weights", budget_call)
         self.assertEqual(budget_call[budget_call.index("--max-ram") + 1], "2048")
         self.assertEqual(budget_call[budget_call.index("--moe-cache-mb") + 1], "0")
@@ -1640,6 +1749,19 @@ class LlamaRunFlowTest(unittest.TestCase):
         self.assertFalse(case["text_parity"]["exact_match"])
         self.assertTrue(any("llama-run-cpu" in e for e in summary["errors"]))
 
+    def test_llama_run_same_bytes_different_ids_is_flagged(self):
+        rc, summary, _calls, _llama_run, _model, report, _exists = self._run_scenario(
+            "same_bytes_different_ids",
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(summary["status"], "failed")
+        self.assertTrue(summary["parity"]["llama_run"]["exact_match"])
+        self.assertFalse(summary["parity"]["llama_run_trace"]["exact_match"])
+        self.assertFalse(summary["parity"]["llama_run_trace"]["generated_token_ids_match"])
+        self.assertTrue(summary["llama_run"]["token_trace_parity"]["generated_lengths_match"])
+        self.assertTrue(any("token trace mismatch" in e for e in summary["errors"]))
+        self.assertIn("Token trace vs rustllm", report)
+
     def test_llama_run_parity_survives_auxiliary_baseline_validation_failure(self):
         rc, summary, calls, llama_run, model, report, case_file_exists = self._run_scenario(
             "baseline_aux_fail",
@@ -1709,20 +1831,26 @@ class LlamaRunFlowTest(unittest.TestCase):
         self.assertEqual(budget_case["run_stats"]["moe_cache_bytes_mib"], 0.0)
 
         by_name = dict(calls)
+        base_cmd = by_name["baseline-run-no-repack"]
+        stream_cmd = by_name["stream-weights-run"]
+        budget_cmd = by_name["stream-weights-max-ram-1024-run"]
         expected_base = ml.build_run_cmd(
             Path(summary["manifest"]["tools"]["rustllm"]), model.resolve(),
             Path(summary["manifest"]["prompts"]["prompt"]),
             8, 4, 256, stream=False, moe_cache_mb=0,
+            token_trace=Path(base_cmd[base_cmd.index("--token-trace") + 1]),
         )
         expected_stream = ml.build_run_cmd(
             Path(summary["manifest"]["tools"]["rustllm"]), model.resolve(),
             Path(summary["manifest"]["prompts"]["prompt"]),
             8, 4, 256, stream=True, moe_cache_mb=0,
+            token_trace=Path(stream_cmd[stream_cmd.index("--token-trace") + 1]),
         )
         expected_budget = ml.build_run_cmd(
             Path(summary["manifest"]["tools"]["rustllm"]), model.resolve(),
             Path(summary["manifest"]["prompts"]["prompt"]),
             8, 4, 256, stream=True, max_ram_mb=1024, moe_cache_mb=0,
+            token_trace=Path(budget_cmd[budget_cmd.index("--token-trace") + 1]),
         )
         self.assertEqual(by_name["baseline-run-no-repack"], expected_base)
         self.assertEqual(by_name["stream-weights-run"], expected_stream)

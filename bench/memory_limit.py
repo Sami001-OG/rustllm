@@ -391,10 +391,32 @@ def parse_rustllm_run_stats(stderr: str) -> dict:
         r"prompt_tokens=(\d+)\s*\|\s*threads=(\d+)\s+backend=(\S+)\s+kv=(\S+)\s+ctx=(\d+)",
         text,
     )
+    loaded_ms_match = re.search(r"loaded in\s+([0-9.]+)\s+ms", text)
+    first_token_match = re.search(
+        r"first_token:\s+post_load_ttft\s+([0-9.]+)\s+ms\s*\|\s*"
+        r"load_inclusive\s+([0-9.]+)\s+ms",
+        text,
+    )
+    post_load_ttft_ms = float(match.group(3))
+    load_ms = float(loaded_ms_match.group(1)) if loaded_ms_match else None
+    if first_token_match:
+        post_load_ttft_ms = float(first_token_match.group(1))
+        load_inclusive_ttft_ms = float(first_token_match.group(2))
+        ttft_source = "explicit_cli_stats"
+    elif load_ms is not None:
+        load_inclusive_ttft_ms = load_ms + post_load_ttft_ms
+        ttft_source = "load_ms_plus_post_load_ttft"
+    else:
+        load_inclusive_ttft_ms = None
+        ttft_source = "unavailable"
     stats = {
         "prefill_ms": float(match.group(1)),
         "prefill_tok_s": float(match.group(2)),
-        "ttft_ms": float(match.group(3)),
+        "ttft_ms": post_load_ttft_ms,
+        "post_load_ttft_ms": post_load_ttft_ms,
+        "load_inclusive_ttft_ms": load_inclusive_ttft_ms,
+        "ttft_source": ttft_source,
+        "load_ms": load_ms,
         "decode_tokens": int(match.group(4)),
         "decode_ms": float(match.group(5)),
         "decode_tok_s": float(match.group(6)),
@@ -982,7 +1004,7 @@ def verify_kernel_enforcement(manager: CgroupManager, probe_dir: Path) -> dict:
 def build_run_cmd(
     rustllm: Path, model: Path, prompt_file: Path, decode_tokens: int,
     threads: int, ctx_size: int, *, stream: bool, max_ram_mb: int | None = None,
-    moe_cache_mb: int | None = None,
+    moe_cache_mb: int | None = None, token_trace: Path | None = None,
 ) -> list[str]:
     cmd = [
         str(rustllm), "run", "-m", str(model), "--prompt-file", str(prompt_file),
@@ -993,6 +1015,8 @@ def build_run_cmd(
         cmd.extend(["--max-ram", str(max_ram_mb)])
     if moe_cache_mb is not None:
         cmd.extend(["--moe-cache-mb", str(moe_cache_mb)])
+    if token_trace is not None:
+        cmd.extend(["--token-trace", str(token_trace)])
     cmd.append("--stream-weights" if stream else "--no-repack")
     return cmd
 
@@ -1229,6 +1253,7 @@ def validate_llama_run_json(
 
     for name in (
         "load_ms", "context_init_ms", "prefill_ms", "first_sample_ms", "ttft_ms",
+        "post_load_ttft_ms", "load_inclusive_ttft_ms",
         "decode_ms", "total_ms", "prefill_tok_s", "decode_tok_s", "decode_ms_per_tok",
     ):
         value = parsed.get(name)
@@ -1253,6 +1278,8 @@ def validate_llama_run_json(
         "prefill_ms": parsed["prefill_ms"],
         "prefill_tok_s": parsed["prefill_tok_s"],
         "ttft_ms": parsed["ttft_ms"],
+        "post_load_ttft_ms": parsed["post_load_ttft_ms"],
+        "load_inclusive_ttft_ms": parsed["load_inclusive_ttft_ms"],
         "decode_ms": parsed["decode_ms"],
         "decode_tok_s": parsed["decode_tok_s"],
         "load_ms": parsed["load_ms"],
@@ -1292,6 +1319,199 @@ def compare_llama_run_text(generated_bytes: bytes, rustllm_stdout: str) -> dict:
         "llama_preview": preview(generated_bytes),
         "rustllm_preview": preview(cli_bytes),
     }
+
+
+def load_rustllm_token_trace(path: Path) -> dict:
+    """Read the opt-in CLI sampled-token trace JSON (not re-tokenized text)."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise MemoryBenchError(f"cannot read rustllm token trace {path}: {exc}") from exc
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise MemoryBenchError(f"rustllm token trace {path} is not valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise MemoryBenchError(f"rustllm token trace {path} must be a JSON object")
+    return parsed
+
+
+def validate_rustllm_token_trace(
+    parsed: dict, *, expected_prompt_token_ids: list[int], expected_decode_tokens: int,
+) -> dict:
+    """Validate actual sampled rustllm IDs, prompt IDs, lengths and EOG fields."""
+    if not isinstance(parsed, dict):
+        raise MemoryBenchError("rustllm token trace must be an object")
+    mismatches: list[str] = []
+
+    def mismatch(name: str, actual, expected) -> None:
+        mismatches.append(f"{name}={actual!r} (expected {expected!r})")
+
+    if parsed.get("schema") != 1 or not _is_int(parsed.get("schema")):
+        mismatch("schema", parsed.get("schema"), 1)
+    if parsed.get("engine") != "rustllm":
+        mismatch("engine", parsed.get("engine"), "rustllm")
+    prompt_ids = parsed.get("prompt_token_ids")
+    if (
+        not isinstance(prompt_ids, list)
+        or not all(_is_int(token_id) and token_id >= 0 for token_id in prompt_ids)
+        or prompt_ids != list(expected_prompt_token_ids)
+    ):
+        mismatch("prompt_token_ids", prompt_ids, list(expected_prompt_token_ids))
+    prompt_tokens = parsed.get("prompt_tokens")
+    if not _is_int(prompt_tokens) or (
+        isinstance(prompt_ids, list) and prompt_tokens != len(prompt_ids)
+    ) or prompt_tokens != len(expected_prompt_token_ids):
+        mismatch("prompt_tokens", prompt_tokens, len(expected_prompt_token_ids))
+
+    generated_ids = parsed.get("generated_token_ids")
+    if not isinstance(generated_ids, list) or not all(
+        _is_int(token_id) and token_id >= 0 for token_id in generated_ids
+    ):
+        mismatches.append("generated_token_ids is not a list of non-negative token IDs")
+        generated_ids = None
+    generated_tokens = parsed.get("generated_tokens")
+    if not _is_int(generated_tokens) or generated_tokens < 0:
+        mismatch("generated_tokens", generated_tokens, "non-negative int")
+    elif generated_ids is not None and generated_tokens != len(generated_ids):
+        mismatch("generated_tokens", generated_tokens, len(generated_ids))
+    elif generated_tokens > expected_decode_tokens:
+        mismatch("generated_tokens", generated_tokens, f"<= {expected_decode_tokens}")
+
+    stopped = parsed.get("stopped_on_eog")
+    stop_reason = parsed.get("stop_reason")
+    eog_token = parsed.get("eog_token")
+    valid_reasons = ("eog", "max_tokens", "stop_sequence", "context_limit")
+    if stop_reason not in valid_reasons:
+        mismatch("stop_reason", stop_reason, valid_reasons)
+    if not isinstance(stopped, bool):
+        mismatch("stopped_on_eog", stopped, "bool")
+    elif stopped:
+        if not _is_int(eog_token) or eog_token < 0:
+            mismatch("eog_token", eog_token, "non-negative int when stopped_on_eog")
+        elif generated_ids is not None and eog_token in generated_ids:
+            mismatches.append("eog_token appears in generated_token_ids")
+        if stop_reason != "eog":
+            mismatch("stop_reason", stop_reason, "eog")
+        if _is_int(generated_tokens) and generated_tokens >= expected_decode_tokens:
+            mismatches.append(
+                f"generated_tokens={generated_tokens} "
+                f"(expected < {expected_decode_tokens} when stopped_on_eog)"
+            )
+    else:
+        if eog_token is not None:
+            mismatch("eog_token", eog_token, None)
+        if stop_reason == "eog":
+            mismatch("stop_reason", stop_reason, "non-eog when stopped_on_eog is false")
+        if stop_reason == "max_tokens" and _is_int(generated_tokens):
+            if generated_tokens != expected_decode_tokens:
+                mismatch("generated_tokens", generated_tokens, expected_decode_tokens)
+        elif _is_int(generated_tokens) and generated_tokens > expected_decode_tokens:
+            mismatch("generated_tokens", generated_tokens, f"<= {expected_decode_tokens}")
+
+    if mismatches:
+        raise MemoryBenchError("rustllm token trace mismatch: " + ", ".join(mismatches))
+    return {
+        "schema": 1,
+        "engine": "rustllm",
+        "prompt_token_ids": list(prompt_ids),
+        "prompt_tokens": prompt_tokens,
+        "generated_token_ids": list(generated_ids),
+        "generated_tokens": generated_tokens,
+        "stopped_on_eog": stopped,
+        "eog_token": eog_token,
+        "stop_reason": stop_reason,
+    }
+
+
+def compare_trace_fields(a: dict | None, b: dict | None) -> dict:
+    """Compare prompt IDs, generated IDs, lengths, EOG and stop reason separately."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return {
+            "available": False,
+            "prompt_token_ids_match": False,
+            "prompt_lengths_match": False,
+            "generated_token_ids_match": False,
+            "generated_lengths_match": False,
+            "eog_match": False,
+            "stop_reason_match": False,
+            "exact_ids_match": False,
+            "exact_match": False,
+        }
+    pa, pb = a.get("prompt_token_ids"), b.get("prompt_token_ids")
+    ga, gb = a.get("generated_token_ids"), b.get("generated_token_ids")
+    pa_ok = isinstance(pa, list)
+    pb_ok = isinstance(pb, list)
+    ga_ok = isinstance(ga, list)
+    gb_ok = isinstance(gb, list)
+    prompt_ids_match = pa_ok and pb_ok and pa == pb
+    prompt_lengths_match = pa_ok and pb_ok and len(pa) == len(pb)
+    generated_ids_match = ga_ok and gb_ok and ga == gb
+    generated_lengths_match = ga_ok and gb_ok and len(ga) == len(gb)
+    eog_match = (
+        a.get("stopped_on_eog") is b.get("stopped_on_eog")
+        and a.get("eog_token") == b.get("eog_token")
+    )
+    stop_reason_match = a.get("stop_reason") == b.get("stop_reason")
+    exact_ids_match = (
+        prompt_ids_match and prompt_lengths_match
+        and generated_ids_match and generated_lengths_match
+    )
+    return {
+        "available": True,
+        "prompt_token_ids_match": prompt_ids_match,
+        "prompt_lengths_match": prompt_lengths_match,
+        "generated_token_ids_match": generated_ids_match,
+        "generated_lengths_match": generated_lengths_match,
+        "eog_match": eog_match,
+        "stop_reason_match": stop_reason_match,
+        "exact_ids_match": exact_ids_match,
+        "exact_match": exact_ids_match and eog_match and stop_reason_match,
+    }
+
+
+def capture_plan_logs(
+    rustllm: Path, model: Path, out: Path, *, budget_max_ram_mb: int,
+    include_budget_run: bool, moe_cache_mb: int | None,
+) -> list[dict]:
+    """Run `rustllm plan` outside the measured cgroup, before cold eviction."""
+    jobs = [("plan-baseline.txt", ["plan", "-m", str(model), "--no-repack"])]
+    if include_budget_run:
+        jobs.append((
+            "plan-stream-max-ram.txt",
+            [
+                "plan", "-m", str(model), "--stream-weights",
+                "--max-ram", str(budget_max_ram_mb),
+            ],
+        ))
+    logs = []
+    for filename, tail_args in jobs:
+        cmd = [str(rustllm), *tail_args]
+        if moe_cache_mb is not None:
+            cmd.extend(["--moe-cache-mb", str(moe_cache_mb)])
+        try:
+            cp = subprocess.run(
+                cmd, cwd=str(ROOT), text=True, capture_output=True, timeout=120,
+            )
+            stdout, stderr, rc = cp.stdout or "", cp.stderr or "", cp.returncode
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise MemoryBenchError(f"failed to log rustllm plan ({cmd}): {exc}") from exc
+        path = out / filename
+        path.write_text(
+            f"$ {' '.join(cmd)}\n[exit {rc}]\n--- stdout ---\n{stdout}"
+            f"--- stderr ---\n{stderr}",
+            encoding="utf-8",
+        )
+        logs.append({
+            "path": filename,
+            "command": cmd,
+            "exit_status": rc,
+            "stdout_bytes": len(stdout.encode("utf-8")),
+            "stderr_bytes": len(stderr.encode("utf-8")),
+            "measured_cgroup": False,
+            "before_cold_eviction": True,
+        })
+    return logs
 
 
 def parse_llama_bench(stdout: str) -> dict:
@@ -1353,15 +1573,29 @@ def compare_run_text_parity(
 
 def validate_run_stats(
     stats: dict, *, expected_prompt_tokens: int, decode_tokens: int, threads: int,
-    require_zero_moe_cache: bool = False,
+    require_zero_moe_cache: bool = False, token_trace: dict | None = None,
 ) -> None:
+    expected_generated = decode_tokens
+    expected_decode_measured = max(0, decode_tokens - 1)
+    if token_trace is not None and token_trace.get("stopped_on_eog") is True:
+        expected_generated = len(token_trace.get("generated_token_ids", []))
+        expected_decode_measured = max(0, expected_generated - 1)
     checks = [
         ("prompt_tokens", stats.get("prompt_tokens"), expected_prompt_tokens),
         ("threads", stats.get("threads"), threads),
-        ("generated", stats.get("generated"), decode_tokens),
-        ("decode_tokens", stats.get("decode_tokens"), max(0, decode_tokens - 1)),
+        ("generated", stats.get("generated"), expected_generated),
+        ("decode_tokens", stats.get("decode_tokens"), expected_decode_measured),
     ]
-    mismatches = [
+    if token_trace is not None and stats.get("generated") != len(
+        token_trace.get("generated_token_ids", [])
+    ):
+        mismatches_extra = [
+            f"generated={stats.get('generated')!r} (trace generated_token_ids="
+            f"{len(token_trace.get('generated_token_ids', []))})"
+        ]
+    else:
+        mismatches_extra = []
+    mismatches = mismatches_extra + [
         f"{name}={actual!r} (expected {expected!r})"
         for name, actual, expected in checks if actual != expected
     ]
@@ -1465,12 +1699,22 @@ def write_report(out: Path, summary: dict) -> None:
         f"over={kernel.get('oom_probe', {}).get('peak_over_configured_max_bytes')} B, "
         f"bounded_guard={kernel.get('oom_probe', {}).get('bounded_touch_guard_bytes')} B), "
         f"swap={kernel.get('oom_probe', {}).get('swap_current_bytes')} bytes",
+    ]
+    plan_logs = manifest.get("plan_logs") or []
+    if plan_logs:
+        lines.append(
+            "- `rustllm plan` logs (run outside the measured cgroup, before cold eviction): "
+            + ", ".join(
+                f"`{entry.get('path')}` (exit {entry.get('exit_status')})" for entry in plan_logs
+            )
+        )
+    lines.extend([
         "",
         "## Runs",
         "",
-        "| Run | Exit | OOM | VmHWM MiB | Peak MiB | Cap MiB | Peak<=cap | Over cap B | Swap B | Read MiB | Read GiB | Read device | Read source | Wall s | Prefill tok/s | TTFT ms | Decode tok/s | Generated |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|",
-    ]
+        "| Run | Exit | OOM | VmHWM MiB | Peak MiB | Cap MiB | Peak<=cap | Over cap B | Swap B | Read MiB | Read GiB | Read device | Read source | Wall s | Prefill tok/s | Post-load TTFT ms | Load-incl first token ms | Decode tok/s | Generated |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---:|",
+    ])
     cap_mib = limit_bytes / (1024.0 * 1024.0)
     for case in summary.get("cases", []):
         stats = case.get("run_stats") or case.get("llama_stats") or {}
@@ -1481,6 +1725,8 @@ def write_report(out: Path, summary: dict) -> None:
             bench_peak = bench_parsed.get("peak_rss_mb")
             if bench_peak is not None:
                 vm_hwm_text = f"{bench_peak} (bench peak_rss_mb surrogate)"
+        post_ttft = stats.get("post_load_ttft_ms", stats.get("ttft_ms", "n/a"))
+        load_inclusive_ttft = stats.get("load_inclusive_ttft_ms", "n/a")
         lines.append(
             f"| {case.get('name')} | {case.get('exit_status')} | {case.get('oom_killed')} "
             f"| {vm_hwm_text} | {case.get('peak_memory_mib')} | {cap_mib:.1f} "
@@ -1488,7 +1734,8 @@ def write_report(out: Path, summary: dict) -> None:
             f"| {case.get('swap_current_bytes')} | {case.get('storage_read_mib')} "
             f"| {case.get('storage_read_gib')} | {case.get('storage_read_device')} "
             f"| {case.get('storage_read_source')} | {case.get('duration_s')} "
-            f"| {stats.get('prefill_tok_s', 'n/a')} | {stats.get('ttft_ms', 'n/a')} "
+            f"| {stats.get('prefill_tok_s', 'n/a')} | {post_ttft} "
+            f"| {load_inclusive_ttft} "
             f"| {stats.get('decode_tok_s', 'n/a')} | {stats.get('generated', 'n/a')} |"
         )
     parity = summary.get("parity", {})
@@ -1513,6 +1760,18 @@ def write_report(out: Path, summary: dict) -> None:
             "- Greedy text exact match (baseline vs --stream-weights --max-ram): "
             "omitted for this profile (redundant MoE gate run)"
         )
+    token_trace = parity.get("token_trace") or {}
+    for label, key in (("stream", "baseline_vs_stream"), ("budget", "baseline_vs_budget")):
+        trace_cmp = token_trace.get(key)
+        if trace_cmp is not None:
+            parity_lines.append(
+                f"- Token trace (baseline vs {label}): prompt IDs **{trace_cmp.get('prompt_token_ids_match')}**, "
+                f"prompt lengths **{trace_cmp.get('prompt_lengths_match')}**, "
+                f"generated IDs **{trace_cmp.get('generated_token_ids_match')}**, "
+                f"generated lengths **{trace_cmp.get('generated_lengths_match')}**, "
+                f"EOG **{trace_cmp.get('eog_match')}**, "
+                f"stop reason **{trace_cmp.get('stop_reason_match')}**"
+            )
     parity_lines.extend([
         f"- Logits: cosine **{logits_parity.get('cosine')}**, max_abs "
         f"**{logits_parity.get('max_abs')}**, top token "
@@ -1590,7 +1849,9 @@ def write_report(out: Path, summary: dict) -> None:
         if llama_stats:
             lines.append(
                 f"- Throughput: prefill {llama_stats.get('prefill_tok_s')} tok/s, "
-                f"TTFT {llama_stats.get('ttft_ms')} ms, decode {llama_stats.get('decode_tok_s')} tok/s; "
+                f"post-load TTFT {llama_stats.get('post_load_ttft_ms', llama_stats.get('ttft_ms'))} ms, "
+                f"load-inclusive first token {llama_stats.get('load_inclusive_ttft_ms')} ms, "
+                f"decode {llama_stats.get('decode_tok_s')} tok/s; "
                 f"generated {llama_stats.get('generated')}/{llama_stats.get('n_gen_requested')} tokens "
                 f"(decode_tokens_measured={llama_stats.get('decode_tokens')}, "
                 f"decode_calls={llama_stats.get('decode_calls')}, "
@@ -1608,6 +1869,16 @@ def write_report(out: Path, summary: dict) -> None:
                 f"{llama_parity.get('rustllm_bytes_len')} B after "
                 f"single-trailing-newline strip={llama_parity.get('rustllm_trailing_newline_stripped')}; "
                 f"rustllm raw {llama_parity.get('rustllm_raw_bytes_len')} B)"
+            )
+        llama_trace = llama_run.get("token_trace_parity") or {}
+        if llama_trace:
+            lines.append(
+                f"- Token trace vs rustllm: prompt IDs **{llama_trace.get('prompt_token_ids_match')}**, "
+                f"prompt lengths **{llama_trace.get('prompt_lengths_match')}**, "
+                f"generated IDs **{llama_trace.get('generated_token_ids_match')}**, "
+                f"generated lengths **{llama_trace.get('generated_lengths_match')}**, "
+                f"EOG **{llama_trace.get('eog_match')}**, "
+                f"stop reason **{llama_trace.get('stop_reason_match')}**"
             )
         if llama_run.get("validation_error"):
             lines.append(f"- Validation/failure detail: {llama_run.get('validation_error')}")
@@ -1733,32 +2004,39 @@ def run_benchmark(args) -> int:
     root_info = {}
 
     try:
-        help_texts["run"] = probe_cli_stream_weights(rustllm, "rustllm run", "run")
+        help_texts["run"] = probe_cli_stream_weights(
+            rustllm, "rustllm run", "run", ("--stream-weights", "--token-trace"),
+        )
         help_texts["logits"] = probe_cli_stream_weights(rustllm, "rustllm logits", "logits")
         help_texts["bench"] = probe_cli_stream_weights(
             rustllm_bench, "rustllm-bench", None, ("--stream-weights", "--json"),
         )
         logit_token_ids = None
-        prompt_token_ids = None
         expected_prompt_ids = profile["expected_prompt_ids"]
-        if expected_prompt_ids is not None or llama_run is not None:
-            prompt_token_ids = tokenize_prompt_ids(rustllm, model, prompt_file)
-            manifest["prompts"]["prompt_token_ids"] = prompt_token_ids
-            if expected_prompt_ids is not None:
-                manifest["prompts"]["expected_prompt_token_ids"] = list(expected_prompt_ids)
-                if prompt_token_ids != list(expected_prompt_ids):
-                    save_json(out / "manifest.json", manifest)
-                    raise MemoryBenchError(
-                        f"OLMoE prompt token IDs mismatch: CLI tokenize returned "
-                        f"{prompt_token_ids}, expected {list(expected_prompt_ids)}"
-                    )
-                if parity_prompt == prompt_file:
-                    logit_token_ids = prompt_token_ids
-                else:
-                    logit_token_ids = tokenize_prompt_ids(rustllm, model, parity_prompt)
-                manifest["prompts"]["logit_token_ids"] = logit_token_ids
-            if llama_run is not None:
-                manifest["prompts"]["llama_run_token_ids"] = prompt_token_ids
+        prompt_token_ids = tokenize_prompt_ids(rustllm, model, prompt_file)
+        manifest["prompts"]["prompt_token_ids"] = prompt_token_ids
+        if expected_prompt_ids is not None:
+            manifest["prompts"]["expected_prompt_token_ids"] = list(expected_prompt_ids)
+            if prompt_token_ids != list(expected_prompt_ids):
+                save_json(out / "manifest.json", manifest)
+                raise MemoryBenchError(
+                    f"OLMoE prompt token IDs mismatch: CLI tokenize returned "
+                    f"{prompt_token_ids}, expected {list(expected_prompt_ids)}"
+                )
+            if parity_prompt == prompt_file:
+                logit_token_ids = prompt_token_ids
+            else:
+                logit_token_ids = tokenize_prompt_ids(rustllm, model, parity_prompt)
+            manifest["prompts"]["logit_token_ids"] = logit_token_ids
+        if llama_run is not None:
+            manifest["prompts"]["llama_run_token_ids"] = prompt_token_ids
+        plan_logs = capture_plan_logs(
+            rustllm, model, out,
+            budget_max_ram_mb=budget_max_ram_mb,
+            include_budget_run=include_budget_run,
+            moe_cache_mb=moe_cache_mb,
+        )
+        manifest["plan_logs"] = plan_logs
         root_info = manager.prepare_root()
         manifest["kernel"] = root_info
         save_json(out / "manifest.json", manifest)
@@ -1815,12 +2093,15 @@ def run_benchmark(args) -> int:
                 )
             return case
 
+        baseline_trace_path = out / "baseline-run-no-repack.trace.json"
+        stream_trace_path = out / "stream-weights-run.trace.json"
+        budget_trace_path = out / f"stream-weights-max-ram-{budget_max_ram_mb}-run.trace.json"
         baseline = store(execute(
             "baseline-run-no-repack",
             build_run_cmd(
                 rustllm, model, prompt_file, args.decode_tokens,
                 args.threads, args.ctx_size, stream=False,
-                moe_cache_mb=moe_cache_mb,
+                moe_cache_mb=moe_cache_mb, token_trace=baseline_trace_path,
             ),
         ))
         stream_run = store(execute(
@@ -1828,7 +2109,7 @@ def run_benchmark(args) -> int:
             build_run_cmd(
                 rustllm, model, prompt_file, args.decode_tokens,
                 args.threads, args.ctx_size, stream=True,
-                moe_cache_mb=moe_cache_mb,
+                moe_cache_mb=moe_cache_mb, token_trace=stream_trace_path,
             ),
         ))
         budget_run = None
@@ -1839,7 +2120,7 @@ def run_benchmark(args) -> int:
                     rustllm, model, prompt_file, args.decode_tokens,
                     args.threads, args.ctx_size, stream=True,
                     max_ram_mb=budget_max_ram_mb,
-                    moe_cache_mb=moe_cache_mb,
+                    moe_cache_mb=moe_cache_mb, token_trace=budget_trace_path,
                 ),
             ))
         bench_case = store(execute(
@@ -1895,22 +2176,36 @@ def run_benchmark(args) -> int:
         ))
 
         run_cases = [baseline, stream_run] + ([budget_run] if budget_run is not None else [])
+        run_trace_paths = {
+            baseline["name"]: baseline_trace_path,
+            stream_run["name"]: stream_trace_path,
+        }
+        if budget_run is not None:
+            run_trace_paths[budget_run["name"]] = budget_trace_path
         for case in run_cases:
+            case["run_stats"] = None
+            case["token_trace"] = None
             if case.get("ok"):
                 try:
+                    parsed_trace = load_rustllm_token_trace(run_trace_paths[case["name"]])
+                    trace = validate_rustllm_token_trace(
+                        parsed_trace,
+                        expected_prompt_token_ids=prompt_token_ids,
+                        expected_decode_tokens=args.decode_tokens,
+                    )
+                    case["token_trace"] = trace
                     stats = parse_rustllm_run_stats(case.get("stderr", ""))
                     case["run_stats"] = stats
                     validate_run_stats(
                         stats, expected_prompt_tokens=expected_prompt_tokens,
                         decode_tokens=args.decode_tokens, threads=args.threads,
                         require_zero_moe_cache=require_zero_moe_cache,
+                        token_trace=trace,
                     )
                 except MemoryBenchError as exc:
                     case["ok"] = False
                     case["validation_error"] = str(exc)
                     errors.append(f"{case['name']}: {exc}")
-            else:
-                case["run_stats"] = None
             save_json(out / f"{case['name']}.json", case)
 
         base_stats = baseline.get("run_stats") or {}
@@ -1938,6 +2233,17 @@ def run_benchmark(args) -> int:
             parity["text_budget"] = compare_run_text_parity(
                 baseline, budget_run, args.decode_tokens,
             )
+        trace_bs = compare_trace_fields(
+            baseline.get("token_trace"), stream_run.get("token_trace"),
+        )
+        trace_bb = (
+            compare_trace_fields(baseline.get("token_trace"), budget_run.get("token_trace"))
+            if budget_run is not None else None
+        )
+        parity["token_trace"] = {
+            "baseline_vs_stream": trace_bs,
+            "baseline_vs_budget": trace_bb,
+        }
         if baseline_logits.get("ok") and stream_logits.get("ok"):
             if baseline_logits_path.is_file() and stream_logits_path.is_file():
                 try:
@@ -1998,6 +2304,24 @@ def run_benchmark(args) -> int:
                             "llama-run generated bytes do not match rustllm run stdout: "
                             f"llama={text_parity.get('llama_bytes_len')} B "
                             f"rustllm={text_parity.get('rustllm_bytes_len')} B"
+                        )
+                    llama_trace = {
+                        "prompt_token_ids": parsed["prompt_token_ids"],
+                        "generated_token_ids": parsed["generated_token_ids"],
+                        "stopped_on_eog": parsed["stopped_on_eog"],
+                        "eog_token": parsed["eog_token"],
+                        "stop_reason": parsed["stop_reason"],
+                    }
+                    trace_parity = compare_trace_fields(
+                        baseline.get("token_trace"), llama_trace,
+                    )
+                    llama_run_case["token_trace_parity"] = trace_parity
+                    parity["llama_run_trace"] = trace_parity
+                    if not trace_parity.get("exact_match"):
+                        raise MemoryBenchError(
+                            "llama-run token trace mismatch "
+                            "(prompt IDs/generated IDs/lengths/EOG): "
+                            + json.dumps(trace_parity, sort_keys=True)
                         )
                     llama_run_case["validation_passed"] = True
                     llama_run_case["status"] = "passed"
@@ -2082,6 +2406,10 @@ def run_benchmark(args) -> int:
                 "strict memory.peak exceeded configured memory.max for: "
                 + json.dumps(overshoots, sort_keys=True)
             )
+        token_trace_ok = bool(
+            trace_bs.get("exact_match")
+            and (budget_run is None or (trace_bb is not None and trace_bb.get("exact_match")))
+        )
         stream_parity_ok = bool(
             parity["text"] and parity["text"].get("exact_match")
             and (
@@ -2090,6 +2418,7 @@ def run_benchmark(args) -> int:
             )
             and parity["logits"] and parity["logits"].get("passed")
             and parity["generated"].get("match")
+            and token_trace_ok
         )
         llama_run_parity_ok = bool(
             llama_run_case is None
@@ -2098,6 +2427,7 @@ def run_benchmark(args) -> int:
                 llama_run_case.get("validation_passed") is True
                 and parity.get("llama_run") is not None
                 and parity["llama_run"].get("exact_match") is True
+                and llama_run_case.get("token_trace_parity", {}).get("exact_match") is True
             )
         )
         parity_ok = stream_parity_ok and llama_run_parity_ok

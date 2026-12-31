@@ -491,7 +491,9 @@ static int run(const Args & args) {
     const auto t_first = Clock::now();
     const double first_sample_ms = elapsed_ms(t_prefill_done, t_first);
     const double ttft_ms = elapsed_ms(t_gen0, t_first);
-    progress("first token sampled: id=%d ttft=%.1f ms", token, ttft_ms);
+    const double load_inclusive_ttft_ms = elapsed_ms(t_run_start, t_first);
+    progress("first token sampled: id=%d post_load_ttft=%.1f ms load_inclusive=%.1f ms",
+             token, ttft_ms, load_inclusive_ttft_ms);
 
     std::vector<llama_token> generated_ids;
     generated_ids.reserve(static_cast<size_t>(args.n_gen));
@@ -615,6 +617,8 @@ static int run(const Args & args) {
        << ",\"prefill_ms\":" << prefill_ms
        << ",\"first_sample_ms\":" << first_sample_ms
        << ",\"ttft_ms\":" << ttft_ms
+       << ",\"post_load_ttft_ms\":" << ttft_ms
+       << ",\"load_inclusive_ttft_ms\":" << load_inclusive_ttft_ms
        << ",\"decode_ms\":" << decode_ms
        << ",\"total_ms\":" << total_ms
        << ",\"prefill_tok_s\":" << prefill_tok_s

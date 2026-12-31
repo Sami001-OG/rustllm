@@ -102,6 +102,10 @@ PACK OPTIONS:
                           resident duplicate packed weights
 "#;
 
+#[cfg(feature = "bench-trace")]
+const BENCH_TRACE_USAGE: &str =
+    "      --token-trace PATH  Write opt-in benchmark sampled token-ID trace JSON\n";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cmd {
     Run,
@@ -158,6 +162,8 @@ struct Args {
     speculate_ngram: bool,
     ngram_size: usize,
     ngram_max_draft: usize,
+    #[cfg(feature = "bench-trace")]
+    token_trace: Option<String>,
 }
 
 impl Default for Args {
@@ -207,6 +213,8 @@ impl Default for Args {
             speculate_ngram: false,
             ngram_size: 3,
             ngram_max_draft: 5,
+            #[cfg(feature = "bench-trace")]
+            token_trace: None,
         }
     }
 }
@@ -296,6 +304,8 @@ fn parse_args() -> Result<Option<Args>, String> {
         }
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
+            #[cfg(feature = "bench-trace")]
+            print!("{BENCH_TRACE_USAGE}");
             return Ok(None);
         }
         _ => {
@@ -316,6 +326,8 @@ fn parse_args() -> Result<Option<Args>, String> {
         match cur.as_str() {
             "-h" | "--help" => {
                 print!("{USAGE}");
+                #[cfg(feature = "bench-trace")]
+                print!("{BENCH_TRACE_USAGE}");
                 return Ok(None);
             }
             "-m" | "--model" => a.model = Some(next_arg(&raw, &mut i, &cur)?),
@@ -441,6 +453,10 @@ fn parse_args() -> Result<Option<Args>, String> {
                 }
                 a.ngram_max_draft = n;
             }
+            #[cfg(feature = "bench-trace")]
+            "--token-trace" => {
+                a.token_trace = Some(next_arg(&raw, &mut i, &cur)?);
+            }
             "--rope-layout" => {
                 a.rope_layout = match next_arg(&raw, &mut i, &cur)?.as_str() {
                     "auto" => None,
@@ -473,6 +489,15 @@ fn parse_args() -> Result<Option<Args>, String> {
     }
     if a.speculate_ngram && a.cmd != Cmd::Run {
         return Err("--speculate-ngram is only supported by the run subcommand".into());
+    }
+    #[cfg(feature = "bench-trace")]
+    {
+        if a.token_trace.is_some() && a.cmd != Cmd::Run {
+            return Err("--token-trace is only supported by the run subcommand".into());
+        }
+        if a.token_trace.is_some() && (a.draft_model.is_some() || a.speculate_ngram) {
+            return Err("--token-trace is not supported with speculative decoding".into());
+        }
     }
     if a.stream_weights {
         if a.cmd == Cmd::Logits && a.max_ram_mb.is_some() {
@@ -1224,8 +1249,61 @@ fn build_memory_plan(
     }
 }
 
+#[cfg(feature = "bench-trace")]
+struct BenchmarkTokenTrace {
+    prompt_ids: Vec<u32>,
+    generated_ids: Vec<u32>,
+    stopped_on_eog: bool,
+    eog_token: Option<u32>,
+    stop_reason: &'static str,
+}
+
+#[cfg(feature = "bench-trace")]
+impl BenchmarkTokenTrace {
+    fn new(prompt_ids: &[u32]) -> Self {
+        Self {
+            prompt_ids: prompt_ids.to_vec(),
+            generated_ids: Vec::new(),
+            stopped_on_eog: false,
+            eog_token: None,
+            stop_reason: "max_tokens",
+        }
+    }
+
+    fn write_json(&self, path: &str) -> Result<(), String> {
+        let ids = |ids: &[u32]| {
+            let mut s = String::from("[");
+            for (i, id) in ids.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str(&id.to_string());
+            }
+            s.push(']');
+            s
+        };
+        let eog = self
+            .eog_token
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "null".to_string());
+        let text = format!(
+            "{{\n  \"schema\": 1,\n  \"engine\": \"rustllm\",\n  \"prompt_token_ids\": {},\n  \"prompt_tokens\": {},\n  \"generated_token_ids\": {},\n  \"generated_tokens\": {},\n  \"stopped_on_eog\": {},\n  \"eog_token\": {},\n  \"stop_reason\": \"{}\"\n}}\n",
+            ids(&self.prompt_ids),
+            self.prompt_ids.len(),
+            ids(&self.generated_ids),
+            self.generated_ids.len(),
+            if self.stopped_on_eog { "true" } else { "false" },
+            eog,
+            self.stop_reason,
+        );
+        std::fs::write(path, text)
+            .map_err(|e| format!("failed to write benchmark token trace `{path}`: {e}"))
+    }
+}
+
 #[inline(never)]
 fn cmd_run(a: &Args) -> Result<(), String> {
+    let command_start = Instant::now();
     let gpu_probe = probe_cli_gpu(a)?;
     let want_gpu = gpu_probe.is_some();
     let plan = if a.auto_memory || want_gpu {
@@ -1432,7 +1510,16 @@ fn cmd_run(a: &Args) -> Result<(), String> {
     }
     engine.prefill(&prompt_ids, &mut logits).map_err(err_string)?;
     let prefill_done = Instant::now();
+    #[cfg(feature = "bench-trace")]
+    let mut token_trace = a
+        .token_trace
+        .as_deref()
+        .map(|_| BenchmarkTokenTrace::new(&prompt_ids));
     if a.n_predict == 0 {
+        #[cfg(feature = "bench-trace")]
+        if let (Some(path), Some(trace)) = (a.token_trace.as_deref(), token_trace.as_ref()) {
+            trace.write_json(path)?;
+        }
         return Ok(());
     }
 
@@ -1496,9 +1583,19 @@ fn cmd_run(a: &Args) -> Result<(), String> {
         t_first = Instant::now();
         for step in 0..a.n_predict {
             if stop_tokens.contains(&token) {
+                #[cfg(feature = "bench-trace")]
+                if let Some(trace) = token_trace.as_mut() {
+                    trace.stopped_on_eog = true;
+                    trace.eog_token = Some(token);
+                    trace.stop_reason = "eog";
+                }
                 break;
             }
             generated += 1;
+            #[cfg(feature = "bench-trace")]
+            if let Some(trace) = token_trace.as_mut() {
+                trace.generated_ids.push(token);
+            }
             if tok.is_special(token) {
                 // Non-stop control tokens are not part of user-visible text.
             } else if let Some(bytes) = tok.token_bytes(token) {
@@ -1508,6 +1605,10 @@ fn cmd_run(a: &Args) -> Result<(), String> {
                     out.flush().map_err(err_string)?;
                 }
                 if hit {
+                    #[cfg(feature = "bench-trace")]
+                    if let Some(trace) = token_trace.as_mut() {
+                        trace.stop_reason = "stop_sequence";
+                    }
                     break;
                 }
             }
@@ -1515,6 +1616,10 @@ fn cmd_run(a: &Args) -> Result<(), String> {
                 break;
             }
             if engine.pos() >= engine.max_seq() {
+                #[cfg(feature = "bench-trace")]
+                if let Some(trace) = token_trace.as_mut() {
+                    trace.stop_reason = "context_limit";
+                }
                 break;
             }
             history.push(token);
@@ -1535,10 +1640,16 @@ fn cmd_run(a: &Args) -> Result<(), String> {
     out.write_all(b"\n").map_err(err_string)?;
     out.flush().map_err(err_string)?;
     let t_end = Instant::now();
+    #[cfg(feature = "bench-trace")]
+    if let (Some(path), Some(trace)) = (a.token_trace.as_deref(), token_trace.as_ref()) {
+        trace.write_json(path)?;
+    }
 
     if a.stats {
         let prefill_s = (prefill_done - t_start).as_secs_f64().max(1e-9);
         let ttft_ms = (t_first - t_start).as_secs_f64() * 1000.0;
+        let load_inclusive_first_token_ms =
+            (t_first - command_start).as_secs_f64() * 1000.0;
         let decode_s = (t_end - t_first).as_secs_f64().max(1e-9);
         let decode_n = generated.saturating_sub(1);
         eprintln!(
@@ -1551,6 +1662,11 @@ fn cmd_run(a: &Args) -> Result<(), String> {
             if decode_n > 0 { decode_n as f64 / decode_s } else { 0.0 },
             generated,
             rss_kb().map(|k| format!("{:.1} MiB", k as f64 / 1024.0)).unwrap_or_else(|| "n/a".into())
+        );
+        eprintln!(
+            "first_token: post_load_ttft {:.1} ms | load_inclusive {:.1} ms",
+            ttft_ms,
+            load_inclusive_first_token_ms
         );
         if let Some(st) = engine.moe_cache_stats() {
             eprintln!(

@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: I02 — hosted feasibility for Qwen4 (check free runner disk/RAM/download/time before fetching the pinned 30.64 GiB Q4_K_M artifact; save runnable job/notebook and mark BLOCKED: infrastructure if insufficient); real Q4_K_M weight wrapping remains a prerequisite for I03. M01–M03 can proceed independently on local/CI; M04/M05 need authorized free hosted cgroup runs; D01 metadata feasibility can start independently.
+NEXT: M02 — instrument unique routed expert reuse behind a benchmark-only feature, preallocate counters/bounded trace with layer/expert/bytes/token/chunk/reuse distance, separate prefill/decode, zero allocations and output parity, then offline whole-layer/LRU/frequency retention simulation. M03 follows; M04/M05 and I02–I05 need authorized free hosted resources/real weights; R01–R03 and D01+ remain queued.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -346,4 +346,26 @@ Remaining risk or blocker:
 - Free hosted storage/RAM/bandwidth for 30.64 GiB model unverified (I02); official Transformers reference parity not executed locally; rollback/speculation and GPU remain explicitly unsupported/rejected for Qwen4.
 - M01–M05, I02–I05, R01–R03, D01+ remain queued; M04/M05 and I03/I04 need authorized free hosted cgroup/model access.
 NEXT: I02 — check free hosted infrastructure feasibility first (disk/RAM/access/time) before fetching pinned Qwen4 Q4_K_M; save runnable job/notebook and mark BLOCKED: infrastructure if insufficient. M01–M03 local/CI work and D01 metadata feasibility can proceed independently; finish real-weight binding before I03.
+```
+
+```text
+Task / status / date: M01 — Fix the benchmark evidence gap / DONE / 2026-12-31
+Base commit and branch: e139f14 (I01 commit) / qwen4-q01-checkpoint
+Files changed: crates/cli/src/main.rs, crates/cli/Cargo.toml, tools/llama_run.cpp, bench/memory_limit.py, bench/test_memory_limit.py, .github/workflows/large-model.yml, README.md, docs/MEMORY_EVIDENCE_M01.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- No new hosted memory run; historical README claims audited against memory_limit.py behavior. Local smoke used models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf with opt-in trace; not a benchmark result.
+Commands actually run and outcomes (including skips):
+- PYTHONPATH=bench python3 -m unittest discover -s bench -p 'test_*.py' -q -> 70 tests OK.
+- cargo build --locked --release -p rustllm-cli --features bench-trace --bin rustllm -> OK; smoke run wrote trace prompt [785,6722,315,9625,374], generated [12095,13], stop_reason=max_tokens, stdout unchanged; stats first_token post_load_ttft 1218.3 ms load_inclusive 1560.8 ms.
+- cargo test --locked -p rustllm-cli --features bench-trace --lib -> 0 tests, compile OK; cargo clippy --locked -p rustllm-cli --features bench-trace --all-targets -- -D warnings -> clean.
+- cargo clippy --locked --workspace --all-targets -- -D warnings -> EXIT=0; cargo build --locked --release -p rustllm-cli --bin rustllm -> stripped AArch64 761,352 bytes (limit 920,000), default stdout/help unchanged without feature.
+- Why a failure/first run didn't pass: Cargo flow tests initially expected old CLI commands without --token-trace and plan assertions checked deleted temp paths; tests updated to expect trace paths and manifest plan_logs. No production math/parser discrepancy after fixes.
+- Skips/not run: tools/llama_run.cpp not compiled locally (no llama.cpp tree on Termux; hosted workflow builds it); no hosted cgroup memory run; no M02/M03/M04/M05 yet.
+Expected vs observed; first discrepancy if any:
+- Audit confirmed pre-M01 memory_limit.py validated llama-run generated IDs but never captured/compared actual rustllm sampled IDs; historical README claims of exact token IDs corrected to byte-identical greedy text + shared prompt tokenizer IDs where traces were absent.
+- New trace validation catches same output bytes with different generated ID sequence; test confirms bytes exact_match true while token trace exact_match false and flow fails.
+Remaining risk or blocker:
+- M01 code is locally verified with mocked flow and local CLI smoke; actual hosted memory profile remains to be rerun with bench-trace binary in authorized infrastructure (M04/M05), and llama_run.cpp compile/parity must be confirmed by the hosted workflow.
+- Default AArch64 binary grew 112 bytes (761,240 -> 761,352) due cfg-guarded code; still under budget. x86_64 size not remeasured locally.
+NEXT: M02 — trace unique routed expert reuse behind benchmark-only feature; then M03 policy; M04/M05 and I02–I05 require authorized free hosted cgroup/model access; D01 metadata feasibility independent.
 ```

@@ -25,6 +25,9 @@ cuda = ["dep:rustllm-gpu-cuda", "rustllm-gpu-cuda/cuda"]
 metal = ["dep:rustllm-gpu-metal", "rustllm-gpu-metal/metal"]
 vulkan = ["dep:rustllm-gpu-vulkan", "rustllm-gpu-vulkan/vulkan"]
 uniffi = ["dep:uniffi", "uniffi/cli"]
+# Opt-in M01 benchmark instrumentation: write actual sampled token-ID traces.
+# Kept off by default so the default CPU CLI binary/size is unchanged.
+bench-trace = []
 
 [dependencies]
 rustllm-core = { path = "../core" }
