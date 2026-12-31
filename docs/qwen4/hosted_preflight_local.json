@@ -1,0 +1,130 @@
+{
+  "schema": 1,
+  "task": "I02",
+  "generated_utc": "2026-12-31T15:04:56Z",
+  "manifest": "/data/data/com.termux/files/home/rustllm/docs/qwen4/manifest.json",
+  "manifest_sha256": "5a3232404e490a11f55815baefb9b1ee1fd3963c2dece18ec6d174b7e82e704b",
+  "platform": {
+    "platform": "Android-13-aarch64-64bit",
+    "machine": "aarch64",
+    "python": "3.14.10"
+  },
+  "artifact": {
+    "name": "Q4_K_M",
+    "shards": 3,
+    "bytes": 32897838496,
+    "gib": 30.638,
+    "source_safetensors_bytes": 113646722552
+  },
+  "requirements": {
+    "free_bytes": 42949672960,
+    "free_gib": 40.0,
+    "min_available_ram_bytes": 8589934592,
+    "min_available_ram_gib": 8.0,
+    "no_duplicate_full_copy": true,
+    "free_hosted_only": true
+  },
+  "disk": {
+    "target": "/data/data/com.termux/files/home/rustllm/models/qwen4",
+    "probe": "/data/data/com.termux/files/home/rustllm/models",
+    "total_bytes": 52317618176,
+    "free_bytes": 925986816,
+    "required_free_bytes": 42949672960,
+    "sufficient": false,
+    "free_gib": 0.862,
+    "required_free_gib": 40.0
+  },
+  "memory": {
+    "source": "/proc/meminfo",
+    "total_bytes": 5863403520,
+    "available_bytes": 1634480128,
+    "min_required_available_bytes": 8589934592,
+    "sufficient": false,
+    "total_gib": 5.461,
+    "available_gib": 1.522,
+    "min_required_available_gib": 8.0
+  },
+  "remote_head": [
+    {
+      "shard": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+      "expected_bytes": 10948032,
+      "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+      "ok": true,
+      "status": 200,
+      "final_url": "https://us.aws.cdn.hf.co/xet-bridge-us/6b12870803c40ababb4dd670/b723e9a48a5aa4df661d71c1067aa827cd580bf3b500d3ceb80a3d68a75682d3?xip=VH-4V--KBIs&response-content-disposition=inline%3B+filename*%3DUTF-8%27%27Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf%3B+filename%3D%22Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf%22%3B&user_id=public&X-Xet-Cas-Uid=public&Expires=1798733088&Policy=eyJTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMjg3MDgwM2M0MGFiYWJiNGRkNjcwL2I3MjNlOWE0OGE1YWE0ZGY2NjFkNzFjMTA2N2FhODI3Y2Q1ODBiZjNiNTAwZDNjZWI4MGEzZDY4YTc1NjgyZDNcXD94aXA9VkgtNFYtLUtCSXMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN1F3ZW40LTM1Qi1BM0ItUTRfS19NLTAwMDAxLW9mLTAwMDAzLmdndWYlM0IrZmlsZW5hbWUlM0QlMjJRd2VuNC0zNUItQTNCLVE0X0tfTS0wMDAwMS1vZi0wMDAwMy5nZ3VmJTIyJTNCJnVzZXJfaWQ9cHVibGljJlgtWGV0LUNhcy1VaWQ9cHVibGljIiwiQ29uZGl0aW9uIjp7IkRhdGVMZXNzVGhhbiI6eyJFcG9jaFRpbWUiOjE3OTg3MzMwODh9fX1dfQ__&Signature=MEUCICqvwDtxt%7EEJ96LycKO%7Ej-%7ENgRzHnBmRf6NcOqv7NhBaAiEAwmbUVepc85M8ayXhVN3MEbg5XM7k1GMrlE6SjbZudIY_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=SHA256",
+      "content_length": "10948032",
+      "accept_ranges": "bytes",
+      "etag": "\"b723e9a48a5aa4df661d71c1067aa827cd580bf3b500d3ceb80a3d68a75682d3\"",
+      "elapsed_s": 0.784,
+      "error": null
+    },
+    {
+      "shard": "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+      "expected_bytes": 27989660224,
+      "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+      "ok": true,
+      "status": 200,
+      "final_url": "https://us.aws.cdn.hf.co/xet-bridge-us/6b12870803c40ababb4dd670/7f76aa9f9cb22fefe1a149ddf1933b37ff68ea33e5358ae0271f71a3e9909880?X-Xet-Cas-Uid=public&xip=VH-4V--KBIs&response-content-disposition=inline%3B+filename*%3DUTF-8%27%27Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf%3B+filename%3D%22Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf%22%3B&user_id=public&Expires=1798733089&Policy=eyJTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMjg3MDgwM2M0MGFiYWJiNGRkNjcwLzdmNzZhYTlmOWNiMjJmZWZlMWExNDlkZGYxOTMzYjM3ZmY2OGVhMzNlNTM1OGFlMDI3MWY3MWEzZTk5MDk4ODBcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZ4aXA9VkgtNFYtLUtCSXMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN1F3ZW40LTM1Qi1BM0ItUTRfS19NLTAwMDAyLW9mLTAwMDAzLmdndWYlM0IrZmlsZW5hbWUlM0QlMjJRd2VuNC0zNUItQTNCLVE0X0tfTS0wMDAwMi1vZi0wMDAwMy5nZ3VmJTIyJTNCJnVzZXJfaWQ9cHVibGljIiwiQ29uZGl0aW9uIjp7IkRhdGVMZXNzVGhhbiI6eyJFcG9jaFRpbWUiOjE3OTg3MzMwODl9fX1dfQ__&Signature=MEYCIQDgQdgj1tkIR1ceKEcYwZmZ3yvrVbfXicZR7OJnTEdd5QIhAImSCikJZm1H%7EVqjHKYL6sZ7NgCkZKwtuZQN4HSI7DJD&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=SHA256",
+      "content_length": "27989660224",
+      "accept_ranges": "bytes",
+      "etag": "\"7f76aa9f9cb22fefe1a149ddf1933b37ff68ea33e5358ae0271f71a3e9909880\"",
+      "elapsed_s": 0.839,
+      "error": null
+    },
+    {
+      "shard": "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+      "expected_bytes": 4897230240,
+      "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd686ae33d406931faf76db98fc6cb9c06/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+      "ok": true,
+      "status": 200,
+      "final_url": "https://us.aws.cdn.hf.co/xet-bridge-us/6b12870803c40ababb4dd670/3aad2aee54ddeb37edcd9cdb6d51a4d88dc85eb2554c62a42bbbb5ca24aa0121?response-content-disposition=inline%3B+filename*%3DUTF-8%27%27Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf%3B+filename%3D%22Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf%22%3B&xip=VH-4V--KBIs&user_id=public&X-Xet-Cas-Uid=public&Expires=1798733094&Policy=eyJTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMjg3MDgwM2M0MGFiYWJiNGRkNjcwLzNhYWQyYWVlNTRkZGViMzdlZGNkOWNkYjZkNTFhNGQ4OGRjODVlYjI1NTRjNjJhNDJiYmJiNWNhMjRhYTAxMjFcXD9yZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3UXdlbjQtMzVCLUEzQi1RNF9LX00tMDAwMDMtb2YtMDAwMDMuZ2d1ZiUzQitmaWxlbmFtZSUzRCUyMlF3ZW40LTM1Qi1BM0ItUTRfS19NLTAwMDAzLW9mLTAwMDAzLmdndWYlMjIlM0ImeGlwPVZILTRWLS1LQklzJnVzZXJfaWQ9cHVibGljJlgtWGV0LUNhcy1VaWQ9cHVibGljIiwiQ29uZGl0aW9uIjp7IkRhdGVMZXNzVGhhbiI6eyJFcG9jaFRpbWUiOjE3OTg3MzMwOTR9fX1dfQ__&Signature=MEQCHwcMqSqYA5T7ywrk2OQXX0KT%7EwdHWmXQ5zQPvxQVAUgCIQC5qX-HYjOptjYyOvG5pP2aBeSmV3WCCdTn4vGi6TwFsQ__&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=SHA256",
+      "content_length": "4897230240",
+      "accept_ranges": "bytes",
+      "etag": "\"3aad2aee54ddeb37edcd9cdb6d51a4d88dc85eb2554c62a42bbbb5ca24aa0121\"",
+      "elapsed_s": 6.52,
+      "error": null
+    }
+  ],
+  "existing_shards": [
+    {
+      "filename": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+      "path": "/data/data/com.termux/files/home/rustllm/models/qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+      "expected_bytes": 10948032,
+      "expected_sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+      "exists": false,
+      "actual_bytes": null,
+      "actual_sha256": null,
+      "valid": false
+    },
+    {
+      "filename": "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+      "path": "/data/data/com.termux/files/home/rustllm/models/qwen4/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+      "expected_bytes": 27989660224,
+      "expected_sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+      "exists": false,
+      "actual_bytes": null,
+      "actual_sha256": null,
+      "valid": false
+    },
+    {
+      "filename": "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+      "path": "/data/data/com.termux/files/home/rustllm/models/qwen4/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+      "expected_bytes": 4897230240,
+      "expected_sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+      "exists": false,
+      "actual_bytes": null,
+      "actual_sha256": null,
+      "valid": false
+    }
+  ],
+  "blockers": [
+    "disk free 0.862 GiB < required 40.0 GiB at /data/data/com.termux/files/home/rustllm/models",
+    "available RAM 1.522 GiB < required 8.0 GiB"
+  ],
+  "status": "blocked",
+  "notes": [
+    "Preflight does not download payloads unless --fetch --allow-fetch is supplied.",
+    "Fetch writes directly to final shard paths and verifies exact byte size and SHA-256; reports never include weights or credentials.",
+    "Pinned Transformers reference on the full BF16 source (source_safetensors_bytes) needs far more RAM/disk than the GGUF artifact; a free host must be verified for both."
+  ]
+}

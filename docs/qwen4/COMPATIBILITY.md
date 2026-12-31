@@ -27,6 +27,8 @@ This document identifies the exact artifact, the independent reference sources, 
 
 > **I01 update:** complete tiny Qwen4 FP32 model wiring (both attention types, PLE, hyper-connections, routed/shared MoE, final mixer, lm_head, split prefill and incremental decode) passes the independent composite fixture with zero-allocation forward after warmup; see [`MODEL_TINY.md`](MODEL_TINY.md). CLI generation remains disabled and real Q4_K_M loading is later work.
 
+> **I02 update:** hosted feasibility preflight script and free-runner workflow saved and tested; local disk/RAM are insufficient, remote shard HEADs match exact sizes, and a free host with enough resources for both the 30.64 GiB artifact and pinned full reference is not yet verified. Status: **BLOCKED: infrastructure**; see [`HOSTED_FEASIBILITY.md`](HOSTED_FEASIBILITY.md).
+
 ## 1. Pinned sources
 
 | Item | Pinned value |

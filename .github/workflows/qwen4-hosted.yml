@@ -1,0 +1,63 @@
+name: Qwen4 hosted feasibility (I02)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "preflight only, or fetch+verify the pinned 30.64 GiB Q4_K_M artifact after preflight"
+        type: choice
+        required: true
+        default: preflight
+        options:
+          - preflight
+          - fetch-verify
+
+permissions:
+  contents: read
+
+jobs:
+  qwen4-hosted-feasibility:
+    name: Qwen4 hosted preflight/artifact verify (free ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Host disk/RAM/remote preflight (no payload download)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reports/qwen4-hosted
+          python3 scripts/qwen4_hosted_preflight.py \
+            --check-remote \
+            --out reports/qwen4-hosted/preflight.json | tee reports/qwen4-hosted/preflight.stdout.json
+          cat reports/qwen4-hosted/preflight.json
+      - name: Fetch and verify pinned shards only if preflight is feasible
+        if: ${{ inputs.mode == 'fetch-verify' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, sys
+          report = json.load(open("reports/qwen4-hosted/preflight.json", encoding="utf-8"))
+          if report.get("status") != "feasible":
+              print("BLOCKED: infrastructure: preflight insufficient:", report.get("blockers"))
+              sys.exit(3)
+          PY
+          python3 scripts/qwen4_hosted_preflight.py \
+            --check-remote --fetch --allow-fetch \
+            --target-dir models/qwen4 \
+            --out reports/qwen4-hosted/fetch.json | tee reports/qwen4-hosted/fetch.stdout.json
+          sha256sum models/qwen4/*.gguf > reports/qwen4-hosted/sha256.txt
+      - name: Upload reports only (never weights or credentials)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwen4-hosted-i02-${{ github.run_number }}
+          path: reports/qwen4-hosted/
+          if-no-files-found: warn
+          retention-days: 14

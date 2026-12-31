@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: M04 — add/run fixed-cap paired old-vs-experimental-policy comparison (fresh cgroups, swap disabled, identical prompts/model/KV/threads/context, alternating order, >=6 pairs, include plain streaming and llama.cpp, report samples/paired medians/failures/uncertainty). Local implementation can prepare repetition/policy support, but actual M04 measurements require authorized free hosted cgroup runs and are BLOCKED: infrastructure locally; M05 then follows M04. I02–I05/R01–R03/D01+ remain queued.
+NEXT: M04 — prepare/run fixed-cap paired old-vs-experimental-policy comparison (repetition/policy switch support can be implemented locally; actual measurements require authorized free hosted cgroup runs and are BLOCKED: infrastructure). M05 follows M04 only after measured results; I02 is BLOCKED: infrastructure (preflight/workflow saved), so I03–I05 remain blocked; D01 metadata feasibility and R01/R02 local work can proceed independently; R03 waits for evidence/review.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -409,4 +409,25 @@ Remaining risk or blocker:
 - M04 actual paired fixed-cap benchmark requires authorized free hosted CPU runner/cgroup and real OLMoE/Qwen models; M05 only after M04. M03 currently validated on synthetic fixture only; no performance/memory claim yet.
 - Shared edge pages are conservatively not evicted by expert policy; generic single-file Model uses shard=0. Prefetch remains unchanged.
 NEXT: M04 — prepare/run fixed-cap paired policy comparison on authorized free hosted infrastructure; local code/harness support possible but measurements BLOCKED: infrastructure; M05 follows M04; I02–I05/R01–R03/D01+ remain.
+```
+
+```text
+Task / status / date: I02 — hosted feasibility / BLOCKED: infrastructure / 2026-12-31
+Base commit and branch: 4b95fed (M03 commit) / qwen4-q01-checkpoint
+Files changed: scripts/qwen4_hosted_preflight.py, scripts/test_qwen4_hosted_preflight.py, .github/workflows/qwen4-hosted.yml, docs/qwen4/HOSTED_FEASIBILITY.md, docs/qwen4/hosted_preflight_local.json, docs/qwen4/COMPATIBILITY.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Pinned Qwen4-35B-A3B-GGUF revision 3491e7cd686ae33d406931faf76db98fc6cb9c06 Q4_K_M: 3 shards 32,897,838,496 B (30.638 GiB), recommended free 42,949,672,960 B (40 GiB); official source safetensors 113,646,722,552 B (33 shards).
+- Local preflight report: 925,986,816 B free (0.862 GiB) and 1.522 GiB available RAM vs 40 GiB / 8 GiB preflight thresholds; remote HEAD all 3 shards HTTP 200 with exact Content-Length (10,948,032 / 27,989,660,224 / 4,897,230,240). No tensor payload requested/downloaded.
+- Free hosted documented limits: GitHub public ubuntu-latest 4 vCPU/16GB RAM/14GB guaranteed SSD (actual 4-core public VMs reported ~150GB disk/~87-90GB free in 2026 issue, not guaranteed), 6h job; Colab free ~12.7GB RAM, disk observed 60-226GB/unpublished, T4 16GB VRAM, max 12h dynamic. Full pinned BF16 reference (~105.85 GiB) does not fit standard free RAM/disk.
+Commands actually run and outcomes (including skips):
+- PYTHONPATH=scripts python3 -m unittest test_qwen4_hosted_preflight -q -> 5 tests OK (manifest, disk/RAM blockers, remote HEAD, fetch verify/cleanup/reuse, CLI refusal).
+- python3 scripts/qwen4_hosted_preflight.py --check-remote --out docs/qwen4/hosted_preflight_local.json -> exit 0 report status blocked (disk+RAM), remote all OK exact sizes.
+- Workflow YAML parsed locally (python yaml) and bash syntax checked via existing script style? yaml parse done; workflow NOT executed on GitHub Actions (local/unpushed, no hosted authorization).
+- Skips/not run: no weights downloaded/fetched/uploaded; I02 hosted run not executed; no reference execution; no paid fallback.
+Expected vs observed; first discrepancy if any:
+- Artifact remote access/size verified reachable; local host far below requirements. Documented GitHub standard disk guarantee 14GB conflicts with some 2026 observed ~87-90GB public 4-core free space; therefore cannot declare feasibility without actual runner preflight.
+- No script/test failures after initial test invocation path corrected to PYTHONPATH=scripts.
+Remaining risk or blocker:
+- BLOCKED: infrastructure: no verified authorized free host with enough disk/RAM/time for artifact + pinned full reference; I03 real generation also requires real Q4_K_M weight binding (I01 uses FP32 views) and I02 resolution. I04/I05 follow I03. M04/M05 hosted measurements blocked; R01–R03/D01+ queued.
+NEXT: M04 local preparation or D01 metadata feasibility/R01/R02 independent work; M04/M05 measurements and I03–I05 require authorized free hosted resources; I02 cannot be marked complete until hosted preflight/fetch/reference feasibility is executed.
 ```
