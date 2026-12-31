@@ -1,0 +1,1117 @@
+{
+  "schema_version": 1,
+  "task": "D01",
+  "status": "pinned_metadata",
+  "verified_on": "2026-12-31",
+  "model": {
+    "name": "DeepSeek-V4.1-Flash-1214",
+    "license": "mit",
+    "hf_architecture": "DeepseekV41ForCausalLM",
+    "hf_model_type": "deepseek_v41",
+    "pipeline_tag": "image-text-to-text",
+    "gated": false,
+    "private": false,
+    "text_only_candidate": true,
+    "text_only_execution_verified": false,
+    "release_notes": [
+      "Official Hugging Face repository provides 48 safetensors shards totaling 510,296,712,944 B (475.249 GiB) plus 6.37 MB tokenizer.json and reference/encoding code; no GGUF artifact is published in the official repository.",
+      "config.json declares FP8 quantization (weight_block_size [32,32], scale_fmt ue8m0) with expert_dtype fp4; safetensors headers additionally use F8_E8M0 scale tensors and I8 tensors whose shapes correspond to packed FP4 expert weights (exact dequant semantics must be verified against inference/convert.py and inference/kernel.py).",
+      "Two engram embedding tables (layers.1 and layers.14) are F8_E4M3 with 384,006,168 x 256 and 384,016,682 x 256 elements (~91.56 GiB each), dominating storage.",
+      "Model has 40 text layers, 384 routed experts/top-6 plus 1 shared expert, sqrtsoftplus router, hyper-connections, sliding-window plus compressed sparse attention with two-level indexers, engram n-gram lookups, 3 MTP/DSpark layers, and a vision encoder/aligner."
+    ]
+  },
+  "official_source": {
+    "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "resolved_from": "main",
+    "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    "created_at": "2026-12-12T15:40:56.000Z",
+    "last_modified": "2026-12-14T15:00:11.000Z",
+    "gated": false,
+    "private": false,
+    "license": "mit",
+    "pipeline_tag": "image-text-to-text",
+    "safetensors_count": 48,
+    "safetensors_bytes": 510296712944,
+    "safetensors_gib": 475.251,
+    "repo_tree_file_count": 85,
+    "repo_tree_total_bytes": 510311320090,
+    "index_metadata_total_size": 510286023000,
+    "weight_map_entries": 96085,
+    "key_file_hashes": {
+      "config.json": {
+        "bytes": 3311,
+        "sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879"
+      },
+      "inference/config.json": {
+        "bytes": 1982,
+        "sha256": "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809"
+      },
+      "tokenizer_config.json": {
+        "bytes": 801,
+        "sha256": "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547"
+      },
+      "README.md": {
+        "bytes": 5784,
+        "sha256": "7bbd2351cfab0b658fa449b00d7a8c6b776484cf4dcd7cafc08924a972945263"
+      },
+      "encoding/README.md": {
+        "bytes": 12901,
+        "sha256": "f1d7b98f9968bccf38f8c97237eec4c10a3a8f9ad2592063b8db14cd6e26e4ed"
+      },
+      "inference/README.md": {
+        "bytes": 2029,
+        "sha256": "2834402823199ee24e9a42bdf36a0fc6daf94448f444cb062c042a057a798f1c"
+      },
+      "inference/convert.py": {
+        "bytes": 9458,
+        "sha256": "035028340479145594a81d6084a8424e57363adf83c0d5983914783d95614d76"
+      },
+      "inference/kernel.py": {
+        "bytes": 23790,
+        "sha256": "1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455"
+      },
+      "inference/model.py": {
+        "bytes": 61669,
+        "sha256": "e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d"
+      },
+      "inference/generate.py": {
+        "bytes": 8781,
+        "sha256": "6ebc1484a2d5506255d1111687b7f1c27a3ff8434319d074be4dc1ece3088a80"
+      },
+      "inference/engram.py": {
+        "bytes": 8138,
+        "sha256": "11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897"
+      },
+      "chat_template.jinja": {
+        "bytes": 17077,
+        "sha256": "fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910"
+      },
+      "LICENSE": {
+        "bytes": 1084,
+        "sha256": "f2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040"
+      },
+      "model.safetensors.index.json": {
+        "bytes": 7470294,
+        "sha256": "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e",
+        "metadata_total_size": 510286023000,
+        "weight_map_entries": 96085
+      }
+    },
+    "safetensors_summary_from_hf_api": {
+      "parameters": {
+        "BF16": 1976441856,
+        "F32": 42307282,
+        "F8_E4M3": 204015223296,
+        "I8": 557171343360
+      },
+      "total": 763205315794,
+      "totalFileSize": 510304183238
+    },
+    "quantization_config": {
+      "quant_method": "fp8",
+      "activation_scheme": "dynamic",
+      "weight_block_size": [
+        32,
+        32
+      ],
+      "scale_fmt": "ue8m0",
+      "expert_dtype": "fp4"
+    },
+    "text_config_excerpt": {
+      "vocab_size": 129280,
+      "hidden_size": 5120,
+      "moe_intermediate_size": 2304,
+      "num_hidden_layers": 40,
+      "num_attention_heads": 64,
+      "num_key_value_heads": 1,
+      "head_dim": 512,
+      "qk_rope_head_dim": 64,
+      "q_lora_rank": 1280,
+      "o_lora_rank": 1024,
+      "o_groups": 8,
+      "n_routed_experts": 384,
+      "n_shared_experts": 1,
+      "num_experts_per_tok": 6,
+      "scoring_func": "sqrtsoftplus",
+      "topk_method": "noaux_tc",
+      "norm_topk_prob": true,
+      "routed_scaling_factor": 1.5,
+      "sliding_window": 128,
+      "compress_ratios": [
+        0,
+        0,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        0,
+        0
+      ],
+      "kv_source_layer_ids": [
+        2,
+        8,
+        14,
+        20
+      ],
+      "index_source_layer_ids": [
+        2,
+        8,
+        14,
+        20,
+        24,
+        28,
+        32,
+        36
+      ],
+      "engram_layer_ids": [
+        1,
+        14
+      ],
+      "engram_num_embeddings": [
+        384006168,
+        384016682
+      ],
+      "engram_max_ngram_size": 4,
+      "hc_mult": 4,
+      "num_nextn_predict_layers": 3,
+      "dspark_target_layer_ids": [
+        37,
+        38,
+        39
+      ]
+    }
+  },
+  "storage": {
+    "local_gguf_policy_max_bytes": 400000000,
+    "local_artifact_downloaded": false,
+    "artifact_bytes": 510296712944,
+    "artifact_gib": 475.251,
+    "artifact_plus_repo_metadata_bytes": 510311320090,
+    "artifact_plus_repo_metadata_gib": 475.264,
+    "min_free_bytes_for_artifact_only": 510296712944,
+    "local_only": false,
+    "hosted_feasibility": "blocked_unverified",
+    "notes": [
+      "No GGUF quantized artifact exists in the official repository; running rustllm requires either a real GGUF conversion or native FP8/FP4/UE8M0 tensor loading plus the architecture kernels, neither implemented yet.",
+      "Converting per inference/README.md with model parallelism writes converted checkpoint files; any such output needs additional storage whose size has not been measured.",
+      "The 475.249 GiB artifact exceeds the documented disk/RAM/time of free local/Termux and standard free hosted runners; no paid service is used."
+    ]
+  },
+  "shards": [
+    {
+      "path": "model-00001-of-00048.safetensors",
+      "bytes": 148030088,
+      "git_blob_sha1": "c8aa56b0c331bed492316cd339805e83c2835902",
+      "lfs_sha256": "17a6baca72a616b1de7f0764b0a28795d8478f4e87542b98a3255916963afab5",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00001-of-00048.safetensors"
+    },
+    {
+      "path": "model-00002-of-00048.safetensors",
+      "bytes": 1323858272,
+      "git_blob_sha1": "0d70f9a9285d55838b309409d770abd6ac1b80ee",
+      "lfs_sha256": "c388fc7b24d9ebb91ce7867ddb3209aa3f198313b0db24f9f393ede6f1b9ada6",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00002-of-00048.safetensors"
+    },
+    {
+      "path": "model-00003-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "a53c6204dd4085bc7a369673c04e7abddd23167d",
+      "lfs_sha256": "d21bd1bb0ff01b653ff96d485b87cde9ad04d1d79dd9b601deb4a8c6ab3e9eab",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00003-of-00048.safetensors"
+    },
+    {
+      "path": "model-00004-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "7d8e3e28895663eb6aa90f56c77420dc9be1eb96",
+      "lfs_sha256": "df9647aaa1024f208a66fd2cbdab56988667a95570400642f5d89a79d5adc941",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00004-of-00048.safetensors"
+    },
+    {
+      "path": "model-00005-of-00048.safetensors",
+      "bytes": 7431657144,
+      "git_blob_sha1": "a6e1f0c4105caaedf3a0938234f7da987f0f6380",
+      "lfs_sha256": "a9e7c1cb22dbd26e8445bbd0eca09fcfc3aa7b18da6ec61a12f7ff27fa7dd1d9",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00005-of-00048.safetensors"
+    },
+    {
+      "path": "model-00006-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "55e833a2a9b6521b2ccd6e83beac441d2e97bbfd",
+      "lfs_sha256": "49d6fa14c06071d4cddd2968172b786c748f803ea0077e60123c257552153111",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00006-of-00048.safetensors"
+    },
+    {
+      "path": "model-00007-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "0cd1f35145f2a80c5f9581dd60ee7c856f1898dc",
+      "lfs_sha256": "35b724ce3b1b892b623b4f12905d82a0334d823db60c631ff8473d574fe32d7b",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00007-of-00048.safetensors"
+    },
+    {
+      "path": "model-00008-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "b9334edcfb46bdddf7d5a80f109e31c1561bcfd4",
+      "lfs_sha256": "d48a9f1e7bcbf5e3ea84cdfa5aea50f294dce0b940d4c886045db6edebee2854",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00008-of-00048.safetensors"
+    },
+    {
+      "path": "model-00009-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "51626e0e1a5b84cf39d0bfe72302bb70abe061be",
+      "lfs_sha256": "3abbfa827334ceff204f34b96068d67f0495a08e0b9f3262229d90d9b9dc2ab7",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00009-of-00048.safetensors"
+    },
+    {
+      "path": "model-00010-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "83c127ca324afefd0c591d47ddef813ecb967886",
+      "lfs_sha256": "dc7810691df8e6e93b3a64da50ca5d97ad4319b3bb846871a6dae1d487e3e7fa",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00010-of-00048.safetensors"
+    },
+    {
+      "path": "model-00011-of-00048.safetensors",
+      "bytes": 7431657144,
+      "git_blob_sha1": "1b7e2647536b25b50c7810f6b73c9b7e07fcde0a",
+      "lfs_sha256": "38b50133df308b1d4d2a77f85d3ee26daf5fff2f1249eaa3dbe3ba364d2cfb5f",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00011-of-00048.safetensors"
+    },
+    {
+      "path": "model-00012-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "cdba95d9e03a5c82ef93446b5260bbb94562f307",
+      "lfs_sha256": "1b27622a7f1740771435df52274a57f3d7226b47c0b85966254457001064057c",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00012-of-00048.safetensors"
+    },
+    {
+      "path": "model-00013-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "ff0a8d1975e1fada5acc63255a1d8cbd2a855861",
+      "lfs_sha256": "035360a9e75f801a36cdc8d058a8fc50c4ac6fee870d00abb15c5d6b71bbf95b",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00013-of-00048.safetensors"
+    },
+    {
+      "path": "model-00014-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "cff7a956c8fea08d32a69232aa3c0ccfe1c2c19e",
+      "lfs_sha256": "902a296d88fcfd3ff2045ccaf4f6b4079383288ccd5f73d472771cde330fe79d",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00014-of-00048.safetensors"
+    },
+    {
+      "path": "model-00015-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "4df7d2c831eac0541dd21518fe8827590e94a150",
+      "lfs_sha256": "cb6b96588fc0d1d69c70522dd264fe7b82bf9815446c241a7cfd58355f5918c8",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00015-of-00048.safetensors"
+    },
+    {
+      "path": "model-00016-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "86425026139b78419eecc55569d85ec72e093da6",
+      "lfs_sha256": "a3a0be365f5b8e2789fff0915aebbb3d091c26a25cfce172b9065650dd0ac7d4",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00016-of-00048.safetensors"
+    },
+    {
+      "path": "model-00017-of-00048.safetensors",
+      "bytes": 7431659496,
+      "git_blob_sha1": "2a265e84470cf57c74600b834fd9bbb8d707a79c",
+      "lfs_sha256": "c425b56d0f3fc631689c87df2d3bc2698f570cfa8da4b61106bdbb5d32fc4e05",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00017-of-00048.safetensors"
+    },
+    {
+      "path": "model-00018-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "e55d0b7da10dba0f399c9be8b5f1d4a63c031b5d",
+      "lfs_sha256": "ebc86dbca50f58b4913008f7c3c3b3069c98464c539e60c0d3bcb185852ef426",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00018-of-00048.safetensors"
+    },
+    {
+      "path": "model-00019-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "7cb4f977232cac5a7c13ddf7f2e538198571c39d",
+      "lfs_sha256": "d4d69bff568a4a2c1d3381fabd6f6b473c5d942d53500fe6639e05ec2e5b4f20",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00019-of-00048.safetensors"
+    },
+    {
+      "path": "model-00020-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "11ca9d48b01a2ac998e2dbd543d758af0ddbed16",
+      "lfs_sha256": "f1d8459d40f458730329d52b1a2453c999129439e2f4716a267096f805f61503",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00020-of-00048.safetensors"
+    },
+    {
+      "path": "model-00021-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "8e80df13fe93bbf5b51dd772b652074c8febca02",
+      "lfs_sha256": "ebb3febc8a9b83c6fd2a84d7374fc8657b48ef246e27c1aa009bbd6e408eba71",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00021-of-00048.safetensors"
+    },
+    {
+      "path": "model-00022-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "ce16150b2d75c3c935d73605ff90c5ccdcaa4228",
+      "lfs_sha256": "9cc069f5cbacfa90873483c0094f99e0f66a69b9d87c6065e9ff9c0e7135f528",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00022-of-00048.safetensors"
+    },
+    {
+      "path": "model-00023-of-00048.safetensors",
+      "bytes": 7426416464,
+      "git_blob_sha1": "b29c785337863daffa6917c2436be69e398dbfe0",
+      "lfs_sha256": "e41cbabe3a0e796035d06a56a25800e7d1695f99ac23a46f651493b61fb0638f",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00023-of-00048.safetensors"
+    },
+    {
+      "path": "model-00024-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "3aac83178085d06773c0adb7ad90c9c251b6c678",
+      "lfs_sha256": "93bee8dc4c173c30dd9088c07ec045e000d3db6b67b2085b6096917d26d2f174",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00024-of-00048.safetensors"
+    },
+    {
+      "path": "model-00025-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "274b87f5a5f09494745d8c3e58cc62df522377b9",
+      "lfs_sha256": "ae6b2c82e2767ab5358c6f1d89bb18e1759a378c6ecf069131841d3a67949ba2",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00025-of-00048.safetensors"
+    },
+    {
+      "path": "model-00026-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "e08a55a77eb5ca3297306cb744201b1e6b978c8d",
+      "lfs_sha256": "3d976961df8dea1e120b0b16954560e65e29075bd7ad2b9dcf604b4191292d44",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00026-of-00048.safetensors"
+    },
+    {
+      "path": "model-00027-of-00048.safetensors",
+      "bytes": 7421040776,
+      "git_blob_sha1": "e9bd9c2e8be573885c702aa6d058b34b30e75de8",
+      "lfs_sha256": "37f8a31b4028620c4d13ba8456b06b7991e0b50f139a5d7373bfd68193d7a21c",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00027-of-00048.safetensors"
+    },
+    {
+      "path": "model-00028-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "0bb4f33dfb0cc85c2e142fe5f865ecca59cc8aaf",
+      "lfs_sha256": "d69164c929011de01fd056e00085aa2ebf0084306e150ced1bbcfd41c8bb1de8",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00028-of-00048.safetensors"
+    },
+    {
+      "path": "model-00029-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "c1c3a7c692970adff490b1b42c5eb379f196d5bb",
+      "lfs_sha256": "71511f688a5cfa15a658c81b0f0df0edf53d3ae8ac3c54e83e4f3d874a913472",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00029-of-00048.safetensors"
+    },
+    {
+      "path": "model-00030-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "6f04721e418295d35127ea9ddf2a5ac064b25013",
+      "lfs_sha256": "73831510b67f22b373741becaa685ee8080db9fadfac703704349601cbae7fc6",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00030-of-00048.safetensors"
+    },
+    {
+      "path": "model-00031-of-00048.safetensors",
+      "bytes": 7421040776,
+      "git_blob_sha1": "084798522018666cda86ae634a9fe17752abc659",
+      "lfs_sha256": "8f9680c45c0e87def7de7468b28d343b77af7a0ada07e10d1ade1dcfc88f1606",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00031-of-00048.safetensors"
+    },
+    {
+      "path": "model-00032-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "3b057890ee86733681aba9530c0c44f3fb1f99dd",
+      "lfs_sha256": "a13ade4ee9a7b4c6baa8d4a7bc204ed5b914fedbf6a7e45703f3fee4d319477d",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00032-of-00048.safetensors"
+    },
+    {
+      "path": "model-00033-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "4b6bc7d6ae892cf4d4f772e3dad206840bb20d46",
+      "lfs_sha256": "a5211d61171414008446586a32192e49a1bd0f36e79e91ea549401c3e96ea241",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00033-of-00048.safetensors"
+    },
+    {
+      "path": "model-00034-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "bcd8a91b16d136ffd1b84acf890f3f2580da31bd",
+      "lfs_sha256": "979583c805734a65876758e27746b424d7f9c70c7809d50d20c853968d3aa72b",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00034-of-00048.safetensors"
+    },
+    {
+      "path": "model-00035-of-00048.safetensors",
+      "bytes": 7395337384,
+      "git_blob_sha1": "9daaf6b72f28affb939579e236cb8449f3585b83",
+      "lfs_sha256": "7049e2aa8f5794c49594f8bb701ed3411c11756927414afc4f666d4afd1b0089",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00035-of-00048.safetensors"
+    },
+    {
+      "path": "model-00036-of-00048.safetensors",
+      "bytes": 7389761368,
+      "git_blob_sha1": "93f3c9ec7f5b7d28df9ca32a839bdcf7e499514a",
+      "lfs_sha256": "cb01af9751c156588ccd9f0898ff361595e185cd9663b071a10037c5c752f133",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00036-of-00048.safetensors"
+    },
+    {
+      "path": "model-00037-of-00048.safetensors",
+      "bytes": 7389761368,
+      "git_blob_sha1": "1370167932fb909851194ecd0460522d761df104",
+      "lfs_sha256": "e95b4431c7ea5829119b98d8d68426046106cad4b2ad5a493402f3c386624ee0",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00037-of-00048.safetensors"
+    },
+    {
+      "path": "model-00038-of-00048.safetensors",
+      "bytes": 7389761368,
+      "git_blob_sha1": "ffc652b617950cd152fa502429e693c4306577f2",
+      "lfs_sha256": "1edf55fee4499cff6fef73c341526c4bc6b76cf2ee20942f35bfa76734913bf6",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00038-of-00048.safetensors"
+    },
+    {
+      "path": "model-00039-of-00048.safetensors",
+      "bytes": 7395337384,
+      "git_blob_sha1": "fc0ef66c120018f2d60792e4aa0040cdf3db2010",
+      "lfs_sha256": "53bd0e3ede2b51a2699ec143dd871fe3c6bd565c063585ab363cb2b2308036ab",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00039-of-00048.safetensors"
+    },
+    {
+      "path": "model-00040-of-00048.safetensors",
+      "bytes": 7389761368,
+      "git_blob_sha1": "d06d6ba4d881d5759462df4462178659632dc6c5",
+      "lfs_sha256": "376d9b32f3cd9de363dd0e66fb62b9cb4c6c1e3c0a7241cd7b5eeecbff66fb3e",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00040-of-00048.safetensors"
+    },
+    {
+      "path": "model-00041-of-00048.safetensors",
+      "bytes": 7389761368,
+      "git_blob_sha1": "c44decc3b435c21142cf397ffa4b5d4000b0e6ac",
+      "lfs_sha256": "71d18457aaf48c60dd75b32baf6f550530edc30f0d7505e2311d44cc8480708a",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00041-of-00048.safetensors"
+    },
+    {
+      "path": "model-00042-of-00048.safetensors",
+      "bytes": 7389761368,
+      "git_blob_sha1": "2f0c2600bdc5c591536f22598a859c268256ab56",
+      "lfs_sha256": "85330b69167dabf8e01c94210f2eec692a97c78709f5435610bc99b552c8e880",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00042-of-00048.safetensors"
+    },
+    {
+      "path": "model-00043-of-00048.safetensors",
+      "bytes": 1323837624,
+      "git_blob_sha1": "db63853bde2f4dfea2be9ec37bd7a1e48a24e919",
+      "lfs_sha256": "e9de22078362651dfacdf0ecebff2699c33653983446eef678b522227479dedc",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00043-of-00048.safetensors"
+    },
+    {
+      "path": "model-00044-of-00048.safetensors",
+      "bytes": 2652728736,
+      "git_blob_sha1": "d0891d3c6980c091ea93368b6ee91c75c44de215",
+      "lfs_sha256": "bcd15715bae3ddf00fd24d85e3291785a61de8bedaf987edc0ee44c7ca70baf1",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00044-of-00048.safetensors"
+    },
+    {
+      "path": "model-00045-of-00048.safetensors",
+      "bytes": 2573998176,
+      "git_blob_sha1": "bd4a10b42ed2de388b159eb5a7609108f679b828",
+      "lfs_sha256": "03776448a589f3c54040c13992d6861c9a97863c06f9e3e1e6594bc789b51d6e",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00045-of-00048.safetensors"
+    },
+    {
+      "path": "model-00046-of-00048.safetensors",
+      "bytes": 2706402896,
+      "git_blob_sha1": "82177135ea7b7e8bc2d37b9414b93a03f759a211",
+      "lfs_sha256": "2e165d944b2cbec1792e8187f938c2e14fdb4e8e38c6361b989050702e1914d1",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00046-of-00048.safetensors"
+    },
+    {
+      "path": "model-00047-of-00048.safetensors",
+      "bytes": 101535150936,
+      "git_blob_sha1": "09f6c36d8715df9ddaee03f1f3b075973899ecf9",
+      "lfs_sha256": "d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00047-of-00048.safetensors"
+    },
+    {
+      "path": "model-00048-of-00048.safetensors",
+      "bytes": 101537926640,
+      "git_blob_sha1": "fea5727fa383b877274c8fb9a1044e610a038dbd",
+      "lfs_sha256": "56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00048-of-00048.safetensors"
+    }
+  ],
+  "files": [
+    {
+      "path": ".gitattributes",
+      "bytes": 1604,
+      "git_blob_sha1": "325304855d25230900fa21ff9c314ce8729617bf"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 1084,
+      "git_blob_sha1": "d62e3bef9f054f21b7fc616365850fbf879a99ff"
+    },
+    {
+      "path": "README.md",
+      "bytes": 5784,
+      "git_blob_sha1": "2b9b45d637175e7ebb534cd10939a5c743f5f44f"
+    },
+    {
+      "path": "assets/dsv41_pareto.png",
+      "bytes": 243913,
+      "git_blob_sha1": "d0f5f0308b5789f7c9e841356908d7b14a243093",
+      "lfs_sha256": "53ec0bf0ac208bce6575d0964900487cd1896142415c289e7e12776f5a57d258"
+    },
+    {
+      "path": "chat_template.jinja",
+      "bytes": 17077,
+      "git_blob_sha1": "5498381d08fde2c6fcec130b64e887be3643e99d"
+    },
+    {
+      "path": "config.json",
+      "bytes": 3311,
+      "git_blob_sha1": "09917a9139b22d5bf8be52132787f435147b1020"
+    },
+    {
+      "path": "encoding/README.md",
+      "bytes": 12901,
+      "git_blob_sha1": "b3955ccca330bf04885a5033d2eeb88fcd965cfc"
+    },
+    {
+      "path": "encoding/encoding.py",
+      "bytes": 43858,
+      "git_blob_sha1": "0aad41765a1828cdb11b0fe80e3cb80fd335b8ea"
+    },
+    {
+      "path": "encoding/test_encoding.py",
+      "bytes": 24139,
+      "git_blob_sha1": "6106636596920bf30b1a0a99179c34016794cacf"
+    },
+    {
+      "path": "encoding/tests/test_input_1.json",
+      "bytes": 2761,
+      "git_blob_sha1": "c7435727e24c5f7b5cf28b470cf03814101eb37a"
+    },
+    {
+      "path": "encoding/tests/test_input_2.json",
+      "bytes": 527,
+      "git_blob_sha1": "132bb05a51e79204324f160cfde2880b5d0077ba"
+    },
+    {
+      "path": "encoding/tests/test_input_3.json",
+      "bytes": 2554,
+      "git_blob_sha1": "6d2612113c71fb9a897255ec694b7b8a41d0432b"
+    },
+    {
+      "path": "encoding/tests/test_input_4.json",
+      "bytes": 712,
+      "git_blob_sha1": "86cd1f0a68075a412654ea10f9558c69162b271a"
+    },
+    {
+      "path": "encoding/tests/test_input_5.json",
+      "bytes": 1143,
+      "git_blob_sha1": "2a2fa6a89e8118e896ec47abcc5bda30789e6532"
+    },
+    {
+      "path": "encoding/tests/test_output_1.txt",
+      "bytes": 2476,
+      "git_blob_sha1": "3dc9bfe936d251bf69f6db738d1302bfa8c4c705"
+    },
+    {
+      "path": "encoding/tests/test_output_2.txt",
+      "bytes": 294,
+      "git_blob_sha1": "78eb6be5de6f3cda7c5065b3c3bd01bac28ef1dc"
+    },
+    {
+      "path": "encoding/tests/test_output_3.txt",
+      "bytes": 2481,
+      "git_blob_sha1": "90b2b6b74beaa471dfbbba1d7e7a5eb88c9e7da0"
+    },
+    {
+      "path": "encoding/tests/test_output_4.txt",
+      "bytes": 574,
+      "git_blob_sha1": "efad296eb4ff95754f322476db4d26e72682a586"
+    },
+    {
+      "path": "encoding/tests/test_output_5.txt",
+      "bytes": 408,
+      "git_blob_sha1": "a130bcc2c5682c94b6fd5194def54209f1794939"
+    },
+    {
+      "path": "inference/README.md",
+      "bytes": 2029,
+      "git_blob_sha1": "e0b1d6ddfb4ab06a0dc9b4542826e6d7aa07a77c"
+    },
+    {
+      "path": "inference/config.json",
+      "bytes": 1982,
+      "git_blob_sha1": "7a915cc69e21abbc6d7fb939cef5d09c72aa0d24"
+    },
+    {
+      "path": "inference/convert.py",
+      "bytes": 9458,
+      "git_blob_sha1": "61bd2943648920ce599c4c86dc9bf6316e152fe8"
+    },
+    {
+      "path": "inference/engram.py",
+      "bytes": 8138,
+      "git_blob_sha1": "a36bc6c6b8cbf2d3dbac850863c23b55a7ecb5c7"
+    },
+    {
+      "path": "inference/examples/example.txt",
+      "bytes": 332,
+      "git_blob_sha1": "9200d36c90f601c0648ee23279abbb29b2228f13"
+    },
+    {
+      "path": "inference/examples/example_harmony.json",
+      "bytes": 2156,
+      "git_blob_sha1": "fae1c2608f8e5b980fcc9dc311cda8e345ecde1c"
+    },
+    {
+      "path": "inference/examples/images/carrots.jpeg",
+      "bytes": 212495,
+      "git_blob_sha1": "3b0226496452fe654ec305a3a42ef9a95cf47cfe",
+      "lfs_sha256": "5df896a4a07e127281c60fc957f8b3d73f4735b3258a0bf762b4383557f8fa9a"
+    },
+    {
+      "path": "inference/examples/images/corn.jpeg",
+      "bytes": 56122,
+      "git_blob_sha1": "6da7293d49dd0949bb5e9337f96090eb2025adf1",
+      "lfs_sha256": "251fe7ad58f44db139a6af5ed489e027eca93ae60878b83f3e709c7d6f0112a1"
+    },
+    {
+      "path": "inference/generate.py",
+      "bytes": 8781,
+      "git_blob_sha1": "f33a09951cefea7584d477101a3dc50cb053cb79"
+    },
+    {
+      "path": "inference/image_processor.py",
+      "bytes": 7927,
+      "git_blob_sha1": "b7ae3ba9e157af2d89c2efb3da54293bc44b52df"
+    },
+    {
+      "path": "inference/kernel.py",
+      "bytes": 23790,
+      "git_blob_sha1": "6fa7bd5aafbe1bc62887080963cc9fdd838d89f5"
+    },
+    {
+      "path": "inference/model.py",
+      "bytes": 61669,
+      "git_blob_sha1": "46cc8310bb64852f3c36c9cc5dd13d47acabf6ee"
+    },
+    {
+      "path": "inference/requirements.txt",
+      "bytes": 98,
+      "git_blob_sha1": "0ac24b86509757adc25e0d7518b16fffbf81a5b1"
+    },
+    {
+      "path": "inference/run.sh",
+      "bytes": 1759,
+      "git_blob_sha1": "e2d52080a88d3053d963bac4bba75116ce73aed4"
+    },
+    {
+      "path": "inference/vision.py",
+      "bytes": 4457,
+      "git_blob_sha1": "77af0bdef9f4649edebac2876cd1df50a147ce98"
+    },
+    {
+      "path": "model-00001-of-00048.safetensors",
+      "bytes": 148030088,
+      "git_blob_sha1": "c8aa56b0c331bed492316cd339805e83c2835902",
+      "lfs_sha256": "17a6baca72a616b1de7f0764b0a28795d8478f4e87542b98a3255916963afab5",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00001-of-00048.safetensors"
+    },
+    {
+      "path": "model-00002-of-00048.safetensors",
+      "bytes": 1323858272,
+      "git_blob_sha1": "0d70f9a9285d55838b309409d770abd6ac1b80ee",
+      "lfs_sha256": "c388fc7b24d9ebb91ce7867ddb3209aa3f198313b0db24f9f393ede6f1b9ada6",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00002-of-00048.safetensors"
+    },
+    {
+      "path": "model-00003-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "a53c6204dd4085bc7a369673c04e7abddd23167d",
+      "lfs_sha256": "d21bd1bb0ff01b653ff96d485b87cde9ad04d1d79dd9b601deb4a8c6ab3e9eab",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00003-of-00048.safetensors"
+    },
+    {
+      "path": "model-00004-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "7d8e3e28895663eb6aa90f56c77420dc9be1eb96",
+      "lfs_sha256": "df9647aaa1024f208a66fd2cbdab56988667a95570400642f5d89a79d5adc941",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00004-of-00048.safetensors"
+    },
+    {
+      "path": "model-00005-of-00048.safetensors",
+      "bytes": 7431657144,
+      "git_blob_sha1": "a6e1f0c4105caaedf3a0938234f7da987f0f6380",
+      "lfs_sha256": "a9e7c1cb22dbd26e8445bbd0eca09fcfc3aa7b18da6ec61a12f7ff27fa7dd1d9",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00005-of-00048.safetensors"
+    },
+    {
+      "path": "model-00006-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "55e833a2a9b6521b2ccd6e83beac441d2e97bbfd",
+      "lfs_sha256": "49d6fa14c06071d4cddd2968172b786c748f803ea0077e60123c257552153111",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00006-of-00048.safetensors"
+    },
+    {
+      "path": "model-00007-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "0cd1f35145f2a80c5f9581dd60ee7c856f1898dc",
+      "lfs_sha256": "35b724ce3b1b892b623b4f12905d82a0334d823db60c631ff8473d574fe32d7b",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00007-of-00048.safetensors"
+    },
+    {
+      "path": "model-00008-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "b9334edcfb46bdddf7d5a80f109e31c1561bcfd4",
+      "lfs_sha256": "d48a9f1e7bcbf5e3ea84cdfa5aea50f294dce0b940d4c886045db6edebee2854",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00008-of-00048.safetensors"
+    },
+    {
+      "path": "model-00009-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "51626e0e1a5b84cf39d0bfe72302bb70abe061be",
+      "lfs_sha256": "3abbfa827334ceff204f34b96068d67f0495a08e0b9f3262229d90d9b9dc2ab7",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00009-of-00048.safetensors"
+    },
+    {
+      "path": "model-00010-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "83c127ca324afefd0c591d47ddef813ecb967886",
+      "lfs_sha256": "dc7810691df8e6e93b3a64da50ca5d97ad4319b3bb846871a6dae1d487e3e7fa",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00010-of-00048.safetensors"
+    },
+    {
+      "path": "model-00011-of-00048.safetensors",
+      "bytes": 7431657144,
+      "git_blob_sha1": "1b7e2647536b25b50c7810f6b73c9b7e07fcde0a",
+      "lfs_sha256": "38b50133df308b1d4d2a77f85d3ee26daf5fff2f1249eaa3dbe3ba364d2cfb5f",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00011-of-00048.safetensors"
+    },
+    {
+      "path": "model-00012-of-00048.safetensors",
+      "bytes": 7415462408,
+      "git_blob_sha1": "cdba95d9e03a5c82ef93446b5260bbb94562f307",
+      "lfs_sha256": "1b27622a7f1740771435df52274a57f3d7226b47c0b85966254457001064057c",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00012-of-00048.safetensors"
+    },
+    {
+      "path": "model-00013-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "ff0a8d1975e1fada5acc63255a1d8cbd2a855861",
+      "lfs_sha256": "035360a9e75f801a36cdc8d058a8fc50c4ac6fee870d00abb15c5d6b71bbf95b",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00013-of-00048.safetensors"
+    },
+    {
+      "path": "model-00014-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "cff7a956c8fea08d32a69232aa3c0ccfe1c2c19e",
+      "lfs_sha256": "902a296d88fcfd3ff2045ccaf4f6b4079383288ccd5f73d472771cde330fe79d",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00014-of-00048.safetensors"
+    },
+    {
+      "path": "model-00015-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "4df7d2c831eac0541dd21518fe8827590e94a150",
+      "lfs_sha256": "cb6b96588fc0d1d69c70522dd264fe7b82bf9815446c241a7cfd58355f5918c8",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00015-of-00048.safetensors"
+    },
+    {
+      "path": "model-00016-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "86425026139b78419eecc55569d85ec72e093da6",
+      "lfs_sha256": "a3a0be365f5b8e2789fff0915aebbb3d091c26a25cfce172b9065650dd0ac7d4",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00016-of-00048.safetensors"
+    },
+    {
+      "path": "model-00017-of-00048.safetensors",
+      "bytes": 7431659496,
+      "git_blob_sha1": "2a265e84470cf57c74600b834fd9bbb8d707a79c",
+      "lfs_sha256": "c425b56d0f3fc631689c87df2d3bc2698f570cfa8da4b61106bdbb5d32fc4e05",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00017-of-00048.safetensors"
+    },
+    {
+      "path": "model-00018-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "e55d0b7da10dba0f399c9be8b5f1d4a63c031b5d",
+      "lfs_sha256": "ebc86dbca50f58b4913008f7c3c3b3069c98464c539e60c0d3bcb185852ef426",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00018-of-00048.safetensors"
+    },
+    {
+      "path": "model-00019-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "7cb4f977232cac5a7c13ddf7f2e538198571c39d",
+      "lfs_sha256": "d4d69bff568a4a2c1d3381fabd6f6b473c5d942d53500fe6639e05ec2e5b4f20",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00019-of-00048.safetensors"
+    },
+    {
+      "path": "model-00020-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "11ca9d48b01a2ac998e2dbd543d758af0ddbed16",
+      "lfs_sha256": "f1d8459d40f458730329d52b1a2453c999129439e2f4716a267096f805f61503",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00020-of-00048.safetensors"
+    },
+    {
+      "path": "model-00021-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "8e80df13fe93bbf5b51dd772b652074c8febca02",
+      "lfs_sha256": "ebb3febc8a9b83c6fd2a84d7374fc8657b48ef246e27c1aa009bbd6e408eba71",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00021-of-00048.safetensors"
+    },
+    {
+      "path": "model-00022-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "ce16150b2d75c3c935d73605ff90c5ccdcaa4228",
+      "lfs_sha256": "9cc069f5cbacfa90873483c0094f99e0f66a69b9d87c6065e9ff9c0e7135f528",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00022-of-00048.safetensors"
+    },
+    {
+      "path": "model-00023-of-00048.safetensors",
+      "bytes": 7426416464,
+      "git_blob_sha1": "b29c785337863daffa6917c2436be69e398dbfe0",
+      "lfs_sha256": "e41cbabe3a0e796035d06a56a25800e7d1695f99ac23a46f651493b61fb0638f",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00023-of-00048.safetensors"
+    },
+    {
+      "path": "model-00024-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "3aac83178085d06773c0adb7ad90c9c251b6c678",
+      "lfs_sha256": "93bee8dc4c173c30dd9088c07ec045e000d3db6b67b2085b6096917d26d2f174",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00024-of-00048.safetensors"
+    },
+    {
+      "path": "model-00025-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "274b87f5a5f09494745d8c3e58cc62df522377b9",
+      "lfs_sha256": "ae6b2c82e2767ab5358c6f1d89bb18e1759a378c6ecf069131841d3a67949ba2",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00025-of-00048.safetensors"
+    },
+    {
+      "path": "model-00026-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "e08a55a77eb5ca3297306cb744201b1e6b978c8d",
+      "lfs_sha256": "3d976961df8dea1e120b0b16954560e65e29075bd7ad2b9dcf604b4191292d44",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00026-of-00048.safetensors"
+    },
+    {
+      "path": "model-00027-of-00048.safetensors",
+      "bytes": 7421040776,
+      "git_blob_sha1": "e9bd9c2e8be573885c702aa6d058b34b30e75de8",
+      "lfs_sha256": "37f8a31b4028620c4d13ba8456b06b7991e0b50f139a5d7373bfd68193d7a21c",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00027-of-00048.safetensors"
+    },
+    {
+      "path": "model-00028-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "0bb4f33dfb0cc85c2e142fe5f865ecca59cc8aaf",
+      "lfs_sha256": "d69164c929011de01fd056e00085aa2ebf0084306e150ced1bbcfd41c8bb1de8",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00028-of-00048.safetensors"
+    },
+    {
+      "path": "model-00029-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "c1c3a7c692970adff490b1b42c5eb379f196d5bb",
+      "lfs_sha256": "71511f688a5cfa15a658c81b0f0df0edf53d3ae8ac3c54e83e4f3d874a913472",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00029-of-00048.safetensors"
+    },
+    {
+      "path": "model-00030-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "6f04721e418295d35127ea9ddf2a5ac064b25013",
+      "lfs_sha256": "73831510b67f22b373741becaa685ee8080db9fadfac703704349601cbae7fc6",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00030-of-00048.safetensors"
+    },
+    {
+      "path": "model-00031-of-00048.safetensors",
+      "bytes": 7421040776,
+      "git_blob_sha1": "084798522018666cda86ae634a9fe17752abc659",
+      "lfs_sha256": "8f9680c45c0e87def7de7468b28d343b77af7a0ada07e10d1ade1dcfc88f1606",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00031-of-00048.safetensors"
+    },
+    {
+      "path": "model-00032-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "3b057890ee86733681aba9530c0c44f3fb1f99dd",
+      "lfs_sha256": "a13ade4ee9a7b4c6baa8d4a7bc204ed5b914fedbf6a7e45703f3fee4d319477d",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00032-of-00048.safetensors"
+    },
+    {
+      "path": "model-00033-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "4b6bc7d6ae892cf4d4f772e3dad206840bb20d46",
+      "lfs_sha256": "a5211d61171414008446586a32192e49a1bd0f36e79e91ea549401c3e96ea241",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00033-of-00048.safetensors"
+    },
+    {
+      "path": "model-00034-of-00048.safetensors",
+      "bytes": 7415464752,
+      "git_blob_sha1": "bcd8a91b16d136ffd1b84acf890f3f2580da31bd",
+      "lfs_sha256": "979583c805734a65876758e27746b424d7f9c70c7809d50d20c853968d3aa72b",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00034-of-00048.safetensors"
+    },
+    {
+      "path": "model-00035-of-00048.safetensors",
+      "bytes": 7395337384,
+      "git_blob_sha1": "9daaf6b72f28affb939579e236cb8449f3585b83",
+      "lfs_sha256": "7049e2aa8f5794c49594f8bb701ed3411c11756927414afc4f666d4afd1b0089",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00035-of-00048.safetensors"
+    },
+    {
+      "path": "model-00036-of-00048.safetensors",
+      "bytes": 7389761368,
+      "git_blob_sha1": "93f3c9ec7f5b7d28df9ca32a839bdcf7e499514a",
+      "lfs_sha256": "cb01af9751c156588ccd9f0898ff361595e185cd9663b071a10037c5c752f133",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00036-of-00048.safetensors"
+    },
+    {
+      "path": "model-00037-of-00048.safetensors",
+      "bytes": 7389761368,
+      "git_blob_sha1": "1370167932fb909851194ecd0460522d761df104",
+      "lfs_sha256": "e95b4431c7ea5829119b98d8d68426046106cad4b2ad5a493402f3c386624ee0",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00037-of-00048.safetensors"
+    },
+    {
+      "path": "model-00038-of-00048.safetensors",
+      "bytes": 7389761368,
+      "git_blob_sha1": "ffc652b617950cd152fa502429e693c4306577f2",
+      "lfs_sha256": "1edf55fee4499cff6fef73c341526c4bc6b76cf2ee20942f35bfa76734913bf6",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00038-of-00048.safetensors"
+    },
+    {
+      "path": "model-00039-of-00048.safetensors",
+      "bytes": 7395337384,
+      "git_blob_sha1": "fc0ef66c120018f2d60792e4aa0040cdf3db2010",
+      "lfs_sha256": "53bd0e3ede2b51a2699ec143dd871fe3c6bd565c063585ab363cb2b2308036ab",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00039-of-00048.safetensors"
+    },
+    {
+      "path": "model-00040-of-00048.safetensors",
+      "bytes": 7389761368,
+      "git_blob_sha1": "d06d6ba4d881d5759462df4462178659632dc6c5",
+      "lfs_sha256": "376d9b32f3cd9de363dd0e66fb62b9cb4c6c1e3c0a7241cd7b5eeecbff66fb3e",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00040-of-00048.safetensors"
+    },
+    {
+      "path": "model-00041-of-00048.safetensors",
+      "bytes": 7389761368,
+      "git_blob_sha1": "c44decc3b435c21142cf397ffa4b5d4000b0e6ac",
+      "lfs_sha256": "71d18457aaf48c60dd75b32baf6f550530edc30f0d7505e2311d44cc8480708a",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00041-of-00048.safetensors"
+    },
+    {
+      "path": "model-00042-of-00048.safetensors",
+      "bytes": 7389761368,
+      "git_blob_sha1": "2f0c2600bdc5c591536f22598a859c268256ab56",
+      "lfs_sha256": "85330b69167dabf8e01c94210f2eec692a97c78709f5435610bc99b552c8e880",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00042-of-00048.safetensors"
+    },
+    {
+      "path": "model-00043-of-00048.safetensors",
+      "bytes": 1323837624,
+      "git_blob_sha1": "db63853bde2f4dfea2be9ec37bd7a1e48a24e919",
+      "lfs_sha256": "e9de22078362651dfacdf0ecebff2699c33653983446eef678b522227479dedc",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00043-of-00048.safetensors"
+    },
+    {
+      "path": "model-00044-of-00048.safetensors",
+      "bytes": 2652728736,
+      "git_blob_sha1": "d0891d3c6980c091ea93368b6ee91c75c44de215",
+      "lfs_sha256": "bcd15715bae3ddf00fd24d85e3291785a61de8bedaf987edc0ee44c7ca70baf1",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00044-of-00048.safetensors"
+    },
+    {
+      "path": "model-00045-of-00048.safetensors",
+      "bytes": 2573998176,
+      "git_blob_sha1": "bd4a10b42ed2de388b159eb5a7609108f679b828",
+      "lfs_sha256": "03776448a589f3c54040c13992d6861c9a97863c06f9e3e1e6594bc789b51d6e",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00045-of-00048.safetensors"
+    },
+    {
+      "path": "model-00046-of-00048.safetensors",
+      "bytes": 2706402896,
+      "git_blob_sha1": "82177135ea7b7e8bc2d37b9414b93a03f759a211",
+      "lfs_sha256": "2e165d944b2cbec1792e8187f938c2e14fdb4e8e38c6361b989050702e1914d1",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00046-of-00048.safetensors"
+    },
+    {
+      "path": "model-00047-of-00048.safetensors",
+      "bytes": 101535150936,
+      "git_blob_sha1": "09f6c36d8715df9ddaee03f1f3b075973899ecf9",
+      "lfs_sha256": "d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00047-of-00048.safetensors"
+    },
+    {
+      "path": "model-00048-of-00048.safetensors",
+      "bytes": 101537926640,
+      "git_blob_sha1": "fea5727fa383b877274c8fb9a1044e610a038dbd",
+      "lfs_sha256": "56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/model-00048-of-00048.safetensors"
+    },
+    {
+      "path": "model.safetensors.index.json",
+      "bytes": 7470294,
+      "git_blob_sha1": "7c538bca9818b46aadcfd97986417d1848ac1d7f"
+    },
+    {
+      "path": "tokenizer.json",
+      "bytes": 6367257,
+      "git_blob_sha1": "6a15814dd25c934028034531da744c689f87ff21"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "bytes": 801,
+      "git_blob_sha1": "f3dad388a2bbfd6a8605bd02754acd86d9ca5112"
+    }
+  ],
+  "references": {
+    "inference_reference": {
+      "source": "inference/",
+      "entry": "inference/generate.py",
+      "readme": "inference/README.md",
+      "conversion": "inference/convert.py",
+      "model": "inference/model.py",
+      "kernel": "inference/kernel.py"
+    },
+    "transformers_note": "config.json transformers_version 5.6.0; official inference/ directory is the pinned reference implementation; actual Transformers wheel/source class execution not verified locally."
+  },
+  "unknowns": [
+    "Exact FP4 packing order and UE8M0 scale application must be read from inference/kernel.py and verified numerically; header shapes/dtypes alone do not prove dequant semantics.",
+    "No official GGUF release or quantized alternate artifact was identified in the official repo; community quantizations if any are not pinned here.",
+    "Free hosted storage/RAM for the 475.249 GiB artifact or any conversion output is unverified and implausible on standard free tiers.",
+    "No DeepSeek execution, tokenizer parity, or kernel implementation exists in rustllm yet."
+  ]
+}

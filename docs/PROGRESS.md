@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: M04 — prepare/run fixed-cap paired old-vs-experimental-policy comparison (repetition/policy switch support can be implemented locally; actual measurements require authorized free hosted cgroup runs and are BLOCKED: infrastructure). M05 follows M04 only after measured results; I02 is BLOCKED: infrastructure (preflight/workflow saved), so I03–I05 remain blocked; D01 metadata feasibility and R01/R02 local work can proceed independently; R03 waits for evidence/review.
+NEXT: I03 prerequisite — implement real Qwen4 Q4_K_M mixed-quant tensor binding (Q4_K/Q8_0/BF16/F32/IQ4_NL) with synthetic quantized fixtures and no per-token allocation while hosted reference execution stays BLOCKED: infrastructure (I02); M04 local paired-benchmark support and R01/R02 remain independent; D01 feasibility is DONE and DeepSeek D02+ full-model validation is BLOCKED: storage/infrastructure.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -430,4 +430,27 @@ Expected vs observed; first discrepancy if any:
 Remaining risk or blocker:
 - BLOCKED: infrastructure: no verified authorized free host with enough disk/RAM/time for artifact + pinned full reference; I03 real generation also requires real Q4_K_M weight binding (I01 uses FP32 views) and I02 resolution. I04/I05 follow I03. M04/M05 hosted measurements blocked; R01–R03/D01+ queued.
 NEXT: M04 local preparation or D01 metadata feasibility/R01/R02 independent work; M04/M05 measurements and I03–I05 require authorized free hosted resources; I02 cannot be marked complete until hosted preflight/fetch/reference feasibility is executed.
+```
+
+```text
+Task / status / date: D01 — DeepSeek-V4.1-Flash-1214 storage/format feasibility and metadata pin / DONE (feasibility; execution BLOCKED: storage/format/infrastructure) / 2026-12-31
+Base commit and branch: be936e7 (I02 commit) / qwen4-q01-checkpoint
+Files changed: scripts/safetensors_inspect.py, scripts/test_safetensors_inspect.py, docs/deepseek/manifest.json, docs/deepseek/inventory.json, docs/deepseek/FEASIBILITY.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Official deepseek-ai/DeepSeek-V4.1-Flash-1214 revision 1589ebaad349c28fa53ee02584ff0b48c1728522 (MIT, public/ungated): 85 tree files, 510,311,320,090 B; 48 safetensors shards 510,296,712,944 B (475.251 GiB); index 96,085 weight_map entries and metadata.total_size 510,286,023,000 B; tokenizer.json 6,367,257 B; model.safetensors.index.json 7,470,294 B.
+- config.json quantization_config: fp8, activation_scheme dynamic, weight_block_size [32,32], scale_fmt ue8m0, expert_dtype fp4. Headers: 96,085 tensors, dtypes I8 47,232/278,585,671,680 B, F8_E4M3 357/204,015,223,296 B, F8_E8M0 47,589/23,563,015,184 B, BF16 520/3,952,883,712 B, F32 387/169,229,128 B. layers.engram 203,073,076,240 B (39.80%), layers.ffn.experts 288,777,830,400 B (56.59%). Two F8_E4M3 engram tables [384006168,256] and [384016682,256].
+- Pinned inference/convert.py FP4 table and packing: low nibble then high nibble along K, FP4 block=32 (1x32 scales), 2 FP4 per I8 byte; FP8 E4M3 uses 32x32 blocks with F8_E8M0 scales. No official GGUF; unsloth community repo revision d84dcdef7b153330554f89c54070152486b12b8f smallest UD-IQ1_S 232,979,612,925 B (216.98 GiB), UD-IQ2_XXS 279.84 GiB, UD-Q4_K_XL 472.04 GiB.
+Commands actually run and outcomes (including skips):
+- python3 scripts/safetensors_inspect.py manifest --manifest docs/deepseek/manifest.json --out docs/deepseek/inventory.json -> exit 0; all_checks_passed=true; 48 shards, 96,085 tensors, 510,296,712,944 file bytes, 510,286,023,000 payload bytes, 32 MiB cap; 144 Range requests / 10,689,992 response bytes; no tensor payload requested or saved.
+- python3 -m unittest discover -s scripts -p 'test_safetensors_inspect.py' -v -> 7 tests OK (valid mixed dtypes, duplicate keys, dtype/shape mismatch, gap/overlap/truncation, header cap, local manifest aggregation, size mismatch).
+- python3 -m unittest discover -s scripts -p 'test_*.py' -q -> 34 tests OK; python3 -m py_compile scripts/safetensors_inspect.py scripts/test_safetensors_inspect.py -> OK.
+- Skips/not run: no weights downloaded/converted/executed; no Rust changes/tests (not in D01 scope); no tokenizer parity/reference execution/hosted run.
+Expected vs observed; first discrepancy if any:
+- Expected official repo may offer a GGUF/text artifact; observed official repo provides only 48 safetensors shards + inference/encoding reference, no official GGUF. Community GGUF exists but is non-official and still 216.98 GiB minimum; not selected.
+- Expected HF API safetensors summary dtype/parameter counts to match raw headers; API summary lists BF16 1,976,441,856 / F32 42,307,282 / F8_E4M3 204,015,223,296 / I8 557,171,343,360 elements and omits F8_E8M0, while raw headers show I8 bytes 278,585,671,680 (two FP4 elements per byte explains 557B elements) and 23,563,015,184 scale bytes. Documented this distinction; no implementation bug.
+- Initial inspector test for dtype/shape mismatch accidentally constructed a valid 8-byte F32 tensor; test corrected to declare 4 bytes for shape [2], then 7 tests passed. No production parser discrepancy after test fix.
+Remaining risk or blocker:
+- BLOCKED: storage/format/infrastructure: 475.251 GiB official artifact (smallest community GGUF 216.98 GiB) cannot fit local 400 MB policy or verified free hosts; rustllm lacks DeepSeek config/tokenizer/safetensors loader, FP8/FP4/UE8M0 kernels, Engram, HC, compressed sparse attention/indexers, MoE/router, hybrid state, MTP/DSpark. No full-model validation.
+- Follow-on implementation can use synthetic pinned fixtures for format/kernels, but D02+ real-model validation requires authorized storage/infrastructure and a reference plan; no paid service used.
+NEXT: I03 prerequisite — wrap real Qwen4 Q4_K_M mixed-quant tensors (Q4_K/Q8_0/BF16/F32/IQ4_NL) for Qwen4 kernels with synthetic quantized fixtures and zero-allocation validation; hosted I02/I03 reference execution remains BLOCKED: infrastructure. M04 local prep and R01/R02 independent; D02+ DeepSeek full-model work BLOCKED: storage/infrastructure.
 ```
