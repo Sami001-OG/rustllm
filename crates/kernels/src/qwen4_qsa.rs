@@ -1145,6 +1145,36 @@ impl QsaBlockState {
             + self.tail_sin.len())
             * core::mem::size_of::<f32>()
     }
+
+    /// Exact heap payload bytes allocated by `QsaBlockState::new(config)`.
+    pub fn allocation_bytes(config: QsaBlockConfig) -> usize {
+        config.validate();
+        config.kv_cache_bytes() + config.indexer_state_bytes()
+    }
+
+    pub fn kv_keys(&self) -> &[f32] {
+        &self.kv_keys
+    }
+
+    pub fn kv_values(&self) -> &[f32] {
+        &self.kv_values
+    }
+
+    pub fn group_keys(&self) -> &[f32] {
+        &self.group_keys
+    }
+
+    pub fn tail_keys(&self) -> &[f32] {
+        &self.tail_keys
+    }
+
+    pub fn tail_cos(&self) -> &[f32] {
+        &self.tail_cos
+    }
+
+    pub fn tail_sin(&self) -> &[f32] {
+        &self.tail_sin
+    }
 }
 
 /// Preallocated trial scratch for one QSA block. Attention work is proportional
@@ -1224,8 +1254,37 @@ impl QsaBlockWorkspace {
         self.max_tokens
     }
 
+    /// Exact heap payload bytes allocated by `QsaBlockWorkspace::new(config, max_tokens)`.
+    pub fn allocation_bytes(config: QsaBlockConfig, max_tokens: usize) -> usize {
+        config.validate();
+        let t = max_tokens.max(1);
+        let width = config.selection_width();
+        let half = config.rotary_dim / 2;
+        let q_out = 2 * config.num_heads * config.head_dim;
+        let kv_out = config.num_kv_heads * config.head_dim;
+        let idx_out = (config.indexer_heads + config.indexer_kv_heads) * config.indexer_head_dim;
+        let head_dim = config.head_dim;
+        let nh = config.num_heads;
+        let f32_elems = half
+            + 2 * config.rotary_dim
+            + 2 * kv_out
+            + q_out
+            + idx_out
+            + 2 * nh * head_dim
+            + 2 * kv_out
+            + 2 * nh * head_dim
+            + config.indexer_heads * config.indexer_head_dim
+            + config.indexer_head_dim
+            + config.max_groups()
+            + nh * width;
+        f32_elems * core::mem::size_of::<f32>()
+            + config.group_budget() * core::mem::size_of::<usize>()
+            + config.max_groups() * core::mem::size_of::<bool>()
+            + t * width * core::mem::size_of::<i32>()
+    }
+
     pub fn scratch_bytes(&self) -> usize {
-        let elems = self.inv_freq.len()
+        let f32_elems = self.inv_freq.len()
             + self.cos.len()
             + self.sin.len()
             + self.k_out.len()
@@ -1239,13 +1298,13 @@ impl QsaBlockWorkspace {
             + self.last_indexer_q.len()
             + self.mean.len()
             + self.scores.len()
-            + self.group_order.len()
-            + self.used_groups.len()
-            + self.selected_indices.len()
             + self.attention_weights.len()
             + self.attention_output.len()
             + self.gated_output.len();
-        elems * core::mem::size_of::<f32>()
+        f32_elems * core::mem::size_of::<f32>()
+            + self.group_order.len() * core::mem::size_of::<usize>()
+            + self.used_groups.len() * core::mem::size_of::<bool>()
+            + self.selected_indices.len() * core::mem::size_of::<i32>()
     }
 }
 

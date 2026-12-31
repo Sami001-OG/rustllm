@@ -45,6 +45,10 @@ name = "qwen4_moe_zero_alloc"
 required-features = ["qwen4-moe"]
 
 [[test]]
+name = "qwen4_allocations"
+required-features = ["gdn", "qwen4-qsa", "qwen4-hc", "qwen4-ple", "qwen4-moe"]
+
+[[test]]
 name = "qwen4_hc_block"
 required-features = ["qwen4-hc"]
 

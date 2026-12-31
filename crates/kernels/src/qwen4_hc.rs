@@ -88,7 +88,13 @@ impl Qwen4HcWorkspace {
     }
 
     pub fn scratch_bytes(&self) -> usize {
-        (self.normed.len() + self.low.len() + self.gate.len()) * core::mem::size_of::<f32>()
+        let elems = self.normed.len() + self.low.len() + self.gate.len();
+        elems * core::mem::size_of::<f32>()
+    }
+
+    pub fn allocation_bytes(config: Qwen4HcConfig) -> usize {
+        config.validate();
+        (2 * config.hc_dim() + config.hc_lowrank) * core::mem::size_of::<f32>()
     }
 }
 

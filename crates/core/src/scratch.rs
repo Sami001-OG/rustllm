@@ -344,6 +344,153 @@ impl Scratch {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Qwen4 reusable hybrid workspaces + residual stream buffers (Q11)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "qwen4")]
+use crate::config::Qwen4Config;
+#[cfg(feature = "qwen4")]
+use crate::qwen4_shapes;
+#[cfg(feature = "qwen4")]
+use rustllm_kernels::gdn::GdnWorkspace;
+#[cfg(feature = "qwen4")]
+use rustllm_kernels::qwen4_hc::Qwen4HcWorkspace;
+#[cfg(feature = "qwen4")]
+use rustllm_kernels::qwen4_moe::Qwen4MoeWorkspace;
+#[cfg(feature = "qwen4")]
+use rustllm_kernels::qwen4_ple::PleWorkspace;
+#[cfg(feature = "qwen4")]
+use rustllm_kernels::qwen4_qsa::QsaBlockWorkspace;
+
+/// Preallocated Qwen4 hybrid workspaces. One workspace per block type is
+/// reused across every layer of that type (linear GDN layers share `gdn`,
+/// full-attention layers share `qsa`, PLE layers share `ple`, all layers
+/// share `hc`/`moe` and the batch-resident residual-stream buffers).
+#[cfg(feature = "qwen4")]
+pub struct Qwen4Scratch {
+    pub max_batch: usize,
+    pub max_seq: usize,
+    pub gdn: GdnWorkspace,
+    pub qsa: QsaBlockWorkspace,
+    pub ple: PleWorkspace,
+    pub hc: Qwen4HcWorkspace,
+    pub moe: Qwen4MoeWorkspace,
+    /// Hyper-connection residual streams `[max_batch, hc_dim]`.
+    pub hyper: Vec<f32>,
+    /// PLE residual contribution `[max_batch, hc_dim]`.
+    pub ple_out: Vec<f32>,
+    /// Mixed hidden activations entering a mixer `[max_batch, hidden]`.
+    pub mixed: Vec<f32>,
+    /// Attention/MoE block output `[max_batch, hidden]`.
+    pub block_out: Vec<f32>,
+    /// Hyper-connection join weights `[max_batch, hc_count]`.
+    pub injection: Vec<f32>,
+}
+
+#[cfg(feature = "qwen4")]
+impl Qwen4Scratch {
+    pub fn new(
+        config: &Qwen4Config,
+        max_seq: usize,
+        max_batch: usize,
+    ) -> Result<Self, CoreError> {
+        qwen4_shapes::validate_runtime_config(config, max_seq)?;
+        let max_batch = qwen4_shapes::normalize_prefill_batch(max_batch);
+        let gdn = GdnWorkspace::new(qwen4_shapes::gdn_shape(config), max_batch);
+        let qsa = QsaBlockWorkspace::new(qwen4_shapes::qsa_config(config, max_seq), max_batch);
+        let ple = PleWorkspace::new_shape(qwen4_shapes::ple_shape(config), max_batch);
+        let hc = Qwen4HcWorkspace::new(qwen4_shapes::hc_config(config));
+        let moe = Qwen4MoeWorkspace::new(qwen4_shapes::moe_config(config), max_batch);
+        let hyper = alloc_f32(max_batch * config.hc_dim, "qwen4.hyper")?;
+        let ple_out = alloc_f32(max_batch * config.hc_dim, "qwen4.ple_out")?;
+        let mixed = alloc_f32(max_batch * config.n_embd, "qwen4.mixed")?;
+        let block_out = alloc_f32(max_batch * config.n_embd, "qwen4.block_out")?;
+        let injection = alloc_f32(max_batch * config.hc_count, "qwen4.injection")?;
+        Ok(Self {
+            max_batch,
+            max_seq,
+            gdn,
+            qsa,
+            ple,
+            hc,
+            moe,
+            hyper,
+            ple_out,
+            mixed,
+            block_out,
+            injection,
+        })
+    }
+
+    /// Block workspace payload bytes (GDN + QSA + PLE + HC + MoE).
+    pub fn workspace_bytes(config: &Qwen4Config, max_seq: usize, max_batch: usize) -> Result<usize, CoreError> {
+        qwen4_shapes::validate_runtime_config(config, max_seq)?;
+        let batch = qwen4_shapes::normalize_prefill_batch(max_batch);
+        let mut total = GdnWorkspace::allocation_bytes(qwen4_shapes::gdn_shape(config), batch);
+        total = total
+            .checked_add(QsaBlockWorkspace::allocation_bytes(
+                qwen4_shapes::qsa_config(config, max_seq),
+                batch,
+            ))
+            .and_then(|v| v.checked_add(PleWorkspace::allocation_bytes_shape(qwen4_shapes::ple_shape(config), batch)))
+            .and_then(|v| v.checked_add(Qwen4HcWorkspace::allocation_bytes(qwen4_shapes::hc_config(config))))
+            .and_then(|v| v.checked_add(Qwen4MoeWorkspace::allocation_bytes(qwen4_shapes::moe_config(config), batch)))
+            .ok_or_else(|| CoreError::Config("qwen4: workspace size overflow".into()))?;
+        Ok(total)
+    }
+
+    /// Batch-resident residual/hyper-connection stream buffer bytes.
+    pub fn residual_stream_bytes(config: &Qwen4Config, max_batch: usize) -> Result<usize, CoreError> {
+        // Validate scalar geometry via a minimal config check independent of
+        // max_seq is done by callers; all fields used here are plain sizes.
+        let batch = qwen4_shapes::normalize_prefill_batch(max_batch);
+        let elems = batch
+            .checked_mul(2 * config.hc_dim + 2 * config.n_embd + config.hc_count)
+            .ok_or_else(|| CoreError::Config("qwen4: residual stream size overflow".into()))?;
+        elems
+            .checked_mul(core::mem::size_of::<f32>())
+            .ok_or_else(|| CoreError::Config("qwen4: residual stream byte overflow".into()))
+    }
+
+    /// Exact heap bytes allocated by [`Qwen4Scratch::new`]: all shared block
+    /// workspaces plus the batch residual streams.
+    pub fn allocation_bytes(
+        config: &Qwen4Config,
+        max_seq: usize,
+        max_batch: usize,
+    ) -> Result<usize, CoreError> {
+        let workspace = Self::workspace_bytes(config, max_seq, max_batch)?;
+        let residual = Self::residual_stream_bytes(config, max_batch)?;
+        workspace
+            .checked_add(residual)
+            .ok_or_else(|| CoreError::Config("qwen4: scratch size overflow".into()))
+    }
+
+    pub fn scratch_bytes(&self) -> usize {
+        self.gdn.scratch_bytes()
+            + self.qsa.scratch_bytes()
+            + self.ple.scratch_bytes()
+            + self.hc.scratch_bytes()
+            + self.moe.scratch_bytes()
+            + (self.hyper.len()
+                + self.ple_out.len()
+                + self.mixed.len()
+                + self.block_out.len()
+                + self.injection.len())
+                * core::mem::size_of::<f32>()
+    }
+
+    pub fn residual_bytes(&self) -> usize {
+        (self.hyper.len()
+            + self.ple_out.len()
+            + self.mixed.len()
+            + self.block_out.len()
+            + self.injection.len())
+            * core::mem::size_of::<f32>()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

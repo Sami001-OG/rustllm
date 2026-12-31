@@ -819,3 +819,6 @@ fn rand_f32(state: &mut u64, amp: f32) -> f32 {
     let u = lcg(state) as f32 / u32::MAX as f32;
     (u * 2.0 - 1.0) * amp
 }
+
+#[cfg(feature = "qwen4")]
+pub mod qwen4;

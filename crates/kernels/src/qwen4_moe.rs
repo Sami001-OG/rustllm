@@ -188,6 +188,23 @@ impl Qwen4MoeWorkspace {
         self.max_tokens
     }
 
+    pub fn allocation_bytes(config: Qwen4MoeConfig, max_tokens: usize) -> usize {
+        config.validate();
+        let t = max_tokens.max(1);
+        let e = config.num_experts;
+        let h = config.hidden_size;
+        let scratch = config.moe_intermediate.max(config.shared_intermediate);
+        let elems = t * e
+            + t * e
+            + t * config.top_k
+            + t * config.top_k
+            + 3 * t * h
+            + t
+            + h
+            + 2 * scratch;
+        elems * core::mem::size_of::<f32>()
+    }
+
     pub fn scratch_bytes(&self) -> usize {
         (self.logits.len()
             + self.probs.len()

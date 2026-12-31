@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Q11 — implement Qwen4 hybrid sequence state and memory planning; start by reading `docs/qwen4/{INVENTORY.md,FIXTURES.md,LOAD_ONLY.md}`, `crates/core/src/{budget,engine,kv_cache,scratch,model}.rs` and the Q06–Q10 block APIs.
+NEXT: I01 — wire Q04–Q11 behind one opt-in feature for a tiny complete Qwen4 model (both attention types, PLE, hyper-connections, routed/shared MoE and head), compare per-layer outputs/logits/sampled IDs/split-prefill/incremental decode against independent FP32 fixtures, track first divergent layer, add allocation harness and optional-feature CI; generation stays opt-in/disabled until parity passes.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -292,4 +292,31 @@ Remaining risk or blocker:
 - FP32 borrowed weights only; real Q4_K_M tensors need Q11/I01 wrapping/cache sizing for Q4_K expert bytes. Existing engine uses ModelConfig/GgufFile; Qwen4 split/config/hybrid state integration remains Q11/I01. Generation disabled.
 - x86_64 binary size not remeasured locally (qwen4/qwen4-moe features off by default).
 NEXT: Q11 — implement Qwen4 hybrid sequence state and memory planning, add opt-in tiny complete model WIRING/validation per Q06–Q10 blocks, and keep generation disabled until I01 parity proves it.
+```
+
+```text
+Task / status / date: Q11 — hybrid sequence state and memory planning / DONE / 2026-12-31
+Base commit and branch: 4a2b111 (Q10 commit) / qwen4-q01-checkpoint
+Files changed: crates/core/src/{kv_cache,scratch,engine,budget,qwen4_shapes,lib}.rs, crates/core/tests/{qwen4_state,qwen4_alloc,common/mod,common/qwen4}.rs, crates/core/Cargo.toml, crates/kernels/src/{gdn,qwen4_qsa,qwen4_ple,qwen4_hc,qwen4_moe}.rs, crates/kernels/tests/{qwen4_allocations,ple_block,ple_block_zero_alloc}.rs, crates/kernels/Cargo.toml, docs/qwen4/{HYBRID_STATE.md,COMPATIBILITY.md}, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Pinned Qwen4-35B-A3B Q4_K_M layout from Q01/Q02 (40 layers: 30 linear GDN + 10 full QSA interval 4; PLE layer [1]; hidden 2048, 16 Q/2 KV head dim 256, GDN 16 K/32 V head dim 128 conv 4, HC 4 streams lowrank 256, MoE 256/top-8 inter 512; vocab 248320).
+- Q03 fixtures unchanged (hashes unchanged); tiny synthetic hybrid config (2 layers linear+full, PLE layer 0) reused for state/workspace allocation and prompt-splitting kernels.
+- Real state at ctx 2048: GDN recurrent 62,914,560 + conv 2,949,120; QSA KV 83,886,080 + indexer 2,662,400; PLE 294,920 -> payload 152,707,080 B. Real batch-32 workspace 6,914,396 B (GDN 5,251,584 + QSA 512,704 + PLE 217,116 + HC 66,560 + MoE 866,432); residual streams 2,621,952 B; scratch total 9,536,348 B; runtime overhead vocab 248320 = 6,078,464 B; shard file total 32,897,838,496 B (storage, not resident).
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-kernels --release --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe -> EXIT=0; lib 31 passed; all block fixture/zero-alloc tests passed; new qwen4_allocations 1 passed (each allocation_bytes equals actual instrumented heap bytes and state/scratch bytes).
+- cargo test --locked -p rustllm-core --release --features qwen4 -> EXIT=0; qwen4_state 4 passed; qwen4_alloc (harness=false) passed: Qwen4HybridState/Qwen4Scratch/Qwen4RuntimeState heap deltas equal predicted allocation_bytes and prefill/reset across chunks had 0 allocations after warmup; qwen4_config 3, qwen4_ple_storage 2, qwen4_moe_cache 1, other core tests all passed.
+- cargo clippy --locked -p rustllm-kernels --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe --all-targets -- -D warnings -> clean.
+- cargo clippy --locked -p rustllm-core --features qwen4 --all-targets -- -D warnings -> clean.
+- python3 -m unittest discover -s scripts -p 'test_*.py' -q -> 21 tests OK.
+- cargo test --locked --workspace --release (default features) -> EXIT=0, no FAILED lines; cargo clippy --locked --workspace --all-targets -- -D warnings -> EXIT=0; cargo build --locked --release -p rustllm-cli -> stripped AArch64 761,240 bytes (limit 920,000), unchanged; x86_64 binary size not remeasured locally.
+- Skips/not run: no full model weights/logits/generation; Q11 state tests use tiny kernels and real dimension formulas only; tokenizer_bytes/active_weight_bytes are caller inputs (not auto-measured in core); official Transformers upstream execution still unavailable.
+Expected vs observed; first discrepancy if any:
+- Prompt split [3,1,2,1] vs full 7-token chunk matched outputs and final GDN recurrent/conv, PLE history/short-conv, QSA KV/group/tail state including PLE EOS reset and QSA group boundaries; continuation matched; reset/independent sessions passed.
+- Found/fixed QSA workspace allocation_bytes formula missing last_key/last_value 2*kv_out term before committing; new kernel allocation test now asserts exact instrumented heap bytes for GDN/QSA/PLE/HC/MoE state/workspaces. PleState/PleWorkspace now use scalar PleShape/scalar EOS so no cloned config vectors inflate hidden allocations; existing PLE tests updated and pass.
+- Explicitly rejected rollback/speculation (Qwen4HybridState::truncate, Qwen4RuntimeState::truncate/rollback_to, planner speculative=true) and GPU active/Fixed(n>0) via validate_qwen4_execution_path; no silent fallback. No remaining math discrepancy.
+Remaining risk or blocker:
+- Weights remain FP32 kernel views; real Q4_K_M mixed-quant tensor wrapping and complete tiny model wiring/head/logits/sampler are I01. Generation remains disabled.
+- Exact recurrent/convolution/PLE state rollback is not implemented; speculative decoding stays disabled. GPU execution remains unsupported and rejected.
+- tokenizer_bytes and active_weight_bytes must be supplied from measured/conservative estimates in I01/CLI; no real 30.6 GiB download/run done for Q11. x86_64 size not remeasured locally.
+NEXT: I01 — wire Q04–Q11 behind one opt-in feature for a tiny complete Qwen4 model, add independent composite fixture/layer/logit/sampling/split-prefill checks, allocation harness and optional-feature CI.
 ```

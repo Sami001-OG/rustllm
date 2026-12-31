@@ -15,6 +15,8 @@
 //! forward pass are unaffected.
 
 use crate::config::ModelConfig;
+#[cfg(feature = "qwen4")]
+use crate::config::Qwen4Config;
 use crate::error::CoreError;
 use crate::gguf::{AlignmentPolicy, GgufFile};
 use crate::kv_cache::KvCacheDtype;
@@ -1243,6 +1245,322 @@ fn plan_model_path_with_inventory(
         sidecar_file_bytes,
     );
     Ok((cfg, inv, plan))
+}
+
+
+// ---------------------------------------------------------------------------
+// Qwen4 hybrid state + memory planning (Q11, opt-in `qwen4` feature)
+// ---------------------------------------------------------------------------
+
+/// System page granularity used when accounting mmap hot pages per shard.
+#[cfg(feature = "qwen4")]
+pub const QWEN4_PAGE_BYTES: u64 = 4096;
+
+/// Inputs for [`plan_qwen4_memory`]. Shard file sizes and expected hot mapped
+/// bytes are supplied per shard (zero-copy split GGUF shards are mapped
+/// separately; hot pages are counted page-rounded per shard). `active_weight_bytes`
+/// is the separately resident/active weight working set (base tensors plus
+/// selected expert rows or packed buffers), and `tokenizer_bytes` is the
+/// tokenizer heap footprint (use a measured tokenizer size or conservative
+/// estimate from its metadata).
+#[cfg(feature = "qwen4")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4MemoryInputs {
+    pub requested_ctx: usize,
+    pub prefill_batch: usize,
+    pub shard_file_bytes: Vec<u64>,
+    pub shard_hot_bytes: Vec<u64>,
+    pub active_weight_bytes: u64,
+    pub tokenizer_bytes: u64,
+    pub max_ram_bytes: Option<u64>,
+    pub gpu_backend_active: bool,
+    pub gpu_layers: GpuLayersMode,
+    pub speculative: bool,
+}
+
+#[cfg(feature = "qwen4")]
+impl Default for Qwen4MemoryInputs {
+    fn default() -> Self {
+        Self {
+            requested_ctx: 2048,
+            prefill_batch: 32,
+            shard_file_bytes: Vec::new(),
+            shard_hot_bytes: Vec::new(),
+            active_weight_bytes: 0,
+            tokenizer_bytes: 0,
+            max_ram_bytes: None,
+            gpu_backend_active: false,
+            gpu_layers: GpuLayersMode::Off,
+            speculative: false,
+        }
+    }
+}
+
+/// Exact planned CPU memory footprint for a Qwen4 hybrid model at a context /
+/// prefill budget. All state/scratch/workspace numbers are derived from the
+/// same `allocation_bytes` formulas used by the allocations themselves so a
+/// synthetic allocation harness can assert equality.
+#[cfg(feature = "qwen4")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4MemoryPlan {
+    pub requested_ctx: usize,
+    pub planned_ctx: usize,
+    pub ctx_reduced: bool,
+    pub prefill_batch: usize,
+    pub linear_layers: usize,
+    pub full_layers: usize,
+    pub ple_layers: usize,
+    /// Gated DeltaNet recurrent state (`H_v * D_k * D_v * 4` per linear layer).
+    pub gdn_recurrent_bytes: u64,
+    /// Gated DeltaNet convolution history (`(K-1) * conv_dim * 4` per linear layer).
+    pub gdn_conv_bytes: u64,
+    /// Full-attention retained KV history (`max_seq * H_kv * D * 2 * 4` per full layer).
+    pub qsa_kv_bytes: u64,
+    /// Indexer completed-group + partial-tail state per full layer.
+    pub qsa_indexer_bytes: u64,
+    /// PLE token history + short-convolution state per PLE layer.
+    pub ple_state_bytes: u64,
+    /// Persistent state payload bytes excluding small owning-vector headers.
+    pub state_payload_bytes: u64,
+    /// Exact persistent state heap allocation (payload + owning containers).
+    pub state_allocation_bytes: u64,
+    /// Shared block workspaces reused across layers.
+    pub workspace_bytes: u64,
+    /// Batch residual/hyper-connection stream buffers.
+    pub residual_stream_bytes: u64,
+    /// `workspace_bytes + residual_stream_bytes` (total scratch).
+    pub scratch_bytes: u64,
+    pub tokenizer_bytes: u64,
+    pub runtime_overhead_bytes: u64,
+    pub active_weight_bytes: u64,
+    pub shard_file_bytes: Vec<u64>,
+    pub model_file_bytes: u64,
+    pub shard_hot_bytes: Vec<u64>,
+    pub shard_hot_page_bytes: Vec<u64>,
+    pub hot_page_bytes: u64,
+    pub total_memory_bytes: u64,
+    pub budget_bytes: Option<u64>,
+    pub fits_budget: bool,
+    pub gpu_supported: bool,
+    pub rollback_supported: bool,
+    pub speculative_supported: bool,
+    pub warnings: Vec<String>,
+}
+
+#[cfg(feature = "qwen4")]
+fn qwen4_round_pages(bytes: u64, page: u64) -> Option<u64> {
+    if bytes == 0 {
+        Some(0)
+    } else {
+        bytes
+            .checked_add(page - 1)
+            .map(|v| (v / page) * page)
+    }
+}
+
+#[cfg(feature = "qwen4")]
+fn qwen4_runtime_overhead_bytes(cfg: &Qwen4Config) -> Result<u64, CoreError> {
+    let vocab = cfg.n_vocab as u64;
+    let logits = vocab
+        .checked_mul(4)
+        .ok_or_else(|| CoreError::Config("qwen4: logits buffer size overflow".into()))?;
+    let sampling = vocab
+        .checked_mul(12)
+        .and_then(|v| v.checked_add(2048 * 4))
+        .ok_or_else(|| CoreError::Config("qwen4: sampling scratch size overflow".into()))?;
+    logits
+        .checked_add(sampling)
+        .and_then(|v| v.checked_add(2 * MIB))
+        .ok_or_else(|| CoreError::Config("qwen4: runtime overhead overflow".into()))
+}
+
+/// Plan CPU memory for Qwen4 hybrid state/workspaces plus tokenizer, runtime,
+/// active weights and per-shard mapped hot pages. Rejects GPU and speculative
+/// execution paths explicitly; rollback is not implemented.
+#[cfg(feature = "qwen4")]
+pub fn plan_qwen4_memory(
+    cfg: &Qwen4Config,
+    inputs: &Qwen4MemoryInputs,
+) -> Result<Qwen4MemoryPlan, CoreError> {
+    use crate::kv_cache::Qwen4HybridState;
+    use crate::qwen4_shapes;
+    use crate::scratch::Qwen4Scratch;
+
+    crate::engine::validate_qwen4_execution_path(
+        inputs.gpu_backend_active,
+        inputs.gpu_layers,
+        inputs.speculative,
+    )?;
+
+    if inputs.shard_file_bytes.len() != inputs.shard_hot_bytes.len() {
+        return Err(CoreError::Config(format!(
+            "qwen4: shard_file_bytes len {} != shard_hot_bytes len {}",
+            inputs.shard_file_bytes.len(),
+            inputs.shard_hot_bytes.len()
+        )));
+    }
+    let mut shard_hot_page_bytes = Vec::with_capacity(inputs.shard_hot_bytes.len());
+    let mut hot_page_bytes = 0u64;
+    let mut model_file_bytes = 0u64;
+    for (i, (&file, &hot)) in inputs
+        .shard_file_bytes
+        .iter()
+        .zip(inputs.shard_hot_bytes.iter())
+        .enumerate()
+    {
+        if hot > file {
+            return Err(CoreError::Config(format!(
+                "qwen4: shard {i} hot bytes {hot} exceed shard file size {file}"
+            )));
+        }
+        let rounded = qwen4_round_pages(hot, QWEN4_PAGE_BYTES)
+            .ok_or_else(|| CoreError::Config("qwen4: hot page size overflow".into()))?;
+        let max_page = qwen4_round_pages(file, QWEN4_PAGE_BYTES)
+            .ok_or_else(|| CoreError::Config("qwen4: shard page size overflow".into()))?;
+        if rounded > max_page {
+            return Err(CoreError::Config(format!(
+                "qwen4: shard {i} rounded hot pages {rounded} exceed mapped shard pages {max_page}"
+            )));
+        }
+        shard_hot_page_bytes.push(rounded);
+        hot_page_bytes = hot_page_bytes
+            .checked_add(rounded)
+            .ok_or_else(|| CoreError::Config("qwen4: total hot page size overflow".into()))?;
+        model_file_bytes = model_file_bytes
+            .checked_add(file)
+            .ok_or_else(|| CoreError::Config("qwen4: model file size overflow".into()))?;
+    }
+
+    let requested_ctx = inputs.requested_ctx.max(1);
+    let planned_ctx = requested_ctx.min(cfg.n_ctx_train);
+    let ctx_reduced = planned_ctx < requested_ctx;
+    let prefill_batch = qwen4_shapes::normalize_prefill_batch(inputs.prefill_batch);
+    qwen4_shapes::validate_runtime_config(cfg, planned_ctx)?;
+
+    let gdn = qwen4_shapes::gdn_shape(cfg);
+    let qsa = qwen4_shapes::qsa_config(cfg, planned_ctx);
+    let ple = qwen4_shapes::ple_shape(cfg);
+    let linear_layers = cfg.recurrent_layers.iter().filter(|&&r| r).count();
+    let full_layers = cfg.n_layers - linear_layers;
+    let ple_layers = cfg.ple_layers.len();
+
+    let u64_of = |v: usize, what: &str| -> Result<u64, CoreError> {
+        u64::try_from(v).map_err(|_| CoreError::Config(format!("qwen4: {what} exceeds u64")))
+    };
+    let mul_u64 = |count: usize, per: usize, what: &str| -> Result<u64, CoreError> {
+        (count as u64)
+            .checked_mul(u64_of(per, what)?)
+            .ok_or_else(|| CoreError::Config(format!("qwen4: {what} overflow")))
+    };
+
+    let gdn_recurrent_per = gdn.recurrent_len() * core::mem::size_of::<f32>();
+    let gdn_conv_per = gdn.conv_state_len() * core::mem::size_of::<f32>();
+    let gdn_recurrent_bytes = mul_u64(linear_layers, gdn_recurrent_per, "GDN recurrent state")?;
+    let gdn_conv_bytes = mul_u64(linear_layers, gdn_conv_per, "GDN convolution state")?;
+    let qsa_kv_bytes = mul_u64(full_layers, qsa.kv_cache_bytes(), "QSA KV state")?;
+    let qsa_indexer_bytes = mul_u64(full_layers, qsa.indexer_state_bytes(), "QSA indexer state")?;
+    let ple_state_bytes = mul_u64(
+        ple_layers,
+        rustllm_kernels::qwen4_ple::PleState::allocation_bytes_shape(ple),
+        "PLE state",
+    )?;
+    let state_payload_bytes = gdn_recurrent_bytes
+        .checked_add(gdn_conv_bytes)
+        .and_then(|v| v.checked_add(qsa_kv_bytes))
+        .and_then(|v| v.checked_add(qsa_indexer_bytes))
+        .and_then(|v| v.checked_add(ple_state_bytes))
+        .ok_or_else(|| CoreError::Config("qwen4: state payload overflow".into()))?;
+    let state_payload_expected = u64_of(
+        Qwen4HybridState::payload_bytes(cfg, planned_ctx)?,
+        "state payload",
+    )?;
+    if state_payload_bytes != state_payload_expected {
+        return Err(CoreError::Config("qwen4: state payload accounting mismatch".into()));
+    }
+    let state_allocation_bytes = u64_of(
+        Qwen4HybridState::allocation_bytes(cfg, planned_ctx)?,
+        "state allocation",
+    )?;
+    let workspace_bytes = u64_of(
+        Qwen4Scratch::workspace_bytes(cfg, planned_ctx, prefill_batch)?,
+        "workspace",
+    )?;
+    let residual_stream_bytes = u64_of(
+        Qwen4Scratch::residual_stream_bytes(cfg, prefill_batch)?,
+        "residual streams",
+    )?;
+    let scratch_bytes = u64_of(
+        Qwen4Scratch::allocation_bytes(cfg, planned_ctx, prefill_batch)?,
+        "scratch",
+    )?;
+    if scratch_bytes
+        != workspace_bytes
+            .checked_add(residual_stream_bytes)
+            .ok_or_else(|| CoreError::Config("qwen4: scratch component overflow".into()))?
+    {
+        return Err(CoreError::Config(
+            "qwen4: scratch allocation accounting mismatch".into(),
+        ));
+    }
+    let runtime_overhead_bytes = qwen4_runtime_overhead_bytes(cfg)?;
+    let total_memory_bytes = state_allocation_bytes
+        .checked_add(scratch_bytes)
+        .and_then(|v| v.checked_add(inputs.tokenizer_bytes))
+        .and_then(|v| v.checked_add(runtime_overhead_bytes))
+        .and_then(|v| v.checked_add(inputs.active_weight_bytes))
+        .and_then(|v| v.checked_add(hot_page_bytes))
+        .ok_or_else(|| CoreError::Config("qwen4: total memory size overflow".into()))?;
+    let fits_budget = inputs
+        .max_ram_bytes
+        .is_none_or(|cap| total_memory_bytes <= cap);
+    let mut warnings = Vec::new();
+    if ctx_reduced {
+        warnings.push(format!(
+            "requested context {} exceeds training context {}; capped",
+            requested_ctx, cfg.n_ctx_train
+        ));
+    }
+    if !fits_budget {
+        warnings.push(format!(
+            "planned qwen4 memory {} bytes exceeds budget {} bytes",
+            total_memory_bytes,
+            inputs.max_ram_bytes.unwrap_or(0)
+        ));
+    }
+    Ok(Qwen4MemoryPlan {
+        requested_ctx,
+        planned_ctx,
+        ctx_reduced,
+        prefill_batch,
+        linear_layers,
+        full_layers,
+        ple_layers,
+        gdn_recurrent_bytes,
+        gdn_conv_bytes,
+        qsa_kv_bytes,
+        qsa_indexer_bytes,
+        ple_state_bytes,
+        state_payload_bytes,
+        state_allocation_bytes,
+        workspace_bytes,
+        residual_stream_bytes,
+        scratch_bytes,
+        tokenizer_bytes: inputs.tokenizer_bytes,
+        runtime_overhead_bytes,
+        active_weight_bytes: inputs.active_weight_bytes,
+        shard_file_bytes: inputs.shard_file_bytes.clone(),
+        model_file_bytes,
+        shard_hot_bytes: inputs.shard_hot_bytes.clone(),
+        shard_hot_page_bytes,
+        hot_page_bytes,
+        total_memory_bytes,
+        budget_bytes: inputs.max_ram_bytes,
+        fits_budget,
+        gpu_supported: false,
+        rollback_supported: false,
+        speculative_supported: false,
+        warnings,
+    })
 }
 
 #[cfg(test)]

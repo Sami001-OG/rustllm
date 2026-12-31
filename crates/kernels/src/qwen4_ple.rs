@@ -38,6 +38,60 @@ pub trait PleRowSource {
     fn read_row(&self, row: u64, dst: &mut [f32]) -> bool;
 }
 
+/// Scalar PLE geometry. Unlike [`PleConfig`] this has no heap-allocated
+/// metadata tables, so state/workspace sizing can use it without allocating.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PleShape {
+    pub hidden_size: usize,
+    pub hc_count: usize,
+    pub ple_embed_dim: usize,
+    pub conv_kernel: usize,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub eos_token_id: u32,
+    pub rms_eps: f32,
+}
+
+impl PleShape {
+    pub fn validate(self) {
+        assert!(self.hidden_size > 0, "hidden_size must be positive");
+        assert!(self.hc_count > 0, "hc_count must be positive");
+        assert!(self.ple_embed_dim > 0, "ple_embed_dim must be positive");
+        assert!(self.conv_kernel >= 2, "conv_kernel must be >= 2");
+        assert!(self.ngram_size >= 2, "ngram_size must be >= 2");
+        assert!(self.heads_per_ngram > 0, "heads_per_ngram must be positive");
+        assert!(
+            self.rms_eps.is_finite() && self.rms_eps >= 0.0,
+            "rms_eps must be finite and non-negative"
+        );
+        let heads = self.ngram_heads();
+        assert!(
+            self.ple_embed_dim.is_multiple_of(heads),
+            "ple_embed_dim must be divisible by ngram_heads"
+        );
+    }
+
+    pub fn ngram_heads(self) -> usize {
+        (self.ngram_size - 1) * self.heads_per_ngram
+    }
+
+    pub fn head_dim(self) -> usize {
+        self.ple_embed_dim / self.ngram_heads()
+    }
+
+    pub fn context_len(self) -> usize {
+        self.ngram_size - 1
+    }
+
+    pub fn hc_dim(self) -> usize {
+        self.hc_count * self.hidden_size
+    }
+
+    pub fn short_conv_state_len(self) -> usize {
+        (self.conv_kernel - 1) * self.ngram_size
+    }
+}
+
 /// Qwen4 PLE configuration. Real Qwen4-35B-A3B: hidden 2048, hc 4,
 /// ple_embed_dim 2048, conv kernel 4, ngram size 3, heads_per_ngram 8,
 /// 4 n-gram heads with dim 128, eos_token_id 248044 (PLE metadata).
@@ -57,17 +111,21 @@ pub struct PleConfig {
 }
 
 impl PleConfig {
+    pub fn shape(&self) -> PleShape {
+        PleShape {
+            hidden_size: self.hidden_size,
+            hc_count: self.hc_count,
+            ple_embed_dim: self.ple_embed_dim,
+            conv_kernel: self.conv_kernel,
+            ngram_size: self.ngram_size,
+            heads_per_ngram: self.heads_per_ngram,
+            eos_token_id: self.eos_token_id,
+            rms_eps: self.rms_eps,
+        }
+    }
+
     pub fn validate(&self) {
-        assert!(self.hidden_size > 0, "hidden_size must be positive");
-        assert!(self.hc_count > 0, "hc_count must be positive");
-        assert!(self.ple_embed_dim > 0, "ple_embed_dim must be positive");
-        assert!(self.conv_kernel >= 2, "conv_kernel must be >= 2");
-        assert!(self.ngram_size >= 2, "ngram_size must be >= 2");
-        assert!(self.heads_per_ngram > 0, "heads_per_ngram must be positive");
-        assert!(
-            self.rms_eps.is_finite() && self.rms_eps >= 0.0,
-            "rms_eps must be finite and non-negative"
-        );
+        self.shape().validate();
         assert_eq!(
             self.layer_multipliers.len(),
             self.ngram_size,
@@ -88,10 +146,6 @@ impl PleConfig {
                 .checked_add(self.head_vocab_sizes[i])
                 .expect("head offset overflow");
         }
-        assert!(
-            self.ple_embed_dim.is_multiple_of(heads),
-            "ple_embed_dim must be divisible by ngram_heads"
-        );
     }
 
     pub fn ngram_heads(&self) -> usize {
@@ -116,32 +170,35 @@ impl PleConfig {
 }
 
 /// Persistent PLE sequence state: previous token context and the raw
-/// gated-value-normalized short-convolution history.
+/// gated-value-normalized short-convolution history. Stores only scalar EOS
+/// plus the two state vectors (no cloned config allocation).
 pub struct PleState {
-    config: PleConfig,
+    eos_token_id: u32,
     history: Vec<u32>,
     /// `[short_conv_state_len, hc_dim]`, oldest row first.
     short_conv_state: Vec<f32>,
 }
 
 impl PleState {
-    pub fn new(config: PleConfig) -> Self {
+    pub fn new(config: &PleConfig) -> Self {
         config.validate();
-        let ctx = config.context_len();
-        let state_len = config.short_conv_state_len() * config.hc_dim();
+        Self::new_shape(config.shape())
+    }
+
+    /// Construct state from scalar geometry without cloning metadata tables.
+    pub fn new_shape(shape: PleShape) -> Self {
+        shape.validate();
+        let ctx = shape.context_len();
+        let state_len = shape.short_conv_state_len() * shape.hc_dim();
         Self {
-            history: vec![config.eos_token_id; ctx],
+            history: vec![shape.eos_token_id; ctx],
             short_conv_state: vec![0.0; state_len],
-            config,
+            eos_token_id: shape.eos_token_id,
         }
     }
 
-    pub fn config(&self) -> &PleConfig {
-        &self.config
-    }
-
     pub fn reset(&mut self) {
-        self.history.fill(self.config.eos_token_id);
+        self.history.fill(self.eos_token_id);
         self.short_conv_state.fill(0.0);
     }
 
@@ -157,11 +214,24 @@ impl PleState {
         self.history.len() * core::mem::size_of::<u32>()
             + self.short_conv_state.len() * core::mem::size_of::<f32>()
     }
+
+    /// Exact heap payload bytes allocated by a `PleState::new(config)`.
+    pub fn allocation_bytes(config: &PleConfig) -> usize {
+        config.validate();
+        Self::allocation_bytes_shape(config.shape())
+    }
+
+    /// Exact heap payload bytes allocated by `PleState::new_shape(shape)`.
+    pub fn allocation_bytes_shape(shape: PleShape) -> usize {
+        shape.validate();
+        shape.context_len() * core::mem::size_of::<u32>()
+            + shape.short_conv_state_len() * shape.hc_dim() * core::mem::size_of::<f32>()
+    }
 }
 
 /// Preallocated scratch for one PLE block.
 pub struct PleWorkspace {
-    config: PleConfig,
+    geometry: PleShape,
     max_tokens: usize,
     shifted: Vec<u32>,
     ngram_ids: Vec<u64>,
@@ -178,36 +248,64 @@ pub struct PleWorkspace {
 }
 
 impl PleWorkspace {
-    pub fn new(config: PleConfig, max_tokens: usize) -> Self {
+    pub fn new(config: &PleConfig, max_tokens: usize) -> Self {
         config.validate();
+        Self::new_shape(config.shape(), max_tokens)
+    }
+
+    /// Construct scratch from scalar geometry without cloning metadata tables.
+    pub fn new_shape(shape: PleShape, max_tokens: usize) -> Self {
+        shape.validate();
         let t = max_tokens.max(1);
-        let hc_dim = config.hc_dim();
-        let h = config.hidden_size;
-        let heads = config.ngram_heads();
+        let hc_dim = shape.hc_dim();
+        let h = shape.hidden_size;
+        let heads = shape.ngram_heads();
         Self {
-            shifted: vec![0; config.ngram_size],
+            shifted: vec![0; shape.ngram_size],
             ngram_ids: vec![0; heads],
             all_ngram_ids: vec![0; t * heads],
-            embeddings: vec![0.0; config.ple_embed_dim],
+            embeddings: vec![0.0; shape.ple_embed_dim],
             key: vec![0.0; hc_dim],
             key_normed: vec![0.0; hc_dim],
             value: vec![0.0; h],
             query_normed: vec![0.0; hc_dim],
-            gate: vec![0.0; config.hc_count],
+            gate: vec![0.0; shape.hc_count],
             gated_value: vec![0.0; hc_dim],
             gated_normed: vec![0.0; hc_dim],
             conv_out: vec![0.0; hc_dim],
             max_tokens,
-            config,
+            geometry: shape,
         }
-    }
-
-    pub fn config(&self) -> &PleConfig {
-        &self.config
     }
 
     pub fn max_tokens(&self) -> usize {
         self.max_tokens
+    }
+
+    /// Exact heap payload bytes allocated by `PleWorkspace::new(config, max_tokens)`.
+    pub fn allocation_bytes(config: &PleConfig, max_tokens: usize) -> usize {
+        config.validate();
+        Self::allocation_bytes_shape(config.shape(), max_tokens)
+    }
+
+    /// Exact heap payload bytes allocated by `PleWorkspace::new_shape(shape, max_tokens)`.
+    pub fn allocation_bytes_shape(shape: PleShape, max_tokens: usize) -> usize {
+        shape.validate();
+        let t = max_tokens.max(1);
+        let hc_dim = shape.hc_dim();
+        let heads = shape.ngram_heads();
+        shape.ngram_size * core::mem::size_of::<u32>()
+            + (heads + t * heads) * core::mem::size_of::<u64>()
+            + (shape.ple_embed_dim
+                + hc_dim
+                + hc_dim
+                + shape.hidden_size
+                + hc_dim
+                + shape.hc_count
+                + hc_dim
+                + hc_dim
+                + hc_dim)
+                * core::mem::size_of::<f32>()
     }
 
     pub fn scratch_bytes(&self) -> usize {
@@ -431,8 +529,17 @@ pub fn qwen4_ple_forward<'a>(
     out: &'a mut [f32],
 ) -> PleBlockStages<'a> {
     config.validate();
-    assert_eq!(config, workspace.config(), "PLE workspace/config mismatch");
-    assert_eq!(config, state.config(), "PLE state/config mismatch");
+    assert_eq!(
+        workspace.geometry,
+        config.shape(),
+        "PLE workspace/config mismatch"
+    );
+    assert_eq!(state.history.len(), config.context_len(), "PLE state history length mismatch");
+    assert_eq!(
+        state.short_conv_state.len(),
+        config.short_conv_state_len() * config.hc_dim(),
+        "PLE state short-conv length mismatch"
+    );
     let h = config.hidden_size;
     let hc = config.hc_count;
     let hc_dim = config.hc_dim();

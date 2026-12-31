@@ -23,6 +23,8 @@ This document identifies the exact artifact, the independent reference sources, 
 
 > **Q10 update:** Qwen4 routed/shared MoE block and cache/direct/disabled-cache fixture verification are implemented behind `rustllm-kernels/qwen4-moe` and `rustllm-core/qwen4`; see [`MOE_BLOCK.md`](MOE_BLOCK.md). Engine/model integration remains pending.
 
+> **Q11 update:** hybrid per-layer state, shared reusable workspaces, exact allocation-size prediction, reset/prompt-splitting/session checks, explicit rollback/GPU/speculation rejection, and CPU memory planning are implemented behind `rustllm-core/qwen4`; see [`HYBRID_STATE.md`](HYBRID_STATE.md). Full model wiring/generation remains pending (I01).
+
 ## 1. Pinned sources
 
 | Item | Pinned value |

@@ -665,6 +665,339 @@ pub fn kv_cache_for_gguf(gguf: &GgufFile, max_seq: usize, dtype: KvCacheDtype) -
     KvCache::for_config(&cfg, max_seq, dtype)
 }
 
+// ---------------------------------------------------------------------------
+// Qwen4 hybrid per-layer sequence state (Q11, opt-in `qwen4` feature)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "qwen4")]
+use crate::config::Qwen4Config;
+#[cfg(feature = "qwen4")]
+use crate::qwen4_shapes;
+#[cfg(feature = "qwen4")]
+use rustllm_kernels::gdn::GdnBlockState;
+#[cfg(feature = "qwen4")]
+use rustllm_kernels::qwen4_ple::PleState;
+#[cfg(feature = "qwen4")]
+use rustllm_kernels::qwen4_qsa::QsaBlockState;
+
+/// Persistent state for one Qwen4 decoder layer: Gated DeltaNet recurrent +
+/// convolution state for linear layers, or QSA KV + indexer state for
+/// full-attention layers. MoE and hyper-connection layers hold no persistent
+/// sequence state beyond activations/scratch.
+#[cfg(feature = "qwen4")]
+pub enum Qwen4LayerState {
+    Linear(GdnBlockState),
+    Full(QsaBlockState),
+}
+
+#[cfg(feature = "qwen4")]
+impl Qwen4LayerState {
+    pub fn is_linear(&self) -> bool {
+        matches!(self, Self::Linear(_))
+    }
+
+    pub fn is_full(&self) -> bool {
+        matches!(self, Self::Full(_))
+    }
+
+    pub fn state_bytes(&self) -> usize {
+        match self {
+            Self::Linear(s) => s.state_bytes(),
+            Self::Full(s) => s.state_bytes(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        match self {
+            Self::Linear(s) => s.reset(),
+            Self::Full(s) => s.reset(),
+        }
+    }
+}
+
+/// Complete per-layer Qwen4 sequence state for one independent session:
+/// 30 linear-state slots, 10 full-attention KV/index slots and PLE state per
+/// PLE layer (pinned Qwen4-35B-A3B layout). Allocate once and reset/reuse in
+/// place; there are no per-token allocations in the state manager.
+#[cfg(feature = "qwen4")]
+pub struct Qwen4HybridState {
+    max_seq: usize,
+    position: usize,
+    layer_states: Vec<Qwen4LayerState>,
+    /// GGUF layer indices of PLE layers, parallel to `ple_states`.
+    ple_layers: Vec<u32>,
+    ple_states: Vec<PleState>,
+}
+
+#[cfg(feature = "qwen4")]
+impl Qwen4HybridState {
+    /// Allocate all per-layer state for `max_seq` positions. `max_seq` must be
+    /// in `1..=config.n_ctx_train`.
+    pub fn new(config: &Qwen4Config, max_seq: usize) -> Result<Self, CoreError> {
+        qwen4_shapes::validate_runtime_config(config, max_seq)?;
+        let gdn_shape = qwen4_shapes::gdn_shape(config);
+        let qsa_cfg = qwen4_shapes::qsa_config(config, max_seq);
+        let ple_shape = qwen4_shapes::ple_shape(config);
+        let mut layer_states = Vec::with_capacity(config.n_layers);
+        for &recurrent in &config.recurrent_layers {
+            if recurrent {
+                layer_states.push(Qwen4LayerState::Linear(GdnBlockState::new(gdn_shape)));
+            } else {
+                layer_states.push(Qwen4LayerState::Full(QsaBlockState::new(qsa_cfg)));
+            }
+        }
+        let mut ple_layers = Vec::with_capacity(config.ple_layers.len());
+        let mut ple_states = Vec::with_capacity(config.ple_layers.len());
+        for &layer in &config.ple_layers {
+            ple_layers.push(layer as u32);
+            ple_states.push(PleState::new_shape(ple_shape));
+        }
+        Ok(Self {
+            max_seq,
+            position: 0,
+            layer_states,
+            ple_layers,
+            ple_states,
+        })
+    }
+
+    /// Exact persistent state payload bytes (kernel state payloads only; the
+    /// small manager container allocations are included in `allocation_bytes`).
+    pub fn payload_bytes(config: &Qwen4Config, max_seq: usize) -> Result<usize, CoreError> {
+        qwen4_shapes::validate_runtime_config(config, max_seq)?;
+        let gdn_shape = qwen4_shapes::gdn_shape(config);
+        let qsa_cfg = qwen4_shapes::qsa_config(config, max_seq);
+        let ple_shape = qwen4_shapes::ple_shape(config);
+        let linear = config.recurrent_layers.iter().filter(|&&r| r).count();
+        let full = config.n_layers - linear;
+        let mut total = linear
+            .checked_mul(GdnBlockState::allocation_bytes(gdn_shape))
+            .ok_or_else(|| CoreError::Config("qwen4: linear state size overflow".into()))?;
+        total = total
+            .checked_add(
+                full.checked_mul(QsaBlockState::allocation_bytes(qsa_cfg))
+                    .ok_or_else(|| CoreError::Config("qwen4: full state size overflow".into()))?,
+            )
+            .ok_or_else(|| CoreError::Config("qwen4: state size overflow".into()))?;
+        total = total
+            .checked_add(
+                config
+                    .ple_layers
+                    .len()
+                    .checked_mul(PleState::allocation_bytes_shape(ple_shape))
+                    .ok_or_else(|| CoreError::Config("qwen4: PLE state size overflow".into()))?,
+            )
+            .ok_or_else(|| CoreError::Config("qwen4: state size overflow".into()))?;
+        Ok(total)
+    }
+
+    /// Exact heap bytes allocated by [`Qwen4HybridState::new`], including the
+    /// small `Vec` containers that own layer/PLE state descriptors.
+    pub fn allocation_bytes(config: &Qwen4Config, max_seq: usize) -> Result<usize, CoreError> {
+        let payload = Self::payload_bytes(config, max_seq)?;
+        let containers = config
+            .n_layers
+            .checked_mul(core::mem::size_of::<Qwen4LayerState>())
+            .and_then(|v| {
+                v.checked_add(
+                    config
+                        .ple_layers
+                        .len()
+                        .checked_mul(core::mem::size_of::<u32>() + core::mem::size_of::<PleState>())?,
+                )
+            })
+            .ok_or_else(|| CoreError::Config("qwen4: state container size overflow".into()))?;
+        payload
+            .checked_add(containers)
+            .ok_or_else(|| CoreError::Config("qwen4: state allocation size overflow".into()))
+    }
+
+    pub fn max_seq(&self) -> usize {
+        self.max_seq
+    }
+
+    #[inline]
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    #[inline]
+    pub fn remaining(&self) -> usize {
+        self.max_seq.saturating_sub(self.position)
+    }
+
+    pub fn layer_count(&self) -> usize {
+        self.layer_states.len()
+    }
+
+    pub fn ple_layer_count(&self) -> usize {
+        self.ple_states.len()
+    }
+
+    pub fn layer_state(&self, layer: usize) -> Option<&Qwen4LayerState> {
+        self.layer_states.get(layer)
+    }
+
+    pub fn linear_state(&self, layer: usize) -> Option<&GdnBlockState> {
+        match self.layer_states.get(layer) {
+            Some(Qwen4LayerState::Linear(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn linear_state_mut(&mut self, layer: usize) -> Option<&mut GdnBlockState> {
+        match self.layer_states.get_mut(layer) {
+            Some(Qwen4LayerState::Linear(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn full_state(&self, layer: usize) -> Option<&QsaBlockState> {
+        match self.layer_states.get(layer) {
+            Some(Qwen4LayerState::Full(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn full_state_mut(&mut self, layer: usize) -> Option<&mut QsaBlockState> {
+        match self.layer_states.get_mut(layer) {
+            Some(Qwen4LayerState::Full(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn ple_state(&self, ple_index: usize) -> Option<&PleState> {
+        self.ple_states.get(ple_index)
+    }
+
+    pub fn ple_state_mut(&mut self, ple_index: usize) -> Option<&mut PleState> {
+        self.ple_states.get_mut(ple_index)
+    }
+
+    pub fn ple_layer(&self, ple_index: usize) -> Option<usize> {
+        self.ple_layers.get(ple_index).map(|&l| l as usize)
+    }
+
+    /// Mutable PLE state for a decoder layer index (looks up its PLE slot).
+    pub fn ple_state_for_layer_mut(&mut self, layer: usize) -> Option<&mut PleState> {
+        let idx = self.ple_layers.iter().position(|&l| l as usize == layer)?;
+        self.ple_states.get_mut(idx)
+    }
+
+    /// Reset position, all linear/full layer state and PLE history in place.
+    pub fn reset(&mut self) {
+        for layer in &mut self.layer_states {
+            layer.reset();
+        }
+        for ple in &mut self.ple_states {
+            ple.reset();
+        }
+        self.position = 0;
+    }
+
+    /// Actual heap bytes held by this state instance (containers + payloads).
+    pub fn heap_bytes(&self) -> usize {
+        let container = self.layer_states.capacity() * core::mem::size_of::<Qwen4LayerState>()
+            + self.ple_layers.capacity() * core::mem::size_of::<u32>()
+            + self.ple_states.capacity() * core::mem::size_of::<PleState>();
+        container + self.payload_bytes_actual()
+    }
+
+    /// Actual persistent payload bytes held by this state instance.
+    pub fn payload_bytes_actual(&self) -> usize {
+        self.layer_states.iter().map(|s| s.state_bytes()).sum::<usize>()
+            + self.ple_states.iter().map(|s| s.state_bytes()).sum::<usize>()
+    }
+
+    /// Check that all full-attention layer counters agree with the managed
+    /// prompt position. Cheap O(n_layers); called at chunk boundaries.
+    pub fn validate_invariants(&self) -> Result<(), CoreError> {
+        for (layer, state) in self.layer_states.iter().enumerate() {
+            if let Qwen4LayerState::Full(s) = state {
+                if s.len() != self.position {
+                    return Err(CoreError::Format(format!(
+                        "qwen4: full-attention layer {layer} is at position {} but hybrid state position is {}",
+                        s.len(),
+                        self.position
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate that `tokens` more positions fit and return the starting
+    /// position. State advance itself is performed by the layer kernels inside
+    /// the chunk; call [`Qwen4HybridState::finish_chunk`] afterwards.
+    pub fn begin_chunk(&mut self, tokens: usize) -> Result<usize, CoreError> {
+        if tokens == 0 {
+            self.validate_invariants()?;
+            return Ok(self.position);
+        }
+        let Some(end) = self.position.checked_add(tokens) else {
+            return Err(CoreError::ContextOverflow {
+                used: self.position,
+                requested: tokens,
+                capacity: self.max_seq,
+            });
+        };
+        if end > self.max_seq {
+            return Err(CoreError::ContextOverflow {
+                used: self.position,
+                requested: tokens,
+                capacity: self.max_seq,
+            });
+        }
+        self.validate_invariants()?;
+        Ok(self.position)
+    }
+
+    /// Advance the managed position after a chunk of `tokens` was processed by
+    /// every layer. Verifies all full-attention kernel states advanced by the
+    /// same amount (catches accidental skipped/duplicated layer calls).
+    pub fn finish_chunk(&mut self, tokens: usize) -> Result<(), CoreError> {
+        if tokens == 0 {
+            return Ok(());
+        }
+        let Some(end) = self.position.checked_add(tokens) else {
+            return Err(CoreError::ContextOverflow {
+                used: self.position,
+                requested: tokens,
+                capacity: self.max_seq,
+            });
+        };
+        if end > self.max_seq {
+            return Err(CoreError::ContextOverflow {
+                used: self.position,
+                requested: tokens,
+                capacity: self.max_seq,
+            });
+        }
+        for (layer, state) in self.layer_states.iter().enumerate() {
+            if let Qwen4LayerState::Full(s) = state {
+                if s.len() != end {
+                    return Err(CoreError::Format(format!(
+                        "qwen4: full-attention layer {layer} position {} != expected {end}",
+                        s.len()
+                    )));
+                }
+            }
+        }
+        self.position = end;
+        Ok(())
+    }
+
+    /// Exact rollback (including recurrent, convolution, KV/indexer and PLE
+    /// history) is deliberately rejected for Qwen4 until a verified checkpoint
+    /// mechanism exists. Callers must use speculation-free decode.
+    pub fn truncate(&mut self, _new_len: usize) -> Result<(), CoreError> {
+        Err(CoreError::Unsupported(
+            "qwen4 hybrid recurrent/convolution/PLE state rollback is not implemented; truncate and speculative decoding are disabled for qwen4"
+                .into(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1266,6 +1266,134 @@ fn forward_moe_into_proj<B: Backend>(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Qwen4 hybrid runtime state container + unsupported-path guards (Q11)
+// ---------------------------------------------------------------------------
+
+/// Reject execution modes that Qwen4 does not support yet. Qwen4 kernels are
+/// CPU-only FP32 block implementations, and recurrent/convolution/PLE state
+/// rollback (needed by speculative verification) is not implemented. Default
+/// `GpuLayersMode::Auto` with no active GPU backend is equivalent to zero
+/// pinned layers and is allowed; requesting pinned GPU layers or an active GPU
+/// backend is rejected instead of silently falling back.
+#[cfg(feature = "qwen4")]
+pub fn validate_qwen4_execution_path(
+    gpu_backend_active: bool,
+    gpu_layers: crate::budget::GpuLayersMode,
+    speculative: bool,
+) -> Result<(), CoreError> {
+    if gpu_backend_active {
+        return Err(CoreError::Unsupported(
+            "qwen4: GPU execution is not implemented; use the CPU-only path with --gpu-layers off"
+                .into(),
+        ));
+    }
+    if let crate::budget::GpuLayersMode::Fixed(n) = gpu_layers {
+        if n > 0 {
+            return Err(CoreError::Unsupported(
+                "qwen4: GPU layer pinning is not implemented; use --gpu-layers off".into(),
+            ));
+        }
+    }
+    if speculative {
+        return Err(CoreError::Unsupported(
+            "qwen4: hybrid recurrent/convolution/PLE state rollback is not implemented; speculative decoding is disabled for qwen4"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Owned per-session Qwen4 hybrid state plus reusable workspaces. This is the
+/// state/workspace bundle the future I01 model execution path will use; no
+/// weights or logits are loaded here, so generation remains disabled.
+#[cfg(feature = "qwen4")]
+pub struct Qwen4RuntimeState {
+    pub sequence: crate::kv_cache::Qwen4HybridState,
+    pub scratch: crate::scratch::Qwen4Scratch,
+}
+
+#[cfg(feature = "qwen4")]
+impl Qwen4RuntimeState {
+    pub fn new(
+        config: &crate::config::Qwen4Config,
+        max_seq: usize,
+        prefill_batch: usize,
+    ) -> Result<Self, CoreError> {
+        let sequence = crate::kv_cache::Qwen4HybridState::new(config, max_seq)?;
+        let scratch = crate::scratch::Qwen4Scratch::new(config, max_seq, prefill_batch)?;
+        Ok(Self { sequence, scratch })
+    }
+
+    /// Exact heap bytes allocated by [`Qwen4RuntimeState::new`].
+    pub fn allocation_bytes(
+        config: &crate::config::Qwen4Config,
+        max_seq: usize,
+        prefill_batch: usize,
+    ) -> Result<usize, CoreError> {
+        let state = crate::kv_cache::Qwen4HybridState::allocation_bytes(config, max_seq)?;
+        let scratch = crate::scratch::Qwen4Scratch::allocation_bytes(config, max_seq, prefill_batch)?;
+        state
+            .checked_add(scratch)
+            .ok_or_else(|| CoreError::Config("qwen4: runtime state size overflow".into()))
+    }
+
+    pub fn max_seq(&self) -> usize {
+        self.sequence.max_seq()
+    }
+
+    pub fn max_batch(&self) -> usize {
+        self.scratch.max_batch
+    }
+
+    pub fn position(&self) -> usize {
+        self.sequence.position()
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.sequence.heap_bytes() + self.scratch.scratch_bytes()
+    }
+
+    /// Validate that all layers have workspace capacity for `tokens` and the
+    /// sequence has room, returning the starting token position.
+    pub fn begin_chunk(&mut self, tokens: usize) -> Result<usize, CoreError> {
+        if tokens > self.scratch.max_batch {
+            return Err(CoreError::Format(format!(
+                "qwen4 chunk of {tokens} tokens exceeds prefill batch {}",
+                self.scratch.max_batch
+            )));
+        }
+        self.sequence.begin_chunk(tokens)
+    }
+
+    /// Finish a processed chunk after every layer kernel has advanced.
+    pub fn finish_chunk(&mut self, tokens: usize) -> Result<(), CoreError> {
+        if tokens > self.scratch.max_batch {
+            return Err(CoreError::Format(format!(
+                "qwen4 chunk of {tokens} tokens exceeds prefill batch {}",
+                self.scratch.max_batch
+            )));
+        }
+        self.sequence.finish_chunk(tokens)
+    }
+
+    /// Reset all per-layer and PLE state and prompt position in place.
+    pub fn reset(&mut self) {
+        self.sequence.reset();
+    }
+
+    /// Exact rollback is deliberately rejected until recurrent/convolution/PLE
+    /// checkpointing is implemented.
+    pub fn truncate(&mut self, _new_len: usize) -> Result<(), CoreError> {
+        self.sequence.truncate(_new_len)
+    }
+
+    /// Alias matching speculative-decoding call sites.
+    pub fn rollback_to(&mut self, _new_len: usize) -> Result<(), CoreError> {
+        self.sequence.truncate(_new_len)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::fill_rope_tables;

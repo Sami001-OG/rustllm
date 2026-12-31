@@ -44,6 +44,8 @@ pub mod sampler;
 pub mod split_gguf;
 #[cfg(feature = "qwen4")]
 pub mod qwen4_ple;
+#[cfg(feature = "qwen4")]
+mod qwen4_shapes;
 pub mod scratch;
 pub mod speculative;
 
@@ -79,6 +81,14 @@ pub use sampler::{
 pub use split_gguf::{SplitGguf, SplitTensorLocation, SplitTensorView};
 #[cfg(feature = "qwen4")]
 pub use qwen4_ple::Qwen4PleTable;
+#[cfg(feature = "qwen4")]
+pub use budget::{plan_qwen4_memory, Qwen4MemoryInputs, Qwen4MemoryPlan, QWEN4_PAGE_BYTES};
+#[cfg(feature = "qwen4")]
+pub use engine::{validate_qwen4_execution_path, Qwen4RuntimeState};
+#[cfg(feature = "qwen4")]
+pub use kv_cache::{Qwen4HybridState, Qwen4LayerState};
+#[cfg(feature = "qwen4")]
+pub use scratch::Qwen4Scratch;
 pub use scratch::Scratch;
 pub use speculative::{
     argmax_logits, verify_draft_stochastic_step, verify_greedy_logits,

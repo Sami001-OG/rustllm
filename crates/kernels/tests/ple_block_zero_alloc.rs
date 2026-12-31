@@ -107,8 +107,8 @@ fn ple_prefill_decode_and_reset_do_not_allocate() {
     let cont_hidden = fill(hc_dim, 0.8);
     let mut out = vec![0.0f32; tokens.len() * hc_dim];
     let mut out_cont = vec![0.0f32; hc_dim];
-    let mut state = PleState::new(cfg.clone());
-    let mut ws = PleWorkspace::new(cfg.clone(), tokens.len());
+    let mut state = PleState::new(&cfg);
+    let mut ws = PleWorkspace::new(&cfg, tokens.len());
 
     // Warmup outside the measured region.
     let stages = qwen4_ple_forward(

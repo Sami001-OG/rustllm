@@ -162,7 +162,7 @@ fn qwen4_ple_matches_q03_fixture_rows_and_stages_prefix_continuation_reset() {
         head_offsets: (0..16u64).map(|i| i * 10_000_000).collect(),
         head_vocab_sizes: vec![10_000_000; 16],
     };
-    let real_state = PleState::new(real.clone());
+    let real_state = PleState::new(&real);
     assert_eq!(real.ngram_heads(), 16);
     assert_eq!(real.head_dim(), 128);
     assert_eq!(real.short_conv_state_len(), 9);
@@ -222,8 +222,8 @@ fn qwen4_ple_matches_q03_fixture_rows_and_stages_prefix_continuation_reset() {
     assert_eq!(ids.as_slice(), &[83, 137, 245, 406]);
 
     // Full prefix forward.
-    let mut state = PleState::new(cfg.clone());
-    let mut ws = PleWorkspace::new(cfg.clone(), prefix_tokens.len());
+    let mut state = PleState::new(&cfg);
+    let mut ws = PleWorkspace::new(&cfg, prefix_tokens.len());
     let mut out_prefix = vec![0.0f32; prefix_tokens.len() * hc_dim];
     let stages = qwen4_ple_forward(
         &cfg, &weights, &mut ws, &mut state, &table, &hidden_prefix, &prefix_tokens, &mut out_prefix,
@@ -241,8 +241,8 @@ fn qwen4_ple_matches_q03_fixture_rows_and_stages_prefix_continuation_reset() {
     // Prefix-limited runs verify every intermediate stage row.
     for plen in 1..=prefix_tokens.len() {
         let t = plen - 1;
-        let mut st = PleState::new(cfg.clone());
-        let mut w = PleWorkspace::new(cfg.clone(), plen);
+        let mut st = PleState::new(&cfg);
+        let mut w = PleWorkspace::new(&cfg, plen);
         let mut out = vec![0.0f32; plen * hc_dim];
         let stages = qwen4_ple_forward(
             &cfg, &weights, &mut w, &mut st, &table, &hidden_prefix[..plen * hc_dim], &prefix_tokens[..plen], &mut out,
@@ -280,8 +280,8 @@ fn qwen4_ple_matches_q03_fixture_rows_and_stages_prefix_continuation_reset() {
     full_tokens.extend_from_slice(&cont_tokens);
     let mut full_hidden = hidden_prefix.clone();
     full_hidden.extend_from_slice(&hidden_cont);
-    let mut st_full = PleState::new(cfg.clone());
-    let mut w_full = PleWorkspace::new(cfg.clone(), full_tokens.len());
+    let mut st_full = PleState::new(&cfg);
+    let mut w_full = PleWorkspace::new(&cfg, full_tokens.len());
     let mut out_full = vec![0.0f32; full_tokens.len() * hc_dim];
     let stages = qwen4_ple_forward(
         &cfg, &weights, &mut w_full, &mut st_full, &table, &full_hidden, &full_tokens, &mut out_full,

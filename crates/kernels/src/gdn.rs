@@ -963,6 +963,12 @@ impl GdnBlockState {
     pub fn state_bytes(&self) -> usize {
         (self.recurrent.as_slice().len() + self.conv_state.len()) * core::mem::size_of::<f32>()
     }
+
+    /// Exact heap payload bytes allocated by `GdnBlockState::new(shape)`.
+    pub fn allocation_bytes(shape: GdnBlockShape) -> usize {
+        shape.validate();
+        shape.state_bytes()
+    }
 }
 
 /// Preallocated scratch for [`gdn_block_forward`]. Allocate once per maximum
@@ -1014,6 +1020,26 @@ impl GdnWorkspace {
 
     pub fn max_tokens(&self) -> usize {
         self.max_tokens
+    }
+
+    /// Exact heap payload bytes allocated by `GdnWorkspace::new(shape, max_tokens)`.
+    pub fn allocation_bytes(shape: GdnBlockShape, max_tokens: usize) -> usize {
+        shape.validate();
+        let t = max_tokens.max(1);
+        let conv_dim = shape.conv_dim();
+        let value_total = shape.value_total();
+        let vh = shape.num_v_heads;
+        let kd = shape.key_dim;
+        let vd = shape.value_dim;
+        let elems = t * conv_dim
+            + t * conv_dim
+            + t * value_total
+            + 2 * t * vh
+            + 2 * (t * vh * kd)
+            + t * value_total
+            + 2 * (t * value_total)
+            + vd;
+        elems * core::mem::size_of::<f32>()
     }
 
     pub fn scratch_bytes(&self) -> usize {
