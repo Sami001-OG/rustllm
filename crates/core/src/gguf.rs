@@ -635,6 +635,7 @@ impl GgufFile {
     }
 
     /// OS page size used for aligned mapping advice ranges.
+    #[cfg(feature = "moe-page-policy")]
     #[inline]
     pub(crate) fn page_size(&self) -> usize {
         self.page_size

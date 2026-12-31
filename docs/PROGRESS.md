@@ -454,3 +454,22 @@ Remaining risk or blocker:
 - Follow-on implementation can use synthetic pinned fixtures for format/kernels, but D02+ real-model validation requires authorized storage/infrastructure and a reference plan; no paid service used.
 NEXT: I03 prerequisite — wrap real Qwen4 Q4_K_M mixed-quant tensors (Q4_K/Q8_0/BF16/F32/IQ4_NL) for Qwen4 kernels with synthetic quantized fixtures and zero-allocation validation; hosted I02/I03 reference execution remains BLOCKED: infrastructure. M04 local prep and R01/R02 independent; D02+ DeepSeek full-model work BLOCKED: storage/infrastructure.
 ```
+
+```text
+Task / status / date: M03 follow-up — revalidate default features after M02/M03 / DONE / 2026-12-31
+Base commit and branch: d6ddf12 (D01 commit) / qwen4-q01-checkpoint
+Files changed: crates/core/src/gguf.rs, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Default features off after M02/M03; no benchmark/model download.
+Commands actually run and outcomes (including skips):
+- cargo test --locked --workspace --release -> EXIT=0 (all default workspace tests pass).
+- cargo clippy --locked --workspace --all-targets -- -D warnings -> initially failed: GgufFile::page_size dead_code when moe-page-policy feature off (method only called by moe_page_policy.rs). Fixed by cfg(feature = "moe-page-policy") on the method; rerun -> EXIT=0.
+- cargo clippy --locked -p rustllm-core --features moe-page-policy --all-targets -- -D warnings -> EXIT=0 after fix.
+- cargo build --locked --release -p rustllm-cli --bin rustllm -> EXIT=0; target/release/rustllm 761,352 B (CI-equivalent stripped AArch64 build, limit 920,000 B); additional external strip of a copy produced 760,808 B (removes .comment section); x86_64 size not remeasured locally.
+- Skips/not run: x86_64/other CI platforms not run locally; no feature-on full kernel/core suites rerun in this follow-up (already green in M02/M03 entries).
+Expected vs observed; first discrepancy if any:
+- Default tests passed, but default Clippy exposed dead code from M03's new GgufFile accessor under feature-off; gated it behind moe-page-policy. No behavior change with feature on; feature Clippy clean.
+Remaining risk or blocker:
+- x86_64 default size still must be confirmed by hosted CI; M04/M05, I02/I03 hosted work remain BLOCKED: infrastructure.
+NEXT: I03 prerequisite — real Qwen4 Q4_K_M mixed-quant tensor binding with synthetic quantized fixtures/zero-allocation checks; M04 local prep and R01/R02 independent; D02+ DeepSeek full-model blocked.
+```
