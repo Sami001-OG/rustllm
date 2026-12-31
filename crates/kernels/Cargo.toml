@@ -18,9 +18,20 @@ default = []
 gdn = []
 # Opt-in Qwen4 hyper-connection residual/mixer block (default off).
 qwen4-hc = []
+# Opt-in Qwen4 PLE n-gram hash history + PLE layer math (table row source is
+# caller-provided so storage-backed mmap lookup lives in rustllm-core).
+qwen4-ple = []
 # Standalone reference-only FP32 Qwen4 QSA indexer selection primitive; off by
 # default and not wired into the engine, model loader, or CLI.
 qwen4-qsa = []
+
+[[test]]
+name = "ple_block"
+required-features = ["qwen4-ple"]
+
+[[test]]
+name = "ple_block_zero_alloc"
+required-features = ["qwen4-ple"]
 
 [[test]]
 name = "qwen4_hc_block"

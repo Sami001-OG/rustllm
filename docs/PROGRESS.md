@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Q09 — implement storage-backed PLE/n-gram embeddings; start by reading `docs/qwen4/FIXTURES.md` (ple), `LOAD_ONLY.md`, `crates/core/src/split_gguf.rs` and the Q03 PLE fixture before changing code.
+NEXT: Q10 — implement routed and shared MoE experts; start by reading `docs/qwen4/FIXTURES.md` (moe), `crates/kernels/src/` MoE primitives and the Q03 MoE fixture before changing code.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -239,4 +239,31 @@ Remaining risk or blocker:
 - FP32 borrowed weights; Q11/I01 must wrap real mixed-quant HC tensors without per-token allocation. PLE injection into hyper streams, hybrid layer scheduling, rollback and state/memory budgets remain Q09–Q11/I01.
 - Generation remains disabled; default binary unchanged only because qwen4-hc is opt-in.
 NEXT: Q09 — read docs/qwen4/{FIXTURES.md,HC_BLOCK.md,INVENTORY.md}, crates/core/src/split_gguf.rs and the Q03 ple fixture; implement storage-backed PLE/n-gram row lookup (no table-sized allocation or scan), projection/gating/norm/conv history, matching Q03 prefix/continuation/reset and manual ngram IDs.
+```
+
+```text
+Task / status / date: Q09 — storage-backed PLE n-gram embeddings / DONE / 2026-12-31
+Base commit and branch: 76113d6 (Q08 commit) / qwen4-q01-checkpoint
+Files changed: crates/kernels/src/qwen4_ple.rs, crates/kernels/tests/ple_block.rs, crates/kernels/tests/ple_block_zero_alloc.rs, crates/core/src/qwen4_ple.rs, crates/core/tests/qwen4_ple_storage.rs, crates/kernels/{Cargo.toml,src/lib.rs}, crates/core/{Cargo.toml,src/lib.rs}, docs/qwen4/PLE_BLOCK.md, docs/qwen4/COMPATIBILITY.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Q03 ple fixture source revision 312d00aad03056da5ae56c1302b5db594b92e711, sha256 5617ee8b5ac0058c8c7809c690a16a2bf3e8778c28e9627c8b2ea86b2b7412b6 (unchanged).
+- Real layout verified: ple.layers [1] (HF layer 2), eos 248044, 16 heads (3-gram, 8/ngram) x 128 dim, table [128,160003584] IQ4_NL in shard index 1 (00002-of-00003), row 72 B; real PLE state 9*8192*4 + 8 = 294,920 B/sequence.
+- Tiny fixture: 4 heads x dim 2, table [424,2], EOS 1, prefix [4,5,1,7,8,9], continuation [10], EOS reset row [83,137,245,406].
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-kernels --release --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple -> EXIT=0 after redirect; lib 31 passed; gdn_block 1, gdn_block_zero_alloc 1, qsa_block 1, qsa_block_zero_alloc 1, qwen4_hc_block 1, qwen4_hc_zero_alloc 1, ple_block 1, ple_block_zero_alloc 1 passed; 0 failed.
+- cargo test --locked -p rustllm-core --release --features qwen4 --test qwen4_ple_storage --test qwen4_config -> qwen4_config 3 passed; qwen4_ple_storage 2 passed (small split owning-shard/IQ4_NL dequant + large sparse 2,000,000-row/144MB logical table with only 3 rows written and rows_read==3).
+- cargo clippy --locked -p rustllm-kernels --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple --all-targets -- -D warnings -> clean.
+- cargo clippy --locked -p rustllm-core --features qwen4 --all-targets -- -D warnings -> clean.
+- python3 -m unittest discover -s scripts -p 'test_*.py' -q -> 21 tests OK.
+- cargo test --locked --workspace --release (default features) -> EXIT=0, no FAILED lines; cargo clippy --locked --workspace --all-targets -- -D warnings -> EXIT=0; cargo build --locked --release -p rustllm-cli -> stripped AArch64 761,240 bytes (limit 920,000), unchanged (features off by default); x86_64 binary size not remeasured locally.
+- Skips/not run: no engine/model integration; FP32 PLE weights only (real Q8_0/BF16/F32 tensors not wrapped); table supports IQ4_NL and F32 only in core reader (pinned Q4_K_M is IQ4_NL); single sequence, no padding; official Transformers upstream execution not available.
+Expected vs observed; first discrepancy if any:
+- Fixture parity passed on first run: ngram IDs exact including start/EOS reset; all stages/output within fixture tolerance; prefix-limited stages, continuation, full-run and reset match.
+- Core storage tests initially panicked at header slice index 16..24 (test shard builder had not appended kv_count); fixed builder. Clippy fixed manual is_multiple_of in PleConfig validate and needless_range_loop in test row builder. No production math/storage bug found.
+- Large sparse synthetic test writes only 3 rows into a 2,000,000-row (144 MB logical) table; Qwen4PleTable construction performs 0 row reads and three reads touch only those rows/dequantize exact IQ4_NL rows; no table-sized allocation/scan.
+Remaining risk or blocker:
+- PLE block consumes FP32 weights; Q11/I01 must wrap/dequantize Q8_0 key/value projections and BF16 conv weight without per-token allocation. Table reader currently accepts IQ4_NL (pinned) or F32 (synthetic); other quant types unsupported.
+- Single sequence/no padding; engine integration (PLE residual add to hyper streams), state rollback/speculation and memory budgeting remain Q10–Q11/I01. Generation remains disabled.
+- x86_64 binary size not remeasured locally (qwen4/qwen4-ple features off by default).
+NEXT: Q10 — read docs/qwen4/{FIXTURES.md,PLE_BLOCK.md,INVENTORY.md}, crates/kernels/src/ and the Q03 moe fixture; implement/verify router softmax top-k renormalization, routed expert gate/up/down, shared expert + sigmoid shared gate and final output, including a zero-allocation path, before Q11 engine integration.
 ```

@@ -17,7 +17,7 @@ default = []
 split-gguf = []
 # Opt-in Qwen4 experimental config/layout validation (split GGUF; generation
 # remains disabled until operators are wired).
-qwen4 = ["split-gguf"]
+qwen4 = ["split-gguf", "rustllm-kernels/qwen4-ple"]
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -37,4 +37,8 @@ required-features = ["split-gguf"]
 
 [[test]]
 name = "qwen4_config"
+required-features = ["qwen4"]
+
+[[test]]
+name = "qwen4_ple_storage"
 required-features = ["qwen4"]

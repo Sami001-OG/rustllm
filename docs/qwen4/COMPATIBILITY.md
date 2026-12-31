@@ -19,6 +19,8 @@ This document identifies the exact artifact, the independent reference sources, 
 
 > **Q08 update:** exact FP32 Qwen4 hyper-connections, residual joins and final mixer are implemented behind `rustllm-kernels/qwen4-hc`; see [`HC_BLOCK.md`](HC_BLOCK.md). Engine/model integration remains pending.
 
+> **Q09 update:** storage-backed PLE n-gram row mapping/layer math and IQ4_NL table reader are implemented behind `rustllm-kernels/qwen4-ple` and `rustllm-core/qwen4`; see [`PLE_BLOCK.md`](PLE_BLOCK.md). Engine/model integration remains pending.
+
 ## 1. Pinned sources
 
 | Item | Pinned value |

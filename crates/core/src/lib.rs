@@ -42,6 +42,8 @@ pub mod prefetch;
 pub mod sampler;
 #[cfg(feature = "split-gguf")]
 pub mod split_gguf;
+#[cfg(feature = "qwen4")]
+pub mod qwen4_ple;
 pub mod scratch;
 pub mod speculative;
 
@@ -75,6 +77,8 @@ pub use sampler::{
 };
 #[cfg(feature = "split-gguf")]
 pub use split_gguf::{SplitGguf, SplitTensorLocation, SplitTensorView};
+#[cfg(feature = "qwen4")]
+pub use qwen4_ple::Qwen4PleTable;
 pub use scratch::Scratch;
 pub use speculative::{
     argmax_logits, verify_draft_stochastic_step, verify_greedy_logits,
