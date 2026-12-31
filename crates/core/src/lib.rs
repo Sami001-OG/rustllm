@@ -39,6 +39,8 @@ pub mod moe;
 pub mod moe_cache;
 #[cfg(feature = "moe-trace")]
 pub mod moe_trace;
+#[cfg(feature = "moe-page-policy")]
+pub mod moe_page_policy;
 pub mod packfile;
 pub mod prefetch;
 pub mod sampler;
@@ -79,6 +81,11 @@ pub use moe_cache::{CacheAccess, MoeCacheStats, MoeHotCache};
 pub use moe_trace::{
     layer_weight_bytes, simulate_moe_retention, MoeExpertTrace, MoeRetentionPolicy,
     MoeRetentionSimulation, MoeTraceChunk, MoeTracePhase, MoeTraceRecord, MOE_TRACE_CAPACITY,
+};
+#[cfg(feature = "moe-page-policy")]
+pub use moe_page_policy::{
+    MoeExpertKey, MoeExpertPageMeta, MoeExpertPagePlan, MoeExpertPageState,
+    MoeExpertPolicyStats, MoePagePlanTotals, MoePageRange,
 };
 pub use prefetch::MmapPrefetcher;
 pub use packfile::{default_pack_path, write_pack_file, PackFileStats};

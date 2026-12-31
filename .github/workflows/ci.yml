@@ -36,6 +36,10 @@ jobs:
         run: |
           cargo test --locked -p rustllm-core --release --features moe-trace --test moe_trace --test moe_trace_zero_alloc --test moe
           cargo clippy --locked -p rustllm-core --features moe-trace --all-targets -- -D warnings
+      - name: M03 MoE expert page policy feature tests and clippy
+        run: |
+          cargo test --locked -p rustllm-core --release --features moe-page-policy --test moe_page_policy --test moe_page_policy_zero_alloc --test stream --test moe
+          cargo clippy --locked -p rustllm-core --features moe-page-policy --all-targets -- -D warnings
       - name: Default CPU build, dependency isolation and size guard
         shell: bash
         run: |

@@ -99,6 +99,9 @@ pub struct Scratch {
     /// Phase set by Engine before invoking forward_chunk.
     #[cfg(feature = "moe-trace")]
     pub moe_trace_phase: crate::moe_trace::MoeTracePhase,
+    /// M03 experimental expert-level page policy runtime state.
+    #[cfg(feature = "moe-page-policy")]
+    pub moe_page_policy: Option<crate::moe_page_policy::MoeExpertPageState>,
 }
 
 /// YaRN correction dimension for `n_rot` rotations (ggml `rope_yarn_corr_dim`).
@@ -174,6 +177,15 @@ impl Scratch {
                 cfg.n_layers,
                 cfg.n_expert,
                 crate::moe_trace::MOE_TRACE_CAPACITY,
+            ))
+        } else {
+            None
+        };
+        #[cfg(feature = "moe-page-policy")]
+        let moe_page_policy = if cfg.n_expert > 0 {
+            Some(crate::moe_page_policy::MoeExpertPageState::new(
+                cfg.n_layers,
+                cfg.n_expert,
             ))
         } else {
             None
@@ -272,6 +284,8 @@ impl Scratch {
             moe_trace_chunk: None,
             #[cfg(feature = "moe-trace")]
             moe_trace_phase: crate::moe_trace::MoeTracePhase::Prefill,
+            #[cfg(feature = "moe-page-policy")]
+            moe_page_policy,
         })
     }
 

@@ -2,6 +2,8 @@ use crate::budget::select_cold_layers;
 use crate::config::ModelConfig;
 use crate::error::{CoreError, GgufError};
 use crate::gguf::{AlignmentPolicy, GgufFile, TensorView};
+#[cfg(feature = "moe-page-policy")]
+use crate::moe_page_policy::MoeExpertPagePlan;
 use crate::packfile::{eligible_jobs, try_map_pack_file, MappedPackFile};
 use rustllm_kernels::packed::{pack_tensor, PackedTensorData};
 use rustllm_kernels::{MatWeight, TensorType};
@@ -302,6 +304,8 @@ pub struct Model {
     packed: PackedStore,
     repacked_bytes: usize,
     stream: Option<StreamPlan>,
+    #[cfg(feature = "moe-page-policy")]
+    moe_pages: Option<MoeExpertPagePlan>,
 }
 
 impl Model {
@@ -347,6 +351,8 @@ impl Model {
         let mut packed = PackedStore::None;
         let mut repacked_bytes = 0usize;
         let mut stream = None;
+        #[cfg(feature = "moe-page-policy")]
+        let mut moe_pages = None;
         match repack {
             RepackMode::Auto => {
                 // Prefer a valid offline sidecar next to the model: it is mapped
@@ -428,6 +434,10 @@ impl Model {
                 // Precompute page-aligned per-layer discard ranges from tensor
                 // metadata. Never probe the sidecar or pack any weights.
                 stream = Some(StreamPlan::build(&gguf, config.n_layers));
+                #[cfg(feature = "moe-page-policy")]
+                if config.n_expert > 0 {
+                    moe_pages = Some(MoeExpertPagePlan::build(&gguf, &config)?);
+                }
             }
         }
         let model = Self {
@@ -436,6 +446,8 @@ impl Model {
             packed,
             repacked_bytes,
             stream,
+            #[cfg(feature = "moe-page-policy")]
+            moe_pages,
         };
         // Validate all weight tensors eagerly so configuration errors surface
         // at load time rather than inside the first forward pass.
@@ -457,6 +469,12 @@ impl Model {
     #[inline]
     pub(crate) fn stream_plan(&self) -> Option<&StreamPlan> {
         self.stream.as_ref()
+    }
+
+    /// M03 experimental expert-level mapped-page metadata (Stream MoE models).
+    #[cfg(feature = "moe-page-policy")]
+    pub fn moe_page_plan(&self) -> Option<&MoeExpertPagePlan> {
+        self.moe_pages.as_ref()
     }
 
     #[inline]

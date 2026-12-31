@@ -634,6 +634,12 @@ impl GgufFile {
         self.mmap.as_ptr() as usize
     }
 
+    /// OS page size used for aligned mapping advice ranges.
+    #[inline]
+    pub(crate) fn page_size(&self) -> usize {
+        self.page_size
+    }
+
     /// Largest full-page subrange `(mapping_offset, length)` contained inside
     /// `[offset, offset + len)`; partial edge pages are excluded so adjacent
     /// tensor or metadata bytes are never touched.

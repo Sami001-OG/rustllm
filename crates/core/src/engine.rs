@@ -8,6 +8,8 @@ use crate::model::{
 };
 use crate::moe;
 use crate::moe_cache::{CacheAccess, MoeCacheStats, MoeHotCache};
+#[cfg(feature = "moe-page-policy")]
+use crate::moe_page_policy::{MoeExpertPagePlan, MoeExpertPolicyStats};
 use crate::prefetch::MmapPrefetcher;
 use crate::scratch::{Scratch, MOE_WORKERS};
 use rustllm_kernels::{self as kernels, KernelBackend, MatWeight, QuantScratch, Resolved};
@@ -393,12 +395,63 @@ impl<'m, B: Backend> Engine<'m, B> {
         }
     }
 
+    /// M03 experimental expert-level mapped-page retention switch. Requires a
+    /// Stream-loaded MoE model; `enabled=false` restores the existing
+    /// whole-layer/dense release policy. `hot_bytes` is the per-layer budget
+    /// for retained routed-expert owned pages; call before inference.
+    #[cfg(feature = "moe-page-policy")]
+    pub fn configure_moe_expert_page_policy(
+        &mut self,
+        enabled: bool,
+        hot_bytes: u64,
+    ) -> Result<(), CoreError> {
+        if !self.model.is_streaming() {
+            return Err(CoreError::Unsupported(
+                "MoE expert page policy requires RepackMode::Stream".into(),
+            ));
+        }
+        if self.cfg.n_expert == 0 {
+            return Err(CoreError::Unsupported(
+                "MoE expert page policy requires an MoE model".into(),
+            ));
+        }
+        let Some(state) = self.scratch.moe_page_policy.as_mut() else {
+            return Err(CoreError::Unsupported(
+                "MoE expert page policy state unavailable".into(),
+            ));
+        };
+        state.configure(enabled, hot_bytes);
+        Ok(())
+    }
+
+    /// M03 experimental policy counters (None when dense/feature state absent).
+    #[cfg(feature = "moe-page-policy")]
+    pub fn moe_expert_page_policy_stats(&self) -> Option<MoeExpertPolicyStats> {
+        self.scratch
+            .moe_page_policy
+            .as_ref()
+            .map(|state| state.stats())
+    }
+
+    /// Retained-expert mask for `layer` from the last policy release.
+    #[cfg(feature = "moe-page-policy")]
+    pub fn moe_expert_page_policy_retained(&self, layer: usize) -> Option<&[bool]> {
+        self.scratch
+            .moe_page_policy
+            .as_ref()
+            .and_then(|state| state.retained_mask(layer))
+    }
+
     /// Reset the sequence position (KV cache contents are logically discarded;
     /// new appends overwrite old entries).
     pub fn reset(&mut self) {
         self.pos = 0;
         self.kv.reset();
         self.backend.reset_kv();
+        #[cfg(feature = "moe-page-policy")]
+        if let Some(state) = self.scratch.moe_page_policy.as_mut() {
+            state.reset();
+        }
     }
 
     /// Roll the KV cache and logical position back to `new_len` tokens
@@ -441,6 +494,8 @@ impl<'m, B: Backend> Engine<'m, B> {
         }
         let stream_plan = self.model.stream_plan();
         let stream_file_cache = self.stream_file_cache.as_ref();
+        #[cfg(feature = "moe-page-policy")]
+        let moe_page_plan = self.model.moe_page_plan();
         let mut off = 0usize;
         while off < total {
             let n = (total - off).min(self.prefill_batch);
@@ -467,6 +522,8 @@ impl<'m, B: Backend> Engine<'m, B> {
                     true,
                     false,
                     logits_out,
+                    #[cfg(feature = "moe-page-policy")]
+                    moe_page_plan,
                 )?;
             } else {
                 forward_chunk(
@@ -487,6 +544,8 @@ impl<'m, B: Backend> Engine<'m, B> {
                     true,
                     false,
                     &mut [],
+                    #[cfg(feature = "moe-page-policy")]
+                    moe_page_plan,
                 )?;
             }
             off += n;
@@ -527,6 +586,8 @@ impl<'m, B: Backend> Engine<'m, B> {
         }
         let stream_plan = self.model.stream_plan();
         let stream_file_cache = self.stream_file_cache.as_ref();
+        #[cfg(feature = "moe-page-policy")]
+        let moe_page_plan = self.model.moe_page_plan();
         let mut off = 0usize;
         while off < total {
             let n = (total - off).min(self.prefill_batch);
@@ -550,6 +611,8 @@ impl<'m, B: Backend> Engine<'m, B> {
                 true,
                 true,
                 out,
+                #[cfg(feature = "moe-page-policy")]
+                moe_page_plan,
             )?;
             off += n;
         }
@@ -569,6 +632,8 @@ impl<'m, B: Backend> Engine<'m, B> {
         }
         let stream_plan = self.model.stream_plan();
         let stream_file_cache = self.stream_file_cache.as_ref();
+        #[cfg(feature = "moe-page-policy")]
+        let moe_page_plan = self.model.moe_page_plan();
         forward_chunk(
             &self.cfg,
             &self.weights,
@@ -587,6 +652,8 @@ impl<'m, B: Backend> Engine<'m, B> {
             true,
             false,
             logits_out,
+            #[cfg(feature = "moe-page-policy")]
+            moe_page_plan,
         )?;
         self.pos += 1;
         Ok(())
@@ -631,6 +698,8 @@ fn forward_chunk<B: Backend>(
     prefix_exact_q8_k: bool,
     exact_batch: bool,
     logits_out: &mut [f32],
+    #[cfg(feature = "moe-page-policy")]
+    moe_page_plan: Option<&MoeExpertPagePlan>,
 ) -> Result<(), CoreError> {
     let n = tokens.len();
     debug_assert!(n >= 1 && n <= sc.max_batch);
@@ -891,6 +960,29 @@ fn forward_chunk<B: Backend>(
         if let Some(plan) = stream_plan {
             let evict_file_cache = stream_file_cache
                 .is_some_and(|cache| cache.evicts_layer(l));
+            #[cfg(feature = "moe-page-policy")]
+            {
+                let policy_active = sc
+                    .moe_page_policy
+                    .as_ref()
+                    .is_some_and(|state| state.enabled());
+                if policy_active {
+                    if let (Some(moe_plan), Some(state)) =
+                        (moe_page_plan, sc.moe_page_policy.as_mut())
+                    {
+                        if moe_plan.is_moe_layer(l) {
+                            state.release_layer(moe_plan, gguf, l, evict_file_cache);
+                        } else {
+                            plan.release_layer(gguf, l, evict_file_cache);
+                        }
+                    } else {
+                        plan.release_layer(gguf, l, evict_file_cache);
+                    }
+                } else {
+                    plan.release_layer(gguf, l, evict_file_cache);
+                }
+            }
+            #[cfg(not(feature = "moe-page-policy"))]
             plan.release_layer(gguf, l, evict_file_cache);
         }
     }
@@ -990,6 +1082,15 @@ fn forward_moe_into_proj<B: Backend>(
         if !seen {
             sc.moe_unique_experts[unique] = e;
             unique += 1;
+        }
+    }
+
+    #[cfg(feature = "moe-page-policy")]
+    if let Some(state) = sc.moe_page_policy.as_mut() {
+        if state.enabled() {
+            for ui in 0..unique {
+                state.observe(layer, sc.moe_unique_experts[ui]);
+            }
         }
     }
 

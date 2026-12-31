@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: M03 — build one experimental expert-level retention policy from M02 trace evidence, keyed by model/shard/layer/expert with actual bytes, no heap weight copies, preserving shared/dense tensors and whole-layer policy/disable switch; deterministic eviction/refault parity/no-allocation/reset tests. M04/M05 and I02–I05 need authorized free hosted cgroup/model access; R01–R03 and D01+ remain queued.
+NEXT: M04 — add/run fixed-cap paired old-vs-experimental-policy comparison (fresh cgroups, swap disabled, identical prompts/model/KV/threads/context, alternating order, >=6 pairs, include plain streaming and llama.cpp, report samples/paired medians/failures/uncertainty). Local implementation can prepare repetition/policy support, but actual M04 measurements require authorized free hosted cgroup runs and are BLOCKED: infrastructure locally; M05 then follows M04. I02–I05/R01–R03/D01+ remain queued.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -388,4 +388,25 @@ Remaining risk or blocker:
 - Trace capacity fixed 16384; overflow explicit in dropped_events. Whole-layer simulator consumes caller-provided layer tensor bytes via layer_weight_bytes and assumes greedy model-order retention matching stream_cache_plan.
 - M04/M05 require authorized free hosted cgroup runs; M03 policy implementation next; x86_64 binary size not remeasured locally.
 NEXT: M03 — build one experimental expert-level policy from M02 evidence, add deterministic eviction/refault/no-allocation/reset tests and a disable/whole-layer switch; then M04/M05 hosted; I02–I05/R01–R03/D01+ remain.
+```
+
+```text
+Task / status / date: M03 — experimental expert-level mapped-page retention policy / DONE / 2026-12-31
+Base commit and branch: 25a596a (M02 commit) / qwen4-q01-checkpoint
+Files changed: crates/core/src/{moe_page_policy,model,scratch,engine,gguf,lib}.rs, crates/core/Cargo.toml, crates/core/tests/{moe_page_policy,moe_page_policy_zero_alloc}.rs, .github/workflows/ci.yml, docs/MEMORY_EVIDENCE_M03.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Synthetic Qwen2-MoE Stream fixture (1 layer, 4 experts, shared expert, TQ2_0 matrices, OS page size 4096, 50688 actual bytes/expert); no local hosted benchmark.
+- Policy chosen from M02 simulated evidence: frequency-based (LFU with LRU/expert tie-break) mapped-page retention; no heap copies; prefetch unchanged.
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-core --release --features moe-page-policy --test moe_page_policy --test moe_page_policy_zero_alloc -> moe_page_policy 3 passed; zero_alloc harness passed (0 allocations after warmup across prefill/decode/verify/reset).
+- cargo test --locked -p rustllm-core --release --features moe-page-policy --test stream --test moe --test moe_zero_alloc -> stream 4 passed, moe 6 passed, moe_zero_alloc 1 passed.
+- cargo clippy --locked -p rustllm-core --features moe-page-policy --all-targets -- -D warnings -> clean.
+- Initial tests failed due to test bugs (budget equal to expert0 owned bytes could not fit expert1 because edge alignment makes owned_bytes differ; repeated prefill without reset changed KV context); fixed tests with max(meta0,meta1) budget and reset before cycles; policy code unchanged. Default workspace tests/CLI size not rerun in this entry yet (feature off default).
+- Skips/not run: no hosted cgroup paired M04 measurement; no prefetch experiment; no split-model shard policy; M05 waits on M04; x86_64 size not remeasured locally.
+Expected vs observed; first discrepancy if any:
+- Metadata exactly matches actual gate+up+down payload bytes; owned ranges page-aligned/non-overlapping; shared edge pages accounted and never advised; deterministic retained mask [false,true,false,false] at one-expert budget, exact discard ranges/bytes and shared edge counters; reset rerun bit-identical logits/stats; disabled switch identical output/no policy accesses; refault parity vs Off within 1e-5/argmax match over two reset cycles. Zero allocations confirmed.
+Remaining risk or blocker:
+- M04 actual paired fixed-cap benchmark requires authorized free hosted CPU runner/cgroup and real OLMoE/Qwen models; M05 only after M04. M03 currently validated on synthetic fixture only; no performance/memory claim yet.
+- Shared edge pages are conservatively not evicted by expert policy; generic single-file Model uses shard=0. Prefetch remains unchanged.
+NEXT: M04 — prepare/run fixed-cap paired policy comparison on authorized free hosted infrastructure; local code/harness support possible but measurements BLOCKED: infrastructure; M05 follows M04; I02–I05/R01–R03/D01+ remain.
 ```
