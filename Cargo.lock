@@ -664,6 +664,7 @@ dependencies = [
  "libc",
  "memmap2",
  "rustllm-kernels",
+ "serde_json",
 ]
 
 [[package]]

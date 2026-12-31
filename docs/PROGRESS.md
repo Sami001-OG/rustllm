@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Q10 — implement routed and shared MoE experts; start by reading `docs/qwen4/FIXTURES.md` (moe), `crates/kernels/src/` MoE primitives and the Q03 MoE fixture before changing code.
+NEXT: Q11 — implement Qwen4 hybrid sequence state and memory planning; start by reading `docs/qwen4/{INVENTORY.md,FIXTURES.md,LOAD_ONLY.md}`, `crates/core/src/{budget,engine,kv_cache,scratch,model}.rs` and the Q06–Q10 block APIs.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -266,4 +266,30 @@ Remaining risk or blocker:
 - Single sequence/no padding; engine integration (PLE residual add to hyper streams), state rollback/speculation and memory budgeting remain Q10–Q11/I01. Generation remains disabled.
 - x86_64 binary size not remeasured locally (qwen4/qwen4-ple features off by default).
 NEXT: Q10 — read docs/qwen4/{FIXTURES.md,PLE_BLOCK.md,INVENTORY.md}, crates/kernels/src/ and the Q03 moe fixture; implement/verify router softmax top-k renormalization, routed expert gate/up/down, shared expert + sigmoid shared gate and final output, including a zero-allocation path, before Q11 engine integration.
+```
+
+```text
+Task / status / date: Q10 — routed and shared MoE experts / DONE / 2026-12-31
+Base commit and branch: ab7e151 (Q09 commit) / qwen4-q01-checkpoint
+Files changed: crates/kernels/src/qwen4_moe.rs, crates/kernels/tests/qwen4_moe_block.rs, crates/kernels/tests/qwen4_moe_zero_alloc.rs, crates/core/tests/qwen4_moe_cache.rs, crates/kernels/{Cargo.toml,src/lib.rs}, crates/core/Cargo.toml (qwen4 feature enables kernels/qwen4-moe; serde_json dev-dep), Cargo.lock, docs/qwen4/MOE_BLOCK.md, docs/qwen4/COMPATIBILITY.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Q03 moe fixture source revision 312d00aad03056da5ae56c1302b5db594b92e711, sha256 13d3e0d41622af1321300c9c191be512b90107e9365e6c8d816ff4020e378789 (unchanged).
+- Fixture: hidden 8, 6 experts, top-2, routed inter 6, shared inter 5, norm_topk true; selected [[2,5],[5,3],[1,5]]; router probability gap 0.007996.
+- Real Qwen4-35B-A3B: hidden 2048, 256 experts, top-8, routed/shared inter 512, norm_topk true; Q02 tensor layouts audited in model.rs.
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-kernels --release --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe -> EXIT=0; lib 31 passed; gdn_block/gdn_zero/qsa_block/qsa_zero/qwen4_hc_block/qwen4_hc_zero/ple_block/ple_zero/qwen4_moe_block/qwen4_moe_zero all passed; 0 failed.
+- cargo test --locked -p rustllm-core --release --features qwen4 --test qwen4_moe_cache -> 1 passed (existing moe::route_token selected IDs exact/weights match fixture; kernel direct source, MoeHotCache capacity-6 source with hits>0, cache-disabled capacity-0 source all match fixture; cached vs direct max diff <1e-6).
+- cargo clippy --locked -p rustllm-kernels --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe --all-targets -- -D warnings -> clean.
+- cargo clippy --locked -p rustllm-core --features qwen4 --all-targets -- -D warnings -> clean.
+- python3 -m unittest discover -s scripts -p 'test_*.py' -q -> 21 tests OK.
+- cargo test --locked --workspace --release (default features) -> EXIT=0, no FAILED lines; cargo clippy --locked --workspace --all-targets -- -D warnings -> EXIT=0; cargo build --locked --release -p rustllm-cli -> stripped AArch64 761,240 bytes (limit 920,000), unchanged (features off by default); x86_64 binary size not remeasured locally.
+- Skips/not run: no Qwen4 engine/model integration; FP32 weights only (real Q4_K routed experts, Q8_0 shared, F32 router/shared-gate not wrapped); existing engine forward_moe_into_proj not executed with Qwen4Config/SplitGguf; official Transformers upstream execution unavailable.
+Expected vs observed; first discrepancy if any:
+- Kernel fixture test and core direct/cached/disabled-cache tests passed on first run; existing moe::route_token matched fixture selected IDs and weights. No math discrepancy found.
+- Test compile initially failed borrow of output slice while stages alive (test assertion removed) and Clippy flagged too_many_arguments on a test helper (allowed). No production bug found.
+- Audit finding: existing core router/cache/shared-expert paths already implement Qwen4 semantics (softmax top-k deterministic tie, norm_topk with F16-normal clamp, single shared expert sigmoid gate) and match Q02 tensor layouts; they are not yet wired to Qwen4Config/SplitGguf. Kernel avoids loading all experts by routing first then requesting selected expert ids through Qwen4MoeExpertSource.
+Remaining risk or blocker:
+- FP32 borrowed weights only; real Q4_K_M tensors need Q11/I01 wrapping/cache sizing for Q4_K expert bytes. Existing engine uses ModelConfig/GgufFile; Qwen4 split/config/hybrid state integration remains Q11/I01. Generation disabled.
+- x86_64 binary size not remeasured locally (qwen4/qwen4-moe features off by default).
+NEXT: Q11 — implement Qwen4 hybrid sequence state and memory planning, add opt-in tiny complete model WIRING/validation per Q06–Q10 blocks, and keep generation disabled until I01 parity proves it.
 ```

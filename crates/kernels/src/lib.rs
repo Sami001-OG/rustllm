@@ -34,6 +34,8 @@ pub mod gdn;
 pub mod qwen4_hc;
 #[cfg(feature = "qwen4-ple")]
 pub mod qwen4_ple;
+#[cfg(feature = "qwen4-moe")]
+pub mod qwen4_moe;
 
 #[cfg(feature = "qwen4-qsa")]
 pub mod qwen4_qsa;

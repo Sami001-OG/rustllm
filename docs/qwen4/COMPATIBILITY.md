@@ -21,6 +21,8 @@ This document identifies the exact artifact, the independent reference sources, 
 
 > **Q09 update:** storage-backed PLE n-gram row mapping/layer math and IQ4_NL table reader are implemented behind `rustllm-kernels/qwen4-ple` and `rustllm-core/qwen4`; see [`PLE_BLOCK.md`](PLE_BLOCK.md). Engine/model integration remains pending.
 
+> **Q10 update:** Qwen4 routed/shared MoE block and cache/direct/disabled-cache fixture verification are implemented behind `rustllm-kernels/qwen4-moe` and `rustllm-core/qwen4`; see [`MOE_BLOCK.md`](MOE_BLOCK.md). Engine/model integration remains pending.
+
 ## 1. Pinned sources
 
 | Item | Pinned value |

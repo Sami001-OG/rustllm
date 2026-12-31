@@ -21,6 +21,9 @@ qwen4-hc = []
 # Opt-in Qwen4 PLE n-gram hash history + PLE layer math (table row source is
 # caller-provided so storage-backed mmap lookup lives in rustllm-core).
 qwen4-ple = []
+# Opt-in Qwen4 routed + shared MoE block (expert source abstraction for cached
+# or storage-backed expert weights).
+qwen4-moe = []
 # Standalone reference-only FP32 Qwen4 QSA indexer selection primitive; off by
 # default and not wired into the engine, model loader, or CLI.
 qwen4-qsa = []
@@ -32,6 +35,14 @@ required-features = ["qwen4-ple"]
 [[test]]
 name = "ple_block_zero_alloc"
 required-features = ["qwen4-ple"]
+
+[[test]]
+name = "qwen4_moe_block"
+required-features = ["qwen4-moe"]
+
+[[test]]
+name = "qwen4_moe_zero_alloc"
+required-features = ["qwen4-moe"]
 
 [[test]]
 name = "qwen4_hc_block"
