@@ -370,6 +370,29 @@ impl<'m, B: Backend> Engine<'m, B> {
         self.moe_cache.bytes()
     }
 
+    /// M02 benchmark-only expert-reuse trace (None for dense models when the
+    /// `moe-trace` feature is enabled).
+    #[cfg(feature = "moe-trace")]
+    pub fn moe_trace(&self) -> Option<&crate::moe_trace::MoeExpertTrace> {
+        self.scratch.moe_trace.as_ref()
+    }
+
+    /// Clear the preallocated MoE trace in place (no allocation).
+    #[cfg(feature = "moe-trace")]
+    pub fn clear_moe_trace(&mut self) {
+        if let Some(trace) = self.scratch.moe_trace.as_mut() {
+            trace.clear();
+        }
+    }
+
+    /// Enable/disable M02 tracing without changing computation or allocating.
+    #[cfg(feature = "moe-trace")]
+    pub fn set_moe_trace_enabled(&mut self, enabled: bool) {
+        if let Some(trace) = self.scratch.moe_trace.as_mut() {
+            trace.set_enabled(enabled);
+        }
+    }
+
     /// Reset the sequence position (KV cache contents are logically discarded;
     /// new appends overwrite old entries).
     pub fn reset(&mut self) {
@@ -412,6 +435,10 @@ impl<'m, B: Backend> Engine<'m, B> {
         // before prefill reads the raw GGUF matrix rows (prefill still uses
         // the zero-copy rows; decode uses the packed sidecar).
         self.model.release_sidecar_pages();
+        #[cfg(feature = "moe-trace")]
+        {
+            self.scratch.moe_trace_phase = crate::moe_trace::MoeTracePhase::Prefill;
+        }
         let stream_plan = self.model.stream_plan();
         let stream_file_cache = self.stream_file_cache.as_ref();
         let mut off = 0usize;
@@ -494,6 +521,10 @@ impl<'m, B: Backend> Engine<'m, B> {
         validate_context_room(start, total, self.max_seq)?;
         validate_token_ids(&self.cfg, tokens)?;
         self.model.release_sidecar_pages();
+        #[cfg(feature = "moe-trace")]
+        {
+            self.scratch.moe_trace_phase = crate::moe_trace::MoeTracePhase::Verify;
+        }
         let stream_plan = self.model.stream_plan();
         let stream_file_cache = self.stream_file_cache.as_ref();
         let mut off = 0usize;
@@ -532,6 +563,10 @@ impl<'m, B: Backend> Engine<'m, B> {
         validate_logits_buffer(&self.cfg, logits_out)?;
         validate_token_ids(&self.cfg, &[token])?;
         validate_context_room(self.pos, 1, self.max_seq)?;
+        #[cfg(feature = "moe-trace")]
+        {
+            self.scratch.moe_trace_phase = crate::moe_trace::MoeTracePhase::Decode;
+        }
         let stream_plan = self.model.stream_plan();
         let stream_file_cache = self.stream_file_cache.as_ref();
         forward_chunk(
@@ -619,6 +654,16 @@ fn forward_chunk<B: Backend>(
         if logits_out.len() != need {
             return Err(CoreError::Format("logits buffer size mismatch".into()));
         }
+    }
+
+    #[cfg(feature = "moe-trace")]
+    {
+        let phase = sc.moe_trace_phase;
+        let chunk = sc
+            .moe_trace
+            .as_mut()
+            .and_then(|trace| trace.begin_chunk(phase, start_pos, n));
+        sc.moe_trace_chunk = chunk;
     }
 
     // ---- Token embeddings (dequantize one row per token into the arena) ----
@@ -945,6 +990,17 @@ fn forward_moe_into_proj<B: Backend>(
         if !seen {
             sc.moe_unique_experts[unique] = e;
             unique += 1;
+        }
+    }
+
+    #[cfg(feature = "moe-trace")]
+    {
+        if let (Some(trace), Some(chunk)) = (sc.moe_trace.as_mut(), sc.moe_trace_chunk) {
+            let bytes = moe.experts.expert_total_bytes() as u64;
+            for ui in 0..unique {
+                let e = sc.moe_unique_experts[ui];
+                trace.record_event(layer, e, bytes, chunk);
+            }
         }
     }
 

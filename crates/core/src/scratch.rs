@@ -89,6 +89,16 @@ pub struct Scratch {
     pub moe_worker_up: Vec<f32>,
     /// Per-worker quantized-activation scratch for serial expert matmuls.
     pub moe_worker_quant: Vec<QuantScratch>,
+    /// M02 benchmark-only preallocated MoE expert-reuse trace (None for dense
+    /// models or when the feature is disabled).
+    #[cfg(feature = "moe-trace")]
+    pub moe_trace: Option<crate::moe_trace::MoeExpertTrace>,
+    /// Metadata for the chunk currently being traced.
+    #[cfg(feature = "moe-trace")]
+    pub moe_trace_chunk: Option<crate::moe_trace::MoeTraceChunk>,
+    /// Phase set by Engine before invoking forward_chunk.
+    #[cfg(feature = "moe-trace")]
+    pub moe_trace_phase: crate::moe_trace::MoeTracePhase,
 }
 
 /// YaRN correction dimension for `n_rot` rotations (ggml `rope_yarn_corr_dim`).
@@ -158,6 +168,16 @@ impl Scratch {
             .collect();
 
         let quant = QuantScratch::try_new(quant_cols, max_batch).map_err(CoreError::Kernel)?;
+        #[cfg(feature = "moe-trace")]
+        let moe_trace = if cfg.n_expert > 0 {
+            Some(crate::moe_trace::MoeExpertTrace::new(
+                cfg.n_layers,
+                cfg.n_expert,
+                crate::moe_trace::MOE_TRACE_CAPACITY,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             max_batch,
             max_seq,
@@ -246,6 +266,12 @@ impl Scratch {
                 }
                 v
             },
+            #[cfg(feature = "moe-trace")]
+            moe_trace,
+            #[cfg(feature = "moe-trace")]
+            moe_trace_chunk: None,
+            #[cfg(feature = "moe-trace")]
+            moe_trace_phase: crate::moe_trace::MoeTracePhase::Prefill,
         })
     }
 

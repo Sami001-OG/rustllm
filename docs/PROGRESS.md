@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: M02 — instrument unique routed expert reuse behind a benchmark-only feature, preallocate counters/bounded trace with layer/expert/bytes/token/chunk/reuse distance, separate prefill/decode, zero allocations and output parity, then offline whole-layer/LRU/frequency retention simulation. M03 follows; M04/M05 and I02–I05 need authorized free hosted resources/real weights; R01–R03 and D01+ remain queued.
+NEXT: M03 — build one experimental expert-level retention policy from M02 trace evidence, keyed by model/shard/layer/expert with actual bytes, no heap weight copies, preserving shared/dense tensors and whole-layer policy/disable switch; deterministic eviction/refault parity/no-allocation/reset tests. M04/M05 and I02–I05 need authorized free hosted cgroup/model access; R01–R03 and D01+ remain queued.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -368,4 +368,24 @@ Remaining risk or blocker:
 - M01 code is locally verified with mocked flow and local CLI smoke; actual hosted memory profile remains to be rerun with bench-trace binary in authorized infrastructure (M04/M05), and llama_run.cpp compile/parity must be confirmed by the hosted workflow.
 - Default AArch64 binary grew 112 bytes (761,240 -> 761,352) due cfg-guarded code; still under budget. x86_64 size not remeasured locally.
 NEXT: M02 — trace unique routed expert reuse behind benchmark-only feature; then M03 policy; M04/M05 and I02–I05 require authorized free hosted cgroup/model access; D01 metadata feasibility independent.
+```
+
+```text
+Task / status / date: M02 — Trace expert reuse / DONE / 2026-12-31
+Base commit and branch: d02c778 (M01 commit) / qwen4-q01-checkpoint
+Files changed: crates/core/src/{moe_trace,scratch,engine,lib}.rs, crates/core/Cargo.toml, crates/core/tests/{moe_trace,moe_trace_zero_alloc}.rs, .github/workflows/ci.yml, docs/MEMORY_EVIDENCE_M02.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Synthetic Qwen2-MoE fixture (4 experts, top-2, shared expert, 32 vocab) used for trace phase/byte/reuse/off-on parity tests; no model download/hosted trace.
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-core --release --features moe-trace --test moe_trace --test moe_trace_zero_alloc -> moe_trace 3 passed; moe_trace_zero_alloc passed (0 allocations after warmup).
+- cargo test --locked -p rustllm-core --release --features moe-trace --test moe --test moe_zero_alloc --test stream_zero_alloc -> moe 6 passed, moe_zero_alloc 1 passed, stream_zero_alloc passed.
+- cargo clippy --locked -p rustllm-core --features moe-trace --all-targets -- -D warnings -> clean after replacing manual Default with derive.
+- Workflow syntax/CI step added; full default workspace tests/Clippy and CLI size not rerun in this entry yet (default feature off, no default code path change).
+- Skips/not run: no hosted benchmark trace/replay (M04/M05); simulator synthetic unit cases only; no M03 policy yet.
+Expected vs observed; first discrepancy if any:
+- Initial LFU-vs-LRU unit sequence produced equal hits under both policies; corrected test sequence to A,A,B,C,A at budget 200 so LFU keeps hot A (2 hits) while LRU evicts it (1 hit). Implementation math matched expected after test correction. Trace off/on outputs exact; zero allocations confirmed.
+Remaining risk or blocker:
+- Trace capacity fixed 16384; overflow explicit in dropped_events. Whole-layer simulator consumes caller-provided layer tensor bytes via layer_weight_bytes and assumes greedy model-order retention matching stream_cache_plan.
+- M04/M05 require authorized free hosted cgroup runs; M03 policy implementation next; x86_64 binary size not remeasured locally.
+NEXT: M03 — build one experimental expert-level policy from M02 evidence, add deterministic eviction/refault/no-allocation/reset tests and a disable/whole-layer switch; then M04/M05 hosted; I02–I05/R01–R03/D01+ remain.
 ```

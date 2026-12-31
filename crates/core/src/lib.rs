@@ -37,6 +37,8 @@ pub mod kv_cache;
 pub mod model;
 pub mod moe;
 pub mod moe_cache;
+#[cfg(feature = "moe-trace")]
+pub mod moe_trace;
 pub mod packfile;
 pub mod prefetch;
 pub mod sampler;
@@ -73,6 +75,11 @@ pub use gguf::{
 pub use kv_cache::{KvCache, KvCacheDtype};
 pub use model::{LayerWeights, Model, ModelWeights, MoeWeights, RepackMode, StackedExperts};
 pub use moe_cache::{CacheAccess, MoeCacheStats, MoeHotCache};
+#[cfg(feature = "moe-trace")]
+pub use moe_trace::{
+    layer_weight_bytes, simulate_moe_retention, MoeExpertTrace, MoeRetentionPolicy,
+    MoeRetentionSimulation, MoeTraceChunk, MoeTracePhase, MoeTraceRecord, MOE_TRACE_CAPACITY,
+};
 pub use prefetch::MmapPrefetcher;
 pub use packfile::{default_pack_path, write_pack_file, PackFileStats};
 pub use sampler::{

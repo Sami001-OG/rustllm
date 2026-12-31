@@ -32,6 +32,10 @@ jobs:
           cargo test --locked -p rustllm-core --release --features qwen4
           cargo clippy --locked -p rustllm-kernels --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe --all-targets -- -D warnings
           cargo clippy --locked -p rustllm-core --features qwen4 --all-targets -- -D warnings
+      - name: M02 MoE trace feature tests and clippy
+        run: |
+          cargo test --locked -p rustllm-core --release --features moe-trace --test moe_trace --test moe_trace_zero_alloc --test moe
+          cargo clippy --locked -p rustllm-core --features moe-trace --all-targets -- -D warnings
       - name: Default CPU build, dependency isolation and size guard
         shell: bash
         run: |
