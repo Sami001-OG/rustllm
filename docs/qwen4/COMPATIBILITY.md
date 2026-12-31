@@ -17,6 +17,8 @@ This document identifies the exact artifact, the independent reference sources, 
 
 > **Q07 update:** the complete single-sequence FP32 Qwen Sparse Attention + indexer block (cached KV/group/tail state, deterministic selection, sparse attention, gate, projection) is implemented behind `rustllm-kernels/qwen4-qsa`; see [`QSA_BLOCK.md`](QSA_BLOCK.md). Engine/model integration remains pending.
 
+> **Q08 update:** exact FP32 Qwen4 hyper-connections, residual joins and final mixer are implemented behind `rustllm-kernels/qwen4-hc`; see [`HC_BLOCK.md`](HC_BLOCK.md). Engine/model integration remains pending.
+
 ## 1. Pinned sources
 
 | Item | Pinned value |

@@ -30,6 +30,8 @@ pub mod ternary;
 
 #[cfg(feature = "gdn")]
 pub mod gdn;
+#[cfg(feature = "qwen4-hc")]
+pub mod qwen4_hc;
 
 #[cfg(feature = "qwen4-qsa")]
 pub mod qwen4_qsa;

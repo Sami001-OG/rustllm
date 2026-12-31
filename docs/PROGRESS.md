@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Q08 — implement Qwen4 residual streams and mixer (hyper-connections); start by reading `docs/qwen4/FIXTURES.md` (gated_residual), `LOAD_ONLY.md`, and comparing a deterministic two-block fixture before integrating.
+NEXT: Q09 — implement storage-backed PLE/n-gram embeddings; start by reading `docs/qwen4/FIXTURES.md` (ple), `LOAD_ONLY.md`, `crates/core/src/split_gguf.rs` and the Q03 PLE fixture before changing code.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -215,4 +215,28 @@ Remaining risk or blocker:
 - FP32 borrowed weights only; Q8_0 (attention projections), BF16 (indexer projections), F32 norms must be wrapped in Q11/I01 without per-token allocation. Scalar projection/scores loops are correctness-first, not SIMD optimized. State rollback/speculation, F16/Q8 KV cache and engine scheduling remain Q11/I01.
 - Workspace keeps O(heads * selection_width) attention scratch and O(T * width) selected-index scratch only; no context-squared attention matrix. Retained KV state is provisioned for full max_seq history (8 MiB/layer at 2K real).
 NEXT: Q08 — read docs/qwen4/{FIXTURES.md,QSA_BLOCK.md}, crates/core/src/{config,model}.rs and the Q03 gated_residual fixture; implement exact Qwen4 hyper-connection norm/down/up/inject and final mixer, verify two-block joins, and keep generation disabled until integration.
+```
+
+```text
+Task / status / date: Q08 — Qwen4 hyper-connections, residual joins and final mixer / DONE / 2026-12-31
+Base commit and branch: 06f3324 (Q07 commit) / qwen4-q01-checkpoint
+Files changed: crates/kernels/src/qwen4_hc.rs, crates/kernels/tests/qwen4_hc_block.rs, crates/kernels/tests/qwen4_hc_zero_alloc.rs, crates/kernels/Cargo.toml, crates/kernels/src/lib.rs, docs/qwen4/HC_BLOCK.md, docs/qwen4/COMPATIBILITY.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Q03 gated_residual fixture source revision 312d00aad03056da5ae56c1302b5db594b92e711, sha256 c83e7805ee2605ae5754aa397c66a7f1b78b8e8c791968305b3fc827315602b9 (unchanged).
+- Tiny fixture: hidden 6, hc_count 4, hc_lowrank 5, T=3; real dimensions: hidden 2048, hc_count 4, hc_lowrank 256 -> hc_dim 8192, workspace scratch 66,560 bytes.
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-kernels --release --features gdn,qwen4-qsa,qwen4-hc -> lib 31 passed; gdn_block 1, gdn_block_zero_alloc 1, qsa_block 1, qsa_block_zero_alloc 1, qwen4_hc_block 1, qwen4_hc_zero_alloc 1 passed; 0 failed.
+- cargo clippy --locked -p rustllm-kernels --features gdn,qwen4-qsa,qwen4-hc --all-targets -- -D warnings -> clean.
+- python3 -m unittest discover -s scripts -p 'test_*.py' -q -> 21 tests OK.
+- cargo test --locked --workspace --release (default features) -> EXIT=0, no FAILED lines.
+- cargo clippy --locked --workspace --all-targets -- -D warnings -> EXIT=0.
+- cargo build --locked --release -p rustllm-cli -> stripped AArch64 761,240 bytes (limit 920,000), unchanged; x86_64 size NOT remeasured locally (qwen4-hc feature off by default).
+- Skips/not run: no engine/model integration; FP32 borrowed weights only (real mixed Q8_0/BF16/F32 HC tensors not wrapped); official Transformers upstream execution not available; x86_64 binary not rebuilt.
+Expected vs observed; first discrepancy if any:
+- First fixture run of qwen4_hc_block passed all checks (attn/mlp HC normed + mixed_input + injection_weights, both block outputs/joins, final mixer normed/mixed/output) within tolerance; no mathematical discrepancy.
+- Test files initially used uppercase T/H/HC names triggering Clippy; renamed. One temporary Cargo.toml edit misplaced test entries inside [features] and was corrected before testing.
+Remaining risk or blocker:
+- FP32 borrowed weights; Q11/I01 must wrap real mixed-quant HC tensors without per-token allocation. PLE injection into hyper streams, hybrid layer scheduling, rollback and state/memory budgets remain Q09–Q11/I01.
+- Generation remains disabled; default binary unchanged only because qwen4-hc is opt-in.
+NEXT: Q09 — read docs/qwen4/{FIXTURES.md,HC_BLOCK.md,INVENTORY.md}, crates/core/src/split_gguf.rs and the Q03 ple fixture; implement storage-backed PLE/n-gram row lookup (no table-sized allocation or scan), projection/gating/norm/conv history, matching Q03 prefix/continuation/reset and manual ngram IDs.
 ```

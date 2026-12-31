@@ -1,0 +1,279 @@
+//! Qwen4 hyper-connection residual streams and final mixer (feature `qwen4-hc`).
+//!
+//! Scope: exact FP32 Qwen4 `Qwen4MoeTextGatedResidual` equations and residual
+//! join (Q08). This is a standalone kernel block; it is not wired into the
+//! engine or model loader, and generation remains disabled.
+//!
+//! Equations follow the pinned Hugging Face Transformers source at commit
+//! `312d00aad03056da5ae56c1302b5db594b92e711`
+//! (`Qwen4MoeTextGatedResidual.forward` and `Qwen4MoeTextDecoderLayer.forward`):
+//!
+//! ```text
+//! normed = RMSNormGrouped(hyper_input, hidden_size, eps) * (1 + hc_norm_weight)
+//! mix    = sigmoid(up(silu(down(normed) / hc_count)))
+//! mixed  = mean_stream(mix * normed)                       # [T, hidden]
+//! inject = 2 * sigmoid(block_inject(normed) / hc_count)     # combine blocks only
+//! joined = hyper_input + (block_out[:, None, :] * inject[:, :, None]).flatten_streams
+//! ```
+//!
+//! The final mixer uses the same normalize/down/up/mix path with no block
+//! injection and returns the mixed `[T, hidden]` hidden state.
+//!
+//! No DeepSeek mixer is substituted.
+
+/// Hyper-connection configuration. Real Qwen4-35B-A3B:
+/// `hidden_size=2048`, `hc_count=4`, `hc_lowrank=256`, `rms_eps=1e-6`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Qwen4HcConfig {
+    pub hidden_size: usize,
+    pub hc_count: usize,
+    pub hc_lowrank: usize,
+    pub rms_eps: f32,
+}
+
+impl Qwen4HcConfig {
+    pub fn validate(self) {
+        assert!(self.hidden_size > 0, "hidden_size must be positive");
+        assert!(self.hc_count > 0, "hc_count must be positive");
+        assert!(self.hc_lowrank > 0, "hc_lowrank must be positive");
+        assert!(
+            self.rms_eps.is_finite() && self.rms_eps >= 0.0,
+            "rms_eps must be finite and non-negative"
+        );
+    }
+
+    /// Total stream feature width (`hc_count * hidden_size`).
+    pub fn hc_dim(self) -> usize {
+        self.validate();
+        self.hc_count * self.hidden_size
+    }
+}
+
+/// Borrowed FP32 hyper-connection weights in HF linear layout (output-major
+/// `[out_features, in_features]`). `hc_norm` is the stored zero-based RMSNorm
+/// parameter (effective scale `1 + weight`).
+pub struct Qwen4HcWeights<'a> {
+    /// `[hc_count * hidden_size]`
+    pub hc_norm: &'a [f32],
+    /// `input_mix_weight_down.weight` `[hc_lowrank, hc_count * hidden_size]`
+    pub down: &'a [f32],
+    /// `input_mix_weight_up.weight` `[hc_count * hidden_size, hc_lowrank]`
+    pub up: &'a [f32],
+    /// `block_inject_weight.weight` `[hc_count, hc_count * hidden_size]`.
+    /// `None` for the final hyper-connection mixer.
+    pub block_inject: Option<&'a [f32]>,
+}
+
+/// Small reusable scratch (per token, sized by config only).
+pub struct Qwen4HcWorkspace {
+    config: Qwen4HcConfig,
+    normed: Vec<f32>,
+    low: Vec<f32>,
+    gate: Vec<f32>,
+}
+
+impl Qwen4HcWorkspace {
+    pub fn new(config: Qwen4HcConfig) -> Self {
+        config.validate();
+        Self {
+            config,
+            normed: vec![0.0; config.hc_dim()],
+            low: vec![0.0; config.hc_lowrank],
+            gate: vec![0.0; config.hc_dim()],
+        }
+    }
+
+    pub fn config(&self) -> Qwen4HcConfig {
+        self.config
+    }
+
+    pub fn scratch_bytes(&self) -> usize {
+        (self.normed.len() + self.low.len() + self.gate.len()) * core::mem::size_of::<f32>()
+    }
+}
+
+#[inline]
+fn hc_sigmoid(x: f32) -> f32 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+#[inline]
+fn hc_silu(x: f32) -> f32 {
+    x * hc_sigmoid(x)
+}
+
+/// Grouped zero-centred RMSNorm over `hc_count` streams of length `hidden_size`
+/// (same semantics as `Qwen4MoeTextRMSNorm(hc_count * hidden_size,
+/// group_size=hidden_size)`): variance per stream, normalize, then elementwise
+/// multiply by `1 + hc_norm_weight`.
+fn hc_norm_row(src: &[f32], weight: &[f32], hidden_size: usize, eps: f32, dst: &mut [f32]) {
+    let hc = src.len() / hidden_size;
+    for stream in 0..hc {
+        let off = stream * hidden_size;
+        let s = &src[off..off + hidden_size];
+        let mut sum = 0.0f32;
+        for &x in s {
+            sum += x * x;
+        }
+        let inv = (sum / hidden_size as f32 + eps).sqrt().recip();
+        for d in 0..hidden_size {
+            dst[off + d] = s[d] * inv * (1.0 + weight[off + d]);
+        }
+    }
+}
+
+fn hc_linear_row(src: &[f32], weight: &[f32], rows_out: usize, cols: usize, dst: &mut [f32]) {
+    assert_eq!(src.len(), cols, "linear input length");
+    assert_eq!(weight.len(), rows_out * cols, "linear weight length");
+    assert_eq!(dst.len(), rows_out, "linear output length");
+    for o in 0..rows_out {
+        let w = &weight[o * cols..(o + 1) * cols];
+        let mut acc = 0.0f32;
+        for i in 0..cols {
+            acc += w[i] * src[i];
+        }
+        dst[o] = acc;
+    }
+}
+
+/// Run the Qwen4 pre-block hyper-connection mixing and optional injection on
+/// `[T, hc_count * hidden_size]` hyper inputs.
+///
+/// * `mixed_out` receives `[T, hidden_size]` stream-mixed input for the block.
+/// * `injection_out` (combine blocks) receives `[T, hc_count]` injection
+///   weights; requires `weights.block_inject = Some(..)`.
+/// * `normed_debug` optionally receives `[T, hc_count * hidden_size]` normed
+///   hyper inputs for verification; pass `None` in production hot paths.
+///
+/// No heap allocation occurs in this function.
+pub fn qwen4_hc_prepare(
+    config: Qwen4HcConfig,
+    weights: &Qwen4HcWeights<'_>,
+    workspace: &mut Qwen4HcWorkspace,
+    hyper_input: &[f32],
+    mixed_out: &mut [f32],
+    mut injection_out: Option<&mut [f32]>,
+    mut normed_debug: Option<&mut [f32]>,
+) {
+    config.validate();
+    assert_eq!(config, workspace.config, "HC workspace/config mismatch");
+    let h = config.hidden_size;
+    let hc = config.hc_count;
+    let low_rank = config.hc_lowrank;
+    let hc_dim = config.hc_dim();
+    assert_eq!(hyper_input.len() % hc_dim, 0, "hyper_input must be [T, hc_dim]");
+    let tokens = hyper_input.len() / hc_dim;
+    assert_eq!(mixed_out.len(), tokens * h, "mixed_out must be [T, hidden]");
+    if let Some(inj) = injection_out.as_deref_mut() {
+        assert_eq!(inj.len(), tokens * hc, "injection_out must be [T, hc_count]");
+        assert!(
+            weights.block_inject.is_some(),
+            "injection output requested for a mixer without block_inject"
+        );
+    }
+    if let Some(db) = normed_debug.as_deref_mut() {
+        assert_eq!(db.len(), tokens * hc_dim, "normed_debug must be [T, hc_dim]");
+    }
+    assert_eq!(weights.hc_norm.len(), hc_dim, "hc_norm length");
+    assert_eq!(weights.down.len(), low_rank * hc_dim, "down weight length");
+    assert_eq!(weights.up.len(), hc_dim * low_rank, "up weight length");
+    if let Some(inj_w) = weights.block_inject {
+        assert_eq!(inj_w.len(), hc * hc_dim, "block_inject weight length");
+    }
+    if tokens == 0 {
+        return;
+    }
+    let inv_hc = 1.0f32 / hc as f32;
+    for t in 0..tokens {
+        let x = &hyper_input[t * hc_dim..(t + 1) * hc_dim];
+        hc_norm_row(x, weights.hc_norm, h, config.rms_eps, &mut workspace.normed);
+        if let Some(db) = normed_debug.as_deref_mut() {
+            db[t * hc_dim..(t + 1) * hc_dim].copy_from_slice(&workspace.normed);
+        }
+        hc_linear_row(&workspace.normed, weights.down, low_rank, hc_dim, &mut workspace.low);
+        for v in workspace.low.iter_mut() {
+            *v = hc_silu(*v * inv_hc);
+        }
+        hc_linear_row(&workspace.low, weights.up, hc_dim, low_rank, &mut workspace.gate);
+        for v in workspace.gate.iter_mut() {
+            *v = hc_sigmoid(*v);
+        }
+        // mixed = mean over streams of gate * normed.
+        let mixed = &mut mixed_out[t * h..(t + 1) * h];
+        for d in 0..h {
+            let mut sum = 0.0f32;
+            for stream in 0..hc {
+                let i = stream * h + d;
+                sum += workspace.gate[i] * workspace.normed[i];
+            }
+            mixed[d] = sum * inv_hc;
+        }
+        if let (Some(inj_w), Some(inj)) = (weights.block_inject, injection_out.as_deref_mut()) {
+            for stream in 0..hc {
+                let w = &inj_w[stream * hc_dim..(stream + 1) * hc_dim];
+                let mut acc = 0.0f32;
+                for i in 0..hc_dim {
+                    acc += w[i] * workspace.normed[i];
+                }
+                inj[t * hc + stream] = 2.0 * hc_sigmoid(acc * inv_hc);
+            }
+        }
+    }
+}
+
+/// Residual hyper-connection join after a block:
+/// `hyper_out = hyper_input + (block_out[:, None, :] * injection[:, :, None])`
+/// flattened over the `hc_count` streams.
+///
+/// `hyper_input`/`hyper_out` are `[T, hc_count * hidden_size]`, `block_out` is
+/// `[T, hidden_size]`, and `injection` is `[T, hc_count]`. No heap allocation.
+pub fn qwen4_hc_join(
+    config: Qwen4HcConfig,
+    hyper_input: &[f32],
+    block_out: &[f32],
+    injection: &[f32],
+    hyper_out: &mut [f32],
+) {
+    config.validate();
+    let h = config.hidden_size;
+    let hc = config.hc_count;
+    let hc_dim = config.hc_dim();
+    assert_eq!(hyper_input.len() % hc_dim, 0, "hyper_input must be [T, hc_dim]");
+    let tokens = hyper_input.len() / hc_dim;
+    assert_eq!(hyper_out.len(), hyper_input.len(), "hyper_out length");
+    assert_eq!(block_out.len(), tokens * h, "block_out must be [T, hidden]");
+    assert_eq!(injection.len(), tokens * hc, "injection must be [T, hc_count]");
+    for t in 0..tokens {
+        let x = &hyper_input[t * hc_dim..(t + 1) * hc_dim];
+        let y = &block_out[t * h..(t + 1) * h];
+        let inj = &injection[t * hc..(t + 1) * hc];
+        let dst = &mut hyper_out[t * hc_dim..(t + 1) * hc_dim];
+        for stream in 0..hc {
+            let scale = inj[stream];
+            let off = stream * h;
+            for d in 0..h {
+                dst[off + d] = x[off + d] + y[d] * scale;
+            }
+        }
+    }
+}
+
+/// Final hyper-connection mixer (`use_combine=False`): runs the exact same
+/// grouped norm/down/up/mix path with no block injection and returns
+/// `[T, hidden_size]` in `out`. Pass weights with `block_inject = None`; if a
+/// block-inject weight is supplied it is ignored (the final mixer never
+/// injects). No heap allocation.
+pub fn qwen4_hc_final_mix(
+    config: Qwen4HcConfig,
+    weights: &Qwen4HcWeights<'_>,
+    workspace: &mut Qwen4HcWorkspace,
+    hyper_input: &[f32],
+    out: &mut [f32],
+) {
+    qwen4_hc_prepare(config, weights, workspace, hyper_input, out, None, None);
+}
