@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Official Qwen4 tiktoken-model tokenizer parity including CLI text-chat rendering (`--reasoning-effort`) is DONE locally; full tool/multi-turn official Qwen4 chat encoder semantics remain. Real Qwen4 checkpoint/Transformers/hosted execution remains BLOCKED: infrastructure. Remaining local plan items: CPU FlashAttention/quant SIMD, batched Qwen4 prefill, server continuous batching/grammar, DeepSeek tiny-random loader/kernels; M04/M05 real measurements BLOCKED: infrastructure.
+NEXT: Official Qwen4 tokenizer/text-chat parity and GDN batched quantized prefill are DONE locally; full tool/multi-turn Qwen4 chat semantics, batched QSA/PLE/MoE projections, CPU FlashAttention/quant SIMD, server continuous batching/grammar, and DeepSeek tiny-random loader/kernels remain. Real Qwen4 checkpoint/Transformers/hosted execution, M04/M05 real measurements, GPU/x86 benchmarks remain BLOCKED: infrastructure/hardware.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -633,4 +633,24 @@ Expected vs observed; first discrepancy if any:
 Remaining risk or blocker:
 - Tools/function-calling and full multi-turn/reasoning assistant semantics from official encoding_qwen4.py remain; real model tokenizer behavior beyond metadata-shard tokenizer (full generation) blocked by infrastructure. Server still uses own generic chat formatter (not official Qwen4 encoder) and remains localhost-only.
 NEXT: continue plan items 2/3/6/7 locally (CPU FlashAttention/quant SIMD, batched Qwen4 prefill, DeepSeek tiny-random loader/kernels, server continuous batching/grammar); hosted/GPU/MoE benchmarks remain blocked.
+```
+
+```text
+Task / status / date: I03 local optimization — batched Qwen4 GDN quantized prefill / DONE locally / 2027-01-01
+Base commit and branch: bd870b6 (Qwen4 chat encoder CLI) / qwen4-q01-checkpoint
+Files changed: crates/kernels/src/{qwen4_linear,gdn}.rs, docs/qwen4/{HYBRID_STATE,CLI_WIRING}.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Synthetic FP32 tiny fixture (qwen4_model) and 57-tensor mixed-quant split fixture (qwen4_quant_model); no real weights.
+Commands actually run and outcomes (including skips):
+- Added Qwen4LinearWeight::matvec_batch: dense F32 token-major exact loop; quantized weights call existing batched matmul_multi raw kernels with scratch sized for batch. GDN workspace QuantScratch max_batch now equals max_tokens and all five GDN projections use batched matmul during prefill.
+- cargo test --locked -p rustllm-core --release --features qwen4 --test qwen4_quant_model --test qwen4_model --test qwen4_quant_model_alloc -> all passed (quant parity, FP32 fixture parity, split/incremental/reset, zero allocations after warmup).
+- cargo test --locked -p rustllm-kernels --release --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe --test qwen4_allocations --test gdn_block --test gdn_block_zero_alloc -> 3 tests passed (instrumented allocation prediction matches new batch-scratch sizes).
+- cargo clippy --locked -p rustllm-kernels --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe --all-targets -- -D warnings -> initially manual is_multiple_of lint, fixed; clean on rerun.
+- Skips/not run: no real-model throughput measurement; no QSA/PLE/HC/MoE batched projections yet; no GPU/hosted runs.
+Expected vs observed; first discrepancy if any:
+- GDN prefill projections now execute batched quantized matmul instead of per-token matvec; mathematical outputs unchanged within existing fixture tolerances and deterministic split/incremental tests pass; zero allocations preserved. Real workspace accounting at ctx 2048/batch 32 increases scratch by GDN QuantScratch from 25,408 to 305,152 B (workspace total 7,321,180 B; scratch total 9,943,132 B), documented in HYBRID_STATE.
+- Clippy flag manually found/fixed; no test failures after implementation.
+Remaining risk or blocker:
+- Only GDN projections are batched; QSA/PLE/HC/MoE and decode still per-token; multi-threaded Qwen4 execution not implemented. Real Qwen4 prefill speed/8 GiB/I05 still require hosted real checkpoint (BLOCKED: infrastructure).
+NEXT: continue plan items 2 (CPU FlashAttention/missing quant SIMD), 6 (DeepSeek tiny-random loader/kernels), 7 (server continuous batching/grammar), and remaining Qwen4 batched QSA/PLE/MoE projections.
 ```

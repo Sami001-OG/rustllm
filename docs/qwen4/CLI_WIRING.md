@@ -68,5 +68,5 @@ Observed synthetic CLI smoke (debug feature build; fixture ~1.6 MiB + 3.6 KiB me
 - No real `Qwen4-35B-A3B-Q4_K_M` download/execution locally; I02/I03 real generation remains **BLOCKED: infrastructure**.
 - Official tiktoken-model raw and text-chat rendering/tokenization parity is verified in [`TOKENIZER_PARITY.md`](TOKENIZER_PARITY.md); full Qwen4 tool-calling/reasoning-content encoder semantics and real-model execution remain pending.
 - Real-checkpoint layer/logit/tolerance/greedy-ID parity against pinned Transformers (I03), the 16/12/8/6 GiB memory ladder/cold-shard residency (I04), and bottleneck optimization (I05) remain pending hosted execution.
-- Qwen4 path is currently single-threaded per-token prefill/decode; batched quantized matvec/fusion and performance tuning remain I05 work.
+- Qwen4 path is currently single-threaded: GDN projections now use batched `matmul_multi` across prefill tokens (`Qwen4LinearWeight::matvec_batch`), while QSA/PLE/HC/MoE projections and decode remain per-token; further batched/fused quantized prefill and performance tuning remain I05 work.
 - Qwen4 rollback/speculation and GPU execution remain explicitly unsupported; DeepSeek D02+ remains **BLOCKED: storage/infrastructure**.

@@ -45,15 +45,15 @@ At context 2048 and prefill batch 32:
 | 10 QSA layers: indexer group + tail summaries | 2,662,400
 | 1 PLE layer: token history + short convolution | 294,920
 | **Persistent state payload** | **152,707,080** (~145.63 MiB)
-| Shared block workspaces (GDN 5,276,992 + QSA 538,112 + PLE 229,820 + HC 117,376 + MoE 879,136) | 7,041,436
+| Shared block workspaces (GDN 5,556,736 + QSA 538,112 + PLE 229,820 + HC 117,376 + MoE 879,136) | 7,321,180
 | Batch-32 residual stream buffers | 2,621,952
-| **Scratch total** | **9,663,388** (~9.22 MiB)
+| **Scratch total** | **9,943,132** (~9.48 MiB)
 | Runtime overhead (vocab 248,320) | 6,078,464
 | Model file bytes across the 3 pinned shards (storage, not RAM) | 32,897,838,496 |
 
 `state_allocation_bytes` equals `152,707,080 + 40*size_of::<Qwen4LayerState>() + 4 + size_of::<PleState>()` on the target ABI (exact value exposed by `Qwen4HybridState::allocation_bytes`). Tokenizer, active weights and per-shard hot pages are added from `Qwen4MemoryInputs`; tests verify a concrete example's total and page rounding.
 
-Workspace totals now include one preallocated `QuantScratch` per shared block workspace for raw quantized `Qwen4LinearWeight` matvecs (GDN 25,408 + QSA 25,408 + PLE 12,704 + HC 50,816 + MoE 12,704 = 127,040 B at these dimensions; AArch64 formula, see `QuantScratch::bytes_for`). The mixed-quant split-GGUF binding also owns about 3.23 MiB of metadata at real dimensions (adjusted zero-centred norm vectors, per-layer expert streaming scratch/counters and the output-projection scratch), with no large tensor copies; see [`QUANT_BINDING.md`](QUANT_BINDING.md).
+Workspace totals now include one preallocated `QuantScratch` per shared block workspace for raw quantized `Qwen4LinearWeight` matvecs (GDN batch-32 305,152 + QSA 25,408 + PLE 12,704 + HC 50,816 + MoE 12,704 = 406,784 B at these dimensions; AArch64 formula, see `QuantScratch::bytes_for`). GDN projections now use batched `matmul_multi` across prefill tokens (`matvec_batch`), so its scratch scales with the prefill batch; QSA/PLE/HC/MoE remain per-token for now. The mixed-quant split-GGUF binding also owns about 3.23 MiB of metadata at real dimensions (adjusted zero-centred norm vectors, per-layer expert streaming scratch/counters and the output-projection scratch), with no large tensor copies; see [`QUANT_BINDING.md`](QUANT_BINDING.md).
 
 ## Explicitly unsupported paths
 

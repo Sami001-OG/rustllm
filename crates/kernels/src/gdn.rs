@@ -1006,7 +1006,7 @@ impl GdnWorkspace {
         let max_cols = shape.hidden_size.max(vtotal);
         let ctx = ComputeContext::new(KernelBackend::Auto, 1)
             .expect("single-threaded GDN compute context");
-        let quant = QuantScratch::new(max_cols, 1);
+        let quant = QuantScratch::new(max_cols, t);
         Self {
             shape,
             max_tokens,
@@ -1052,7 +1052,7 @@ impl GdnWorkspace {
             + 2 * (t * value_total)
             + vd;
         elems * core::mem::size_of::<f32>()
-            + QuantScratch::bytes_for(shape.hidden_size.max(value_total), 1)
+            + QuantScratch::bytes_for(shape.hidden_size.max(value_total), t)
     }
 
     pub fn scratch_bytes(&self) -> usize {
@@ -1120,13 +1120,9 @@ fn linear_into(
     assert!(weight.is_shape(rows_out, cols), "linear weight shape");
     assert_eq!(x.len(), tokens * cols, "linear input length");
     assert_eq!(out.len(), tokens * rows_out, "linear output length");
-    for t in 0..tokens {
-        let xt = &x[t * cols..(t + 1) * cols];
-        let ot = &mut out[t * rows_out..(t + 1) * rows_out];
-        weight
-            .matvec(ctx, xt, ot, scratch)
-            .expect("GDN linear matvec failed");
-    }
+    weight
+        .matvec_batch(ctx, x, tokens, out, scratch)
+        .expect("GDN linear batched matmul failed");
 }
 
 fn write_l2norm_scaled(src: &[f32], dst: &mut [f32], post_scale: f32) {

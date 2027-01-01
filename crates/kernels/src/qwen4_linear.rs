@@ -117,6 +117,81 @@ impl<'a> Qwen4LinearWeight<'a> {
         }
     }
 
+    /// Batched matrix-matrix product for `batch` input vectors `[batch, ncols]`
+    /// into `ys [batch, nrows]`. Dense FP32 weights keep the original token-major
+    /// accumulation order; quantized weights use the existing batched
+    /// `matmul_multi` raw kernels with caller-preallocated scratch.
+    pub fn matvec_batch(
+        &self,
+        ctx: &ComputeContext,
+        xs: &[f32],
+        batch: usize,
+        ys: &mut [f32],
+        scratch: &mut QuantScratch,
+    ) -> Result<(), String> {
+        if batch == 0 {
+            return if xs.is_empty() && ys.is_empty() {
+                Ok(())
+            } else {
+                Err("zero-token batch requires empty input/output".into())
+            };
+        }
+        match self {
+            Self::F32(w) => {
+                if ys.is_empty() || !ys.len().is_multiple_of(batch) {
+                    return Err(format!(
+                        "dense batch output length {} is not a multiple of batch {batch}",
+                        ys.len()
+                    ));
+                }
+                let rows = ys.len() / batch;
+                if w.len() % rows != 0 {
+                    return Err(format!(
+                        "dense weight length {} is not a multiple of rows {rows}",
+                        w.len()
+                    ));
+                }
+                let cols = w.len() / rows;
+                if xs.len() != batch * cols {
+                    return Err(format!(
+                        "batch input length {} != batch {batch} * dense ncols {cols}",
+                        xs.len()
+                    ));
+                }
+                for t in 0..batch {
+                    let xt = &xs[t * cols..(t + 1) * cols];
+                    let yt = &mut ys[t * rows..(t + 1) * rows];
+                    for (o, out) in yt.iter_mut().enumerate() {
+                        let row = &w[o * cols..(o + 1) * cols];
+                        let mut acc = 0.0f32;
+                        for i in 0..cols {
+                            acc += row[i] * xt[i];
+                        }
+                        *out = acc;
+                    }
+                }
+                Ok(())
+            }
+            Self::Quant(m) => {
+                if ys.len() != batch * m.nrows {
+                    return Err(format!(
+                        "batch output length {} != batch {batch} * nrows {}",
+                        ys.len(),
+                        m.nrows
+                    ));
+                }
+                if xs.len() != batch * m.ncols {
+                    return Err(format!(
+                        "batch input length {} != batch {batch} * ncols {}",
+                        xs.len(),
+                        m.ncols
+                    ));
+                }
+                crate::matmul_multi(ctx, &[*m], xs, batch, &mut [ys], scratch)
+            }
+        }
+    }
+
     /// Matrix-vector product into `y` (`nrows` floats). Dense weights use the
     /// original scalar accumulation order; quantized weights call [`matvec`]
     /// with the caller's reusable scratch and a single-threaded context.
