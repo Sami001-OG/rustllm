@@ -5,6 +5,7 @@ members = [
     "crates/core",
     "crates/tokenizer",
     "crates/cli",
+    "crates/server",
     "crates/bench",
     "crates/gpu-vulkan",
     "crates/gpu-cuda",

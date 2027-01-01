@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Qwen4 mixed-quant tensor binding prerequisite is DONE; real hosted I02/I03 execution remains BLOCKED: infrastructure. Proceed with local independent work: R02 optional localhost API server (keep server dependencies out of default CPU CLI) or M04 paired-benchmark/repetition support; R01/R03 wait for real evidence; D02+ DeepSeek full-model validation remains BLOCKED: storage/infrastructure.
+NEXT: R02 optional localhost API server is DONE; Qwen4 mixed-quant binding prerequisite is DONE. Proceed with local M04 paired-benchmark/repetition support (old/new fixed-cap policy comparison harness, explicit repetitions, paired stats) or R01/R03 when real evidence exists; hosted I02/I03/M04/M05 remain BLOCKED: infrastructure; D02+ DeepSeek full-model validation remains BLOCKED: storage/infrastructure.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -497,4 +497,27 @@ Remaining risk or blocker:
 - Real Qwen4-35B-A3B Q4_K_M (30.64 GiB) still not fetched or executed; I02/I03 hosted reference/generation remains BLOCKED: infrastructure. Real-checkpoint parity/tolerances are not claimed from the synthetic fixture.
 - Quantized per-projection matvec currently processes single tokens through raw kernels; batched quantized prefill/fusion, CLI generation/tokenizer wiring, GPU offload and rollback/speculation remain future work. D02+ DeepSeek full-model validation remains BLOCKED: storage/infrastructure.
 NEXT: R02 — implement a separate optional localhost API server (model listing, chat completions, streaming, cancellation, per-session limits; server dependencies out of default CPU CLI) or M04 local paired-benchmark/repetition support, leaving hosted I02/I03/M04/M05 BLOCKED: infrastructure and R01/R03 dependent on real evidence.
+```
+
+```text
+Task / status / date: R02 — optional localhost API server / DONE / 2027-01-01
+Base commit and branch: 4f52d7e (I03 binding prerequisite) / qwen4-q01-checkpoint
+Files changed: Cargo.toml, Cargo.lock, crates/server/{Cargo.toml,src/{lib,http,worker,main}.rs,tests/server.rs}, docs/API_SERVER.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Separate optional workspace crate/binary rustllm-server (no CLI dependency; serde_json only in server crate). Mock workers exercise pool/cancellation/limits without model/network; live localhost smoke used existing local models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf (397,808,192 B, no download) with --model-id qwen2.5-0.5b --max-sessions 2 --max-queue 1 --ctx-size 512 --max-tokens 16 --threads 1.
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-server --release -> EXIT=0; integration server.rs 3 passed (health/models/status/validation/error mapping/reset; bounded queue+concurrency+memory+queued cancel; SSE streaming+active cancel), 0 failed.
+- cargo clippy --locked -p rustllm-server --all-targets -- -D warnings -> clean (after replacing manual contains with special_tokens().any in prompt template).
+- cargo test --locked --workspace --release -> EXIT=0, no FAILED lines (now includes server crate/tests); cargo clippy --locked --workspace --all-targets -- -D warnings -> EXIT=0.
+- cargo build --locked --release -p rustllm-cli --bin rustllm -> target/release/rustllm 761,352 B (AArch64, limit 920,000, unchanged); cargo build --locked --release -p rustllm-server --bin rustllm-server -> target/release/rustllm-server 725,616 B (optional server binary, separate budget; x86_64 not locally remeasured).
+- cargo tree --locked -p rustllm-cli grep serde_json|rustllm-server -> no matches (server deps out of default CPU CLI).
+- Live smoke: nonstream greedy prompt returned "Hello! It's a pleasure to meet" (finish_reason length, prompt 36/completion 8/total 44, request id smoke-one); stream:true matched deltas/usage and [DONE] with X-Request-Id smoke-stream; two concurrent requests across 2 sessions both 200 with identical greedy content; /v1/status memory fixed_memory_total_bytes=421,846,728 = model_bytes 397,808,192 + session_memory_total_bytes 24,038,536 (per-session 12,019,268), sessions total=2 idle=2 active=0 queued=0, completed=4, prompt/completion tokens 144/32, zero errors; live streaming cancel with request_id live-cancel (max_tokens 64) cancelled after one content token -> finish_reason cancelled, usage prompt 38/completion 1, cancel endpoint 200 then 404, status cancelled=1/cancel_requests=1; unknown cancel 404 request_not_found; wrong model 404 model_not_found.
+- Skips/not run: no public TLS/auth/CORS stress/load test, no x86_64 size; no Qwen4 model serving (Qwen4 CLI generation stays disabled; I02/I03 blocked).
+Expected vs observed; first discrepancy if any:
+- Initial server test queue order assumed the third request was the queued one, but thread scheduling let it become active; fixed test to wait for two active gated workers before enqueuing the third. HTTP 413 body-cap test saw ConnectionReset because the server closed with unread client bytes; fixed read_request to drain up to 1 MiB of rejected body before responding 413 so normal clients read the JSON error. No runtime/server logic issue remained after fixes.
+- First live smoke sent model "Qwen2.5-0.5B-Instruct" but GGUF general.name is "Qwen2.5 0.5B Instruct"; got 404 model_not_found; rerun with explicit --model-id qwen2.5-0.5b succeeded. Documented explicit model-id recommendation.
+- Server implements loopback-only OpenAI-compatible endpoints: model list, chat completions JSON/SSE, explicit in-flight cancel (+ failed-write streaming cancellation), fixed session pool with per-engine KV/scratch, bounded queue, per-request limits and reset before/after every job (including errors/cancel). No stop strings/tools/multipart content/logprobs; non-stream disconnect cancellation is best-effort at response write; unauthenticated plain HTTP restricted to loopback.
+Remaining risk or blocker:
+- Optional server is separate from default CLI and localhost-only; R01/R03 still depend on real Qwen4/hosted evidence. I02/I03/M04/M05 hosted measurements remain BLOCKED: infrastructure; D02+ DeepSeek full-model validation remains BLOCKED: storage/infrastructure.
+NEXT: M04 local paired-benchmark/repetition support (explicit repeats and alternating-order paired comparison for fixed-cap policy vs baseline) or other independent local prep; hosted measurements remain BLOCKED: infrastructure; R01/R03 wait for real evidence.
 ```
