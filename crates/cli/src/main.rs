@@ -106,6 +106,27 @@ PACK OPTIONS:
 const BENCH_TRACE_USAGE: &str =
     "      --token-trace PATH  Write opt-in benchmark sampled token-ID trace JSON\n";
 
+#[cfg(feature = "moe-page-policy")]
+const MOE_PAGE_POLICY_USAGE: &str =
+    "      --moe-page-policy-hot-mb MB  Experimental MoE expert page retention (per-layer owned-page budget; requires --stream-weights)\n";
+
+#[cfg(feature = "moe-page-policy")]
+fn print_moe_page_policy_stats(st: rustllm_core::MoeExpertPolicyStats) {
+    eprintln!(
+        "moe page policy: enabled={} budget_bytes={} accesses={} releases={} retained_experts={} evicted_experts={} discard_ranges={} discard_bytes={} shared_edge_pages={} shared_edge_bytes={}",
+        st.enabled,
+        st.budget_bytes,
+        st.accesses,
+        st.releases,
+        st.retained_experts,
+        st.evicted_experts,
+        st.discard_ranges,
+        st.discard_bytes,
+        st.shared_edge_pages_accounted,
+        st.shared_edge_bytes_accounted
+    );
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cmd {
     Run,
@@ -164,6 +185,8 @@ struct Args {
     ngram_max_draft: usize,
     #[cfg(feature = "bench-trace")]
     token_trace: Option<String>,
+    #[cfg(feature = "moe-page-policy")]
+    moe_page_policy_hot_mb: Option<u64>,
 }
 
 impl Default for Args {
@@ -215,6 +238,8 @@ impl Default for Args {
             ngram_max_draft: 5,
             #[cfg(feature = "bench-trace")]
             token_trace: None,
+            #[cfg(feature = "moe-page-policy")]
+            moe_page_policy_hot_mb: None,
         }
     }
 }
@@ -306,6 +331,8 @@ fn parse_args() -> Result<Option<Args>, String> {
             print!("{USAGE}");
             #[cfg(feature = "bench-trace")]
             print!("{BENCH_TRACE_USAGE}");
+            #[cfg(feature = "moe-page-policy")]
+            print!("{MOE_PAGE_POLICY_USAGE}");
             return Ok(None);
         }
         _ => {
@@ -328,6 +355,8 @@ fn parse_args() -> Result<Option<Args>, String> {
                 print!("{USAGE}");
                 #[cfg(feature = "bench-trace")]
                 print!("{BENCH_TRACE_USAGE}");
+                #[cfg(feature = "moe-page-policy")]
+                print!("{MOE_PAGE_POLICY_USAGE}");
                 return Ok(None);
             }
             "-m" | "--model" => a.model = Some(next_arg(&raw, &mut i, &cur)?),
@@ -421,6 +450,11 @@ fn parse_args() -> Result<Option<Args>, String> {
                 let mb: u64 = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --moe-cache-mb value (MiB)")?;
                 a.moe_cache_mb = Some(mb);
             }
+            #[cfg(feature = "moe-page-policy")]
+            "--moe-page-policy-hot-mb" => {
+                let mb: u64 = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --moe-page-policy-hot-mb value (MiB)")?;
+                a.moe_page_policy_hot_mb = Some(mb);
+            }
             "--draft-model" => {
                 a.draft_model = Some(next_arg(&raw, &mut i, &cur)?);
             }
@@ -509,6 +543,18 @@ fn parse_args() -> Result<Option<Args>, String> {
             );
         }
     }
+    #[cfg(feature = "moe-page-policy")]
+    if a.moe_page_policy_hot_mb.is_some() {
+        if !a.stream_weights {
+            return Err("--moe-page-policy-hot-mb requires --stream-weights".into());
+        }
+        if !matches!(a.cmd, Cmd::Run | Cmd::Logits) {
+            return Err("--moe-page-policy-hot-mb is only supported by run/logits".into());
+        }
+        if a.draft_model.is_some() || a.speculate_ngram {
+            return Err("--moe-page-policy-hot-mb is not supported with speculative decoding".into());
+        }
+    }
     Ok(Some(a))
 }
 
@@ -552,6 +598,12 @@ impl Args {
                 .map(|m| usize::try_from(m.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX))
                 .unwrap_or(DEFAULT_MOE_CACHE_BYTES),
         }
+    }
+
+    #[cfg(feature = "moe-page-policy")]
+    fn moe_page_policy_hot_bytes(&self) -> Option<u64> {
+        self.moe_page_policy_hot_mb
+            .map(|m| m.saturating_mul(1024 * 1024))
     }
 
     fn memory_budget(&self) -> BudgetConfig {
@@ -753,8 +805,20 @@ fn cmd_logits(a: &Args) -> Result<(), String> {
         return Err("empty token sequence".into());
     }
     let mut engine = Engine::new(&model, a.engine_config()).map_err(err_string)?;
+    #[cfg(feature = "moe-page-policy")]
+    if let Some(hot) = a.moe_page_policy_hot_bytes() {
+        engine
+            .configure_moe_expert_page_policy(true, hot)
+            .map_err(err_string)?;
+    }
     let mut logits = vec![0.0f32; tok.vocab_size()];
     engine.prefill(&ids, &mut logits).map_err(err_string)?;
+    #[cfg(feature = "moe-page-policy")]
+    if a.moe_page_policy_hot_mb.is_some() {
+        if let Some(st) = engine.moe_expert_page_policy_stats() {
+            print_moe_page_policy_stats(st);
+        }
+    }
 
     // Top-5 summary (linear fixed-size scan avoids monomorphizing a full sort).
     let mut top: Vec<(usize, f32)> = Vec::with_capacity(5);
@@ -1418,6 +1482,12 @@ fn cmd_run(a: &Args) -> Result<(), String> {
                 .map_err(err_string)?;
         }
     }
+    #[cfg(feature = "moe-page-policy")]
+    if let Some(hot) = a.moe_page_policy_hot_bytes() {
+        engine
+            .configure_moe_expert_page_policy(true, hot)
+            .map_err(err_string)?;
+    }
     let mut draft_engine = if let Some(dm) = &draft_model {
         let mut draft =
             gpu::build_engine(dm, engine_cfg.clone(), None, 0, threads, false)
@@ -1678,6 +1748,10 @@ fn cmd_run(a: &Args) -> Result<(), String> {
                 st.evictions,
                 st.prefetches
             );
+        }
+        #[cfg(feature = "moe-page-policy")]
+        if let Some(st) = engine.moe_expert_page_policy_stats() {
+            print_moe_page_policy_stats(st);
         }
         if let Some(st) = spec_stats {
             let eff = if st.steps > 0 {

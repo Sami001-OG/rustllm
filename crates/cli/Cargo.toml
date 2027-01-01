@@ -28,6 +28,9 @@ uniffi = ["dep:uniffi", "uniffi/cli"]
 # Opt-in M01 benchmark instrumentation: write actual sampled token-ID traces.
 # Kept off by default so the default CPU CLI binary/size is unchanged.
 bench-trace = []
+# Opt-in M03/M04 experimental MoE expert page-retention policy switch.
+# Kept off by default so the default CPU CLI binary/size is unchanged.
+moe-page-policy = ["rustllm-core/moe-page-policy"]
 
 [dependencies]
 rustllm-core = { path = "../core" }
