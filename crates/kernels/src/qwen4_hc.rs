@@ -68,9 +68,11 @@ pub struct Qwen4HcWeights<'a> {
     pub block_inject: Option<Qwen4LinearWeight<'a>>,
 }
 
-/// Small reusable scratch (per token, sized by config only).
+/// Reusable batched scratch for the three HC projections (`down`, `up`,
+/// optional `block_inject`), sized for up to `max_tokens` tokens.
 pub struct Qwen4HcWorkspace {
     config: Qwen4HcConfig,
+    max_tokens: usize,
     normed: Vec<f32>,
     low: Vec<f32>,
     gate: Vec<f32>,
@@ -79,16 +81,18 @@ pub struct Qwen4HcWorkspace {
 }
 
 impl Qwen4HcWorkspace {
-    pub fn new(config: Qwen4HcConfig) -> Self {
+    pub fn new(config: Qwen4HcConfig, max_tokens: usize) -> Self {
         config.validate();
+        let t = max_tokens.max(1);
         let ctx = ComputeContext::new(KernelBackend::Auto, 1)
             .expect("single-threaded HC compute context");
-        let quant = QuantScratch::new(config.hc_dim(), 1);
+        let quant = QuantScratch::new(config.hc_dim(), t);
         Self {
             config,
-            normed: vec![0.0; config.hc_dim()],
-            low: vec![0.0; config.hc_lowrank],
-            gate: vec![0.0; config.hc_dim()],
+            max_tokens,
+            normed: vec![0.0; t * config.hc_dim()],
+            low: vec![0.0; t * config.hc_lowrank],
+            gate: vec![0.0; t * config.hc_dim()],
             ctx,
             quant,
         }
@@ -98,15 +102,20 @@ impl Qwen4HcWorkspace {
         self.config
     }
 
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
     pub fn scratch_bytes(&self) -> usize {
         let elems = self.normed.len() + self.low.len() + self.gate.len();
         elems * core::mem::size_of::<f32>() + self.quant.bytes()
     }
 
-    pub fn allocation_bytes(config: Qwen4HcConfig) -> usize {
+    pub fn allocation_bytes(config: Qwen4HcConfig, max_tokens: usize) -> usize {
         config.validate();
-        (2 * config.hc_dim() + config.hc_lowrank) * core::mem::size_of::<f32>()
-            + QuantScratch::bytes_for(config.hc_dim(), 1)
+        let t = max_tokens.max(1);
+        t * (2 * config.hc_dim() + config.hc_lowrank) * core::mem::size_of::<f32>()
+            + QuantScratch::bytes_for(config.hc_dim(), t)
     }
 }
 
@@ -145,23 +154,6 @@ fn hc_norm_row(src: &[f32], weight: &[f32], hidden_size: usize, eps: f32, dst: &
     }
 }
 
-fn hc_linear_row(
-    src: &[f32],
-    weight: &Qwen4LinearWeight<'_>,
-    rows_out: usize,
-    cols: usize,
-    dst: &mut [f32],
-    ctx: &ComputeContext,
-    scratch: &mut QuantScratch,
-) {
-    assert_eq!(src.len(), cols, "linear input length");
-    assert!(weight.is_shape(rows_out, cols), "linear weight shape");
-    assert_eq!(dst.len(), rows_out, "linear output length");
-    weight
-        .matvec(ctx, src, dst, scratch)
-        .expect("HC linear matvec failed");
-}
-
 /// Run the Qwen4 pre-block hyper-connection mixing and optional injection on
 /// `[T, hc_count * hidden_size]` hyper inputs.
 ///
@@ -178,8 +170,8 @@ pub fn qwen4_hc_prepare(
     workspace: &mut Qwen4HcWorkspace,
     hyper_input: &[f32],
     mixed_out: &mut [f32],
-    mut injection_out: Option<&mut [f32]>,
-    mut normed_debug: Option<&mut [f32]>,
+    injection_out: Option<&mut [f32]>,
+    normed_debug: Option<&mut [f32]>,
 ) {
     config.validate();
     assert_eq!(config, workspace.config, "HC workspace/config mismatch");
@@ -189,15 +181,16 @@ pub fn qwen4_hc_prepare(
     let hc_dim = config.hc_dim();
     assert_eq!(hyper_input.len() % hc_dim, 0, "hyper_input must be [T, hc_dim]");
     let tokens = hyper_input.len() / hc_dim;
+    assert!(tokens <= workspace.max_tokens.max(1), "tokens exceed workspace capacity");
     assert_eq!(mixed_out.len(), tokens * h, "mixed_out must be [T, hidden]");
-    if let Some(inj) = injection_out.as_deref_mut() {
+    if let Some(inj) = &injection_out {
         assert_eq!(inj.len(), tokens * hc, "injection_out must be [T, hc_count]");
         assert!(
             weights.block_inject.is_some(),
             "injection output requested for a mixer without block_inject"
         );
     }
-    if let Some(db) = normed_debug.as_deref_mut() {
+    if let Some(db) = &normed_debug {
         assert_eq!(db.len(), tokens * hc_dim, "normed_debug must be [T, hc_dim]");
     }
     assert_eq!(weights.hc_norm.len(), hc_dim, "hc_norm length");
@@ -210,56 +203,78 @@ pub fn qwen4_hc_prepare(
         return;
     }
     let inv_hc = 1.0f32 / hc as f32;
+    let normed_len = tokens * hc_dim;
+    let low_len = tokens * low_rank;
+    // Grouped norms for all tokens first.
     for t in 0..tokens {
         let x = &hyper_input[t * hc_dim..(t + 1) * hc_dim];
-        hc_norm_row(x, weights.hc_norm, h, config.rms_eps, &mut workspace.normed);
-        if let Some(db) = normed_debug.as_deref_mut() {
-            db[t * hc_dim..(t + 1) * hc_dim].copy_from_slice(&workspace.normed);
-        }
-        hc_linear_row(
-            &workspace.normed,
-            &weights.down,
-            low_rank,
-            hc_dim,
-            &mut workspace.low,
-            &workspace.ctx,
-            &mut workspace.quant,
+        hc_norm_row(
+            x,
+            weights.hc_norm,
+            h,
+            config.rms_eps,
+            &mut workspace.normed[t * hc_dim..(t + 1) * hc_dim],
         );
-        for v in workspace.low.iter_mut() {
-            *v = hc_silu(*v * inv_hc);
-        }
-        hc_linear_row(
-            &workspace.low,
-            &weights.up,
-            hc_dim,
-            low_rank,
-            &mut workspace.gate,
+    }
+    if let Some(db) = normed_debug {
+        db[..normed_len].copy_from_slice(&workspace.normed[..normed_len]);
+    }
+    // Batched down -> SiLU -> up -> sigmoid projections across the chunk.
+    weights
+        .down
+        .matvec_batch(
             &workspace.ctx,
+            &workspace.normed[..normed_len],
+            tokens,
+            &mut workspace.low[..low_len],
             &mut workspace.quant,
-        );
-        for v in workspace.gate.iter_mut() {
-            *v = hc_sigmoid(*v);
+        )
+        .expect("HC batched down matmul failed");
+    for v in workspace.low[..low_len].iter_mut() {
+        *v = hc_silu(*v * inv_hc);
+    }
+    weights
+        .up
+        .matvec_batch(
+            &workspace.ctx,
+            &workspace.low[..low_len],
+            tokens,
+            &mut workspace.gate[..normed_len],
+            &mut workspace.quant,
+        )
+        .expect("HC batched up matmul failed");
+    for v in workspace.gate[..normed_len].iter_mut() {
+        *v = hc_sigmoid(*v);
+    }
+    // Batched block injection projection when requested.
+    if let (Some(inj_w), Some(inj)) =
+        (weights.block_inject, injection_out)
+    {
+        let inj_len = tokens * hc;
+        inj_w
+            .matvec_batch(
+                &workspace.ctx,
+                &workspace.normed[..normed_len],
+                tokens,
+                &mut inj[..inj_len],
+                &mut workspace.quant,
+            )
+            .expect("HC batched block_inject matmul failed");
+        for v in inj[..inj_len].iter_mut() {
+            *v = 2.0 * hc_sigmoid(*v * inv_hc);
         }
-        // mixed = mean over streams of gate * normed.
+    }
+    // mixed = mean over streams of gate * normed.
+    for t in 0..tokens {
+        let base = t * hc_dim;
         let mixed = &mut mixed_out[t * h..(t + 1) * h];
         for d in 0..h {
             let mut sum = 0.0f32;
             for stream in 0..hc {
-                let i = stream * h + d;
+                let i = base + stream * h + d;
                 sum += workspace.gate[i] * workspace.normed[i];
             }
             mixed[d] = sum * inv_hc;
-        }
-        if let (Some(inj_w), Some(inj)) =
-            (weights.block_inject, injection_out.as_deref_mut())
-        {
-            let row = &mut inj[t * hc..(t + 1) * hc];
-            inj_w
-                .matvec(&workspace.ctx, &workspace.normed, row, &mut workspace.quant)
-                .expect("HC block_inject matvec failed");
-            for v in row.iter_mut() {
-                *v = 2.0 * hc_sigmoid(*v * inv_hc);
-            }
         }
     }
 }

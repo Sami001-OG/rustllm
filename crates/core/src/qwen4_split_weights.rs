@@ -38,7 +38,9 @@ use rustllm_kernels::qwen4_linear::{Qwen4LinearWeight, Qwen4VectorWeight};
 use rustllm_kernels::qwen4_moe::{Qwen4MoeConfig, Qwen4MoeExpertSource, Qwen4MoeWeights};
 use rustllm_kernels::qwen4_ple::PleBlockWeights;
 use rustllm_kernels::qwen4_qsa::QsaBlockWeights;
-use rustllm_kernels::{matvec, ComputeContext, KernelBackend, MatWeight, QuantScratch, TensorType};
+use rustllm_kernels::{
+    matmul_multi, matvec, ComputeContext, KernelBackend, MatWeight, QuantScratch, TensorType,
+};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -262,6 +264,105 @@ impl Qwen4MoeExpertSource for Qwen4QuantExperts<'_> {
             return false;
         }
         self.calls[expert].fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn expert_ffn_batch(
+        &self,
+        expert: usize,
+        xs: &[f32],
+        tokens: usize,
+        gate_scratch: &mut [f32],
+        up_scratch: &mut [f32],
+        out: &mut [f32],
+        scratch: &mut QuantScratch,
+    ) -> bool {
+        let h = self.config.hidden_size;
+        let inter = self.config.moe_intermediate;
+        if tokens == 0 {
+            return xs.is_empty()
+                && gate_scratch.is_empty()
+                && up_scratch.is_empty()
+                && out.is_empty();
+        }
+        if expert >= self.config.num_experts
+            || xs.len() != tokens * h
+            || gate_scratch.len() != tokens * inter
+            || up_scratch.len() != tokens * inter
+            || out.len() != tokens * h
+        {
+            return false;
+        }
+        let Some(gate_start) = expert.checked_mul(self.gate_expert_bytes) else {
+            return false;
+        };
+        let Some(up_start) = expert.checked_mul(self.up_expert_bytes) else {
+            return false;
+        };
+        let Some(down_start) = expert.checked_mul(self.down_expert_bytes) else {
+            return false;
+        };
+        let Some(gate_bytes) = self
+            .gate_data
+            .get(gate_start..gate_start + self.gate_expert_bytes)
+        else {
+            return false;
+        };
+        let Some(up_bytes) = self.up_data.get(up_start..up_start + self.up_expert_bytes) else {
+            return false;
+        };
+        let Some(down_bytes) = self
+            .down_data
+            .get(down_start..down_start + self.down_expert_bytes)
+        else {
+            return false;
+        };
+        let Ok(gate_w) = MatWeight::new(self.gate_ty, gate_bytes, inter, h) else {
+            return false;
+        };
+        let Ok(up_w) = MatWeight::new(self.up_ty, up_bytes, inter, h) else {
+            return false;
+        };
+        let Ok(down_w) = MatWeight::new(self.down_ty, down_bytes, h, inter) else {
+            return false;
+        };
+        let mut gate_up_out: [&mut [f32]; 2] = [gate_scratch, up_scratch];
+        if matmul_multi(
+            &self.ctx,
+            &[gate_w, up_w],
+            xs,
+            tokens,
+            &mut gate_up_out,
+            scratch,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        for i in 0..tokens * inter {
+            let g = gate_up_out[0][i];
+            let sig = if g >= 0.0 {
+                1.0 / (1.0 + (-g).exp())
+            } else {
+                let e = g.exp();
+                e / (1.0 + e)
+            };
+            gate_up_out[0][i] = g * sig * gate_up_out[1][i];
+        }
+        let mut down_out: [&mut [f32]; 1] = [out];
+        if matmul_multi(
+            &self.ctx,
+            &[down_w],
+            gate_up_out[0],
+            tokens,
+            &mut down_out,
+            scratch,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        self.calls[expert].fetch_add(tokens as u64, Ordering::Relaxed);
         true
     }
 }

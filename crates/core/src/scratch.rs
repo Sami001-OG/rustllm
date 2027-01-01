@@ -440,7 +440,7 @@ impl Qwen4Scratch {
         let gdn = GdnWorkspace::new(qwen4_shapes::gdn_shape(config), max_batch);
         let qsa = QsaBlockWorkspace::new(qwen4_shapes::qsa_config(config, max_seq), max_batch);
         let ple = PleWorkspace::new_shape(qwen4_shapes::ple_shape(config), max_batch);
-        let hc = Qwen4HcWorkspace::new(qwen4_shapes::hc_config(config));
+        let hc = Qwen4HcWorkspace::new(qwen4_shapes::hc_config(config), max_batch);
         let moe = Qwen4MoeWorkspace::new(qwen4_shapes::moe_config(config), max_batch);
         let hyper = alloc_f32(max_batch * config.hc_dim, "qwen4.hyper")?;
         let ple_out = alloc_f32(max_batch * config.hc_dim, "qwen4.ple_out")?;
@@ -474,7 +474,7 @@ impl Qwen4Scratch {
                 batch,
             ))
             .and_then(|v| v.checked_add(PleWorkspace::allocation_bytes_shape(qwen4_shapes::ple_shape(config), batch)))
-            .and_then(|v| v.checked_add(Qwen4HcWorkspace::allocation_bytes(qwen4_shapes::hc_config(config))))
+            .and_then(|v| v.checked_add(Qwen4HcWorkspace::allocation_bytes(qwen4_shapes::hc_config(config), batch)))
             .and_then(|v| v.checked_add(Qwen4MoeWorkspace::allocation_bytes(qwen4_shapes::moe_config(config), batch)))
             .ok_or_else(|| CoreError::Config("qwen4: workspace size overflow".into()))?;
         Ok(total)

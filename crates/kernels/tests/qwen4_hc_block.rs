@@ -123,7 +123,7 @@ fn qwen4_hyper_connections_match_two_block_fixture_and_final_mixer() {
     };
     assert_eq!(cfg, Qwen4HcConfig { hidden_size: 6, hc_count: 4, hc_lowrank: 5, rms_eps: 1e-6 });
     assert_eq!(cfg.hc_dim(), 24);
-    let mut ws = Qwen4HcWorkspace::new(cfg);
+    let mut ws = Qwen4HcWorkspace::new(cfg, 3);
     assert!(ws.scratch_bytes() > 0);
 
     // Real Qwen4-35B-A3B hyper-connection dimensions.
@@ -134,7 +134,7 @@ fn qwen4_hyper_connections_match_two_block_fixture_and_final_mixer() {
         rms_eps: 1e-6,
     };
     assert_eq!(real.hc_dim(), 8192);
-    let real_ws = Qwen4HcWorkspace::new(real);
+    let real_ws = Qwen4HcWorkspace::new(real, 1);
     assert_eq!(
         real_ws.scratch_bytes(),
         (8192 + 256 + 8192) * 4

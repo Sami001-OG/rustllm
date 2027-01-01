@@ -239,10 +239,10 @@ pub struct PleWorkspace {
     shifted: Vec<u32>,
     ngram_ids: Vec<u64>,
     all_ngram_ids: Vec<u64>,
-    embeddings: Vec<f32>,
-    key: Vec<f32>,
+    embeddings_all: Vec<f32>,
+    key_all: Vec<f32>,
     key_normed: Vec<f32>,
-    value: Vec<f32>,
+    value_all: Vec<f32>,
     query_normed: Vec<f32>,
     gate: Vec<f32>,
     gated_value: Vec<f32>,
@@ -267,15 +267,15 @@ impl PleWorkspace {
         let heads = shape.ngram_heads();
         let ctx = ComputeContext::new(KernelBackend::Auto, 1)
             .expect("single-threaded PLE compute context");
-        let quant = QuantScratch::new(shape.ple_embed_dim, 1);
+        let quant = QuantScratch::new(shape.ple_embed_dim, t);
         Self {
             shifted: vec![0; shape.ngram_size],
             ngram_ids: vec![0; heads],
             all_ngram_ids: vec![0; t * heads],
-            embeddings: vec![0.0; shape.ple_embed_dim],
-            key: vec![0.0; hc_dim],
+            embeddings_all: vec![0.0; t * shape.ple_embed_dim],
+            key_all: vec![0.0; t * hc_dim],
             key_normed: vec![0.0; hc_dim],
-            value: vec![0.0; h],
+            value_all: vec![0.0; t * h],
             query_normed: vec![0.0; hc_dim],
             gate: vec![0.0; shape.hc_count],
             gated_value: vec![0.0; hc_dim],
@@ -310,26 +310,26 @@ impl PleWorkspace {
         let heads = shape.ngram_heads();
         shape.ngram_size * core::mem::size_of::<u32>()
             + (heads + t * heads) * core::mem::size_of::<u64>()
-            + (shape.ple_embed_dim
+            + (t * shape.ple_embed_dim
+                + t * hc_dim
                 + hc_dim
-                + hc_dim
-                + shape.hidden_size
+                + t * shape.hidden_size
                 + hc_dim
                 + shape.hc_count
                 + hc_dim
                 + hc_dim
                 + hc_dim)
                 * core::mem::size_of::<f32>()
-            + QuantScratch::bytes_for(shape.ple_embed_dim, 1)
+            + QuantScratch::bytes_for(shape.ple_embed_dim, t)
     }
 
     pub fn scratch_bytes(&self) -> usize {
         self.shifted.len() * core::mem::size_of::<u32>()
             + (self.ngram_ids.len() + self.all_ngram_ids.len()) * core::mem::size_of::<u64>()
-            + (self.embeddings.len()
-                + self.key.len()
+            + (self.embeddings_all.len()
+                + self.key_all.len()
                 + self.key_normed.len()
-                + self.value.len()
+                + self.value_all.len()
                 + self.query_normed.len()
                 + self.gate.len()
                 + self.gated_value.len()
@@ -389,21 +389,22 @@ fn ple_silu(x: f32) -> f32 {
     x * ple_sigmoid(x)
 }
 
-fn ple_linear_row(
+fn ple_linear_batch(
     src: &[f32],
     weight: &Qwen4LinearWeight<'_>,
     rows_out: usize,
     cols: usize,
+    tokens: usize,
     dst: &mut [f32],
     ctx: &ComputeContext,
     scratch: &mut QuantScratch,
 ) {
-    assert_eq!(src.len(), cols, "PLE linear input length");
+    assert_eq!(src.len(), tokens * cols, "PLE linear batch input length");
     assert!(weight.is_shape(rows_out, cols), "PLE linear weight shape");
-    assert_eq!(dst.len(), rows_out, "PLE linear output length");
+    assert_eq!(dst.len(), tokens * rows_out, "PLE linear batch output length");
     weight
-        .matvec(ctx, src, dst, scratch)
-        .expect("PLE linear matvec failed");
+        .matvec_batch(ctx, src, tokens, dst, scratch)
+        .expect("PLE batched linear matmul failed");
 }
 
 /// Grouped zero-centred RMSNorm (effective scale `1 + weight`) matching
@@ -582,10 +583,10 @@ pub fn qwen4_ple_forward<'a>(
         return PleBlockStages {
             ngram_ids: &workspace.all_ngram_ids[..0],
             output: &out[..0],
-            last_embeddings: &workspace.embeddings[..0],
-            last_key: &workspace.key[..0],
+            last_embeddings: &workspace.embeddings_all[..0],
+            last_key: &workspace.key_all[..0],
             last_key_normed: &workspace.key_normed[..0],
-            last_value: &workspace.value[..0],
+            last_value: &workspace.value_all[..0],
             last_query_normed: &workspace.query_normed[..0],
             last_gate: &workspace.gate[..0],
             last_gated_value: &workspace.gated_value[..0],
@@ -595,50 +596,64 @@ pub fn qwen4_ple_forward<'a>(
     }
     let inv_sqrt_h = 1.0f32 / (h as f32).sqrt();
 
+    // 1-2. Shifted history/row IDs and selected PLE table rows for all
+    // tokens in the chunk (history is advanced exactly as a sequential loop
+    // would; only selected rows are fetched).
+    let ctx_len = config.context_len();
+    let rows = table.row_count() as u64;
     for local_t in 0..t_count {
         let token = tokens[local_t];
-        // 1. Shifted token history and row IDs for this token.
         ple_shifted_tokens(config, &state.history, token, &mut workspace.shifted);
         ple_row_ids(config, &workspace.shifted, &mut workspace.ngram_ids);
         let ids_all_off = local_t * heads;
         workspace.all_ngram_ids[ids_all_off..ids_all_off + heads]
             .copy_from_slice(&workspace.ngram_ids);
-
-        // 2. Fetch only selected table rows into contiguous embeddings.
-        let rows = table.row_count() as u64;
+        let emb_t = &mut workspace.embeddings_all
+            [local_t * ple_dim..(local_t + 1) * ple_dim];
         for hd in 0..heads {
             let row = workspace.ngram_ids[hd];
             assert!(row < rows, "PLE row id {row} out of range ({rows} rows)");
-            let dst = &mut workspace.embeddings[hd * head_dim..(hd + 1) * head_dim];
+            let dst = &mut emb_t[hd * head_dim..(hd + 1) * head_dim];
             let ok = table.read_row(row, dst);
             assert!(ok, "PLE table row read failed for row {row}");
         }
+        // Advance token-history context (last context_len tokens).
+        state.history.copy_within(1.., 0);
+        state.history[ctx_len - 1] = token;
+    }
 
-        // 3. Projections, grouped norms, gating.
-        ple_linear_row(
-            &workspace.embeddings,
-            &weights.key_proj,
-            hc_dim,
-            ple_dim,
-            &mut workspace.key,
-            &workspace.ctx,
-            &mut workspace.quant,
-        );
+    // 3a. Batched projections for the whole token chunk.
+    ple_linear_batch(
+        &workspace.embeddings_all[..t_count * ple_dim],
+        &weights.key_proj,
+        hc_dim,
+        ple_dim,
+        t_count,
+        &mut workspace.key_all[..t_count * hc_dim],
+        &workspace.ctx,
+        &mut workspace.quant,
+    );
+    ple_linear_batch(
+        &workspace.embeddings_all[..t_count * ple_dim],
+        &weights.value_proj,
+        h,
+        ple_dim,
+        t_count,
+        &mut workspace.value_all[..t_count * h],
+        &workspace.ctx,
+        &mut workspace.quant,
+    );
+
+    for local_t in 0..t_count {
+        // 3b. Per-token grouped norms, gating and recurrent depthwise conv.
+        let key_t = &workspace.key_all[local_t * hc_dim..(local_t + 1) * hc_dim];
+        let value_t = &workspace.value_all[local_t * h..(local_t + 1) * h];
         ple_rms_norm_grouped(
-            &workspace.key,
+            key_t,
             weights.norm_key,
             h,
             config.rms_eps,
             &mut workspace.key_normed,
-        );
-        ple_linear_row(
-            &workspace.embeddings,
-            &weights.value_proj,
-            h,
-            ple_dim,
-            &mut workspace.value,
-            &workspace.ctx,
-            &mut workspace.quant,
         );
         let x = &hidden[local_t * hc_dim..(local_t + 1) * hc_dim];
         ple_rms_norm_grouped(
@@ -668,7 +683,7 @@ pub fn qwen4_ple_forward<'a>(
             let s = ple_sigmoid(workspace.gate[stream]);
             let off = stream * h;
             for d in 0..h {
-                workspace.gated_value[off + d] = s * workspace.value[d];
+                workspace.gated_value[off + d] = s * value_t[d];
             }
         }
         ple_rms_norm_grouped(
@@ -690,19 +705,16 @@ pub fn qwen4_ple_forward<'a>(
         for i in 0..hc_dim {
             ot[i] = workspace.gated_value[i] + workspace.conv_out[i];
         }
-        // 5. Advance token-history context (last context_len tokens).
-        let ctx = config.context_len();
-        state.history.copy_within(1.., 0);
-        state.history[ctx - 1] = token;
     }
 
+    let last = t_count - 1;
     PleBlockStages {
         ngram_ids: &workspace.all_ngram_ids[..t_count * heads],
         output: &out[..t_count * hc_dim],
-        last_embeddings: &workspace.embeddings[..ple_dim],
-        last_key: &workspace.key[..hc_dim],
+        last_embeddings: &workspace.embeddings_all[last * ple_dim..(last + 1) * ple_dim],
+        last_key: &workspace.key_all[last * hc_dim..(last + 1) * hc_dim],
         last_key_normed: &workspace.key_normed[..hc_dim],
-        last_value: &workspace.value[..h],
+        last_value: &workspace.value_all[last * h..(last + 1) * h],
         last_query_normed: &workspace.query_normed[..hc_dim],
         last_gate: &workspace.gate[..hc],
         last_gated_value: &workspace.gated_value[..hc_dim],

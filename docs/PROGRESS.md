@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Official Qwen4 tokenizer/text-chat parity and GDN batched quantized prefill are DONE locally; full tool/multi-turn Qwen4 chat semantics, batched QSA/PLE/MoE projections, CPU FlashAttention/quant SIMD, server continuous batching/grammar, and DeepSeek tiny-random loader/kernels remain. Real Qwen4 checkpoint/Transformers/hosted execution, M04/M05 real measurements, GPU/x86 benchmarks remain BLOCKED: infrastructure/hardware.
+NEXT: Official Qwen4 tokenizer/text-chat parity, CPU online-softmax attention + AArch64 low-bit NEON dots, batched GDN/QSA/PLE/HC/MoE prefill projections (including routed Q4_K experts) are DONE locally. Remaining local plan items: server continuous batching/structured output/grammar, DeepSeek tiny-random loader/kernels; full Qwen4 tool/multi-turn chat semantics remain. Real Qwen4 checkpoint/Transformers/hosted execution, M04/M05 real measurements, CUDA/Vulkan/Metal validation, native x86 MoE rerun and real GPU benchmarks remain BLOCKED: infrastructure/hardware.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -674,4 +674,26 @@ Expected vs observed; first discrepancy if any:
 Remaining risk or blocker:
 - Low-bit native SIMD is AArch64 dotprod only; BF16/Q8_K still fallback; x86 and real-model performance unmeasured. Real Qwen4 I03/I04 and CUDA/x86 MoE benchmarks remain BLOCKED: infrastructure/hardware.
 NEXT: commit batched QSA/PLE/HC/MoE prefill changes; then DeepSeek tiny-random loader/kernels and server continuous batching/structured output.
+```
+
+```text
+Task / status / date: I03 local optimization — batched QSA/PLE/HC/MoE Qwen4 prefill projections + batched routed Q4_K experts / DONE locally / 2027-01-02
+Base commit and branch: 10622b8 (CPU attention/low-bit SIMD) / qwen4-q01-checkpoint
+Files changed: crates/kernels/src/{qwen4_qsa,qwen4_ple,qwen4_hc,qwen4_moe}.rs, crates/core/src/{qwen4_split_weights,scratch}.rs, crates/kernels/tests/{qwen4_allocations,qwen4_hc_block,qwen4_hc_zero_alloc}.rs, docs/qwen4/{HYBRID_STATE,CLI_WIRING,QUANT_BINDING}.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Synthetic FP32 tiny fixture (qwen4_model), Q03 block fixtures (qsa/ple/hc/moe), 57-tensor mixed-quant split fixture (qwen4_quant_model); no real Qwen4 weights.
+Commands actually run and outcomes (including skips):
+- QSA: batched q/k/v/indexer_q/indexer_k projections before sequential state/attention loop; gated outputs stored batch-wide and o_proj projected once via matvec_batch.
+- PLE: selected table rows/ngram IDs fetched in token order with history advanced, then batched key/value projections; per-token norm/gating/recurrent conv unchanged; stage slices now reference last batch row.
+- HC: workspace takes max_tokens; batched down -> SiLU -> up -> sigmoid and optional block_inject projections; mixed stream reduction remains per token. Updated Qwen4Scratch and tests/callers.
+- MoE: batched router/shared_gate/shared_up/shared_down; tokens grouped by selected expert and routed gate/up/down executed via new Qwen4MoeExpertSource::expert_ffn_batch; Qwen4QuantExperts override uses batched matmul_multi with workspace QuantScratch and counts token-expert calls; default trait loop preserves dense/custom sources.
+- cargo test --locked -p rustllm-kernels --release --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe --test qsa_block --test qsa_block_zero_alloc --test ple_block --test ple_block_zero_alloc --test qwen4_hc_block --test qwen4_hc_zero_alloc --test qwen4_moe_block --test qwen4_moe_zero_alloc --test qwen4_allocations --test gdn_block --test gdn_block_zero_alloc -> all passed.
+- cargo test --locked -p rustllm-core --release --features qwen4,split-gguf --test qwen4_model --test qwen4_quant_model --test qwen4_quant_model_alloc --test qwen4_model_alloc --test qwen4_alloc --test qwen4_state --test qwen4_moe_cache --test qwen4_ple_storage -> all passed (quant parity, split/reset, zero-alloc preserved).
+- cargo clippy kernels/core feature builds --all-targets -- -D warnings -> clean after style fixes.
+- Skips/not run: no real-model throughput/TTFT measurement; output head and recurrent/attention state updates remain per-token; no multithreaded Qwen4 path.
+Expected vs observed; first discrepancy if any:
+- All fixture parities and zero-allocation harnesses passed after batching. First test failure was MoE allocation prediction double-counting selected u32 array in f32 sum (40 B delta for test config), fixed in scratch_bytes. Real ctx-2048/batch-32 scratch grows to 17,022,684 B (workspaces 14,400,732 + residual 2,621,952) from 9,943,132 B due to preallocated batch activation buffers; documented in HYBRID_STATE. Persistent state unchanged 152,707,080 B.
+Remaining risk or blocker:
+- Batched matrices increase scratch by ~7.08 MiB but preserve zero allocation and memory priority; actual prefill speedup unmeasured without real weights. Output head still per-token; real Qwen4 I03/I04 parity/performance and GPU execution remain BLOCKED: infrastructure/hardware.
+NEXT: commit these Qwen4 prefill changes; continue with DeepSeek tiny-random loader/kernels and server continuous batching/grammar/structured output.
 ```

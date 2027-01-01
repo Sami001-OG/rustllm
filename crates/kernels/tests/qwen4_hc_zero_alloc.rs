@@ -76,7 +76,7 @@ fn qwen4_hc_prepare_join_and_final_mixer_do_not_allocate() {
     let mut normed = vec![0.0f32; tokens * hc_dim];
     let mut joined = vec![0.0f32; tokens * hc_dim];
     let mut final_out = vec![0.0f32; tokens * hidden];
-    let mut ws = Qwen4HcWorkspace::new(cfg);
+    let mut ws = Qwen4HcWorkspace::new(cfg, tokens);
 
     // Warmup outside the measured region.
     qwen4_hc_prepare(cfg, &combine, &mut ws, &hyper, &mut mixed, Some(&mut inj), Some(&mut normed));

@@ -147,10 +147,10 @@ fn qwen4_kernel_allocation_predictions_match_instrumented_allocations() {
     }
     {
         let before = live();
-        let ws = Qwen4HcWorkspace::new(hc_cfg);
+        let ws = Qwen4HcWorkspace::new(hc_cfg, tokens);
         let after = live();
-        assert_eq!(after - before, Qwen4HcWorkspace::allocation_bytes(hc_cfg));
-        assert_eq!(ws.scratch_bytes(), Qwen4HcWorkspace::allocation_bytes(hc_cfg));
+        assert_eq!(after - before, Qwen4HcWorkspace::allocation_bytes(hc_cfg, tokens));
+        assert_eq!(ws.scratch_bytes(), Qwen4HcWorkspace::allocation_bytes(hc_cfg, tokens));
     }
     {
         let before = live();

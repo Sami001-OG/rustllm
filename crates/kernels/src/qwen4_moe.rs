@@ -71,6 +71,52 @@ pub trait Qwen4MoeExpertSource {
         out: &mut [f32],
     ) -> bool;
 
+    /// Batched variant for all tokens in a chunk that selected `expert`:
+    /// `xs` is `[tokens, hidden]`, `gate_scratch`/`up_scratch` are
+    /// `[tokens, moe_intermediate]`, `out` is `[tokens, hidden]`. The default
+    /// loops over [`Self::expert_ffn`] for custom sources; quantized sources
+    /// override it with batched weight-stationary `matmul_multi` kernels and
+    /// reuse the caller's workspace [`QuantScratch`].
+    fn expert_ffn_batch(
+        &self,
+        expert: usize,
+        xs: &[f32],
+        tokens: usize,
+        gate_scratch: &mut [f32],
+        up_scratch: &mut [f32],
+        out: &mut [f32],
+        _scratch: &mut QuantScratch,
+    ) -> bool {
+        if tokens == 0 {
+            return xs.is_empty()
+                && gate_scratch.is_empty()
+                && up_scratch.is_empty()
+                && out.is_empty();
+        }
+        if !xs.len().is_multiple_of(tokens) || out.len() != xs.len() {
+            return false;
+        }
+        let h = xs.len() / tokens;
+        if !gate_scratch.len().is_multiple_of(tokens)
+            || gate_scratch.len() != up_scratch.len()
+        {
+            return false;
+        }
+        let inter = gate_scratch.len() / tokens;
+        for t in 0..tokens {
+            if !self.expert_ffn(
+                expert,
+                &xs[t * h..(t + 1) * h],
+                &mut gate_scratch[..inter],
+                &mut up_scratch[..inter],
+                &mut out[t * h..(t + 1) * h],
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Validate that this source matches `config` before model execution.
     /// Dense sources check exact lengths; custom streaming sources override
     /// this when they can validate their backing tensors.
@@ -268,9 +314,12 @@ pub struct Qwen4MoeWorkspace {
     shared_output: Vec<f32>,
     shared_gate: Vec<f32>,
     shared_gated_output: Vec<f32>,
-    expert_scratch: Vec<f32>,
     gate_scratch: Vec<f32>,
     up_scratch: Vec<f32>,
+    expert_tokens: Vec<u32>,
+    expert_weights: Vec<f32>,
+    gather_x: Vec<f32>,
+    expert_batch_out: Vec<f32>,
     ctx: ComputeContext,
     quant: QuantScratch,
 }
@@ -284,7 +333,8 @@ impl Qwen4MoeWorkspace {
         let scratch = config.moe_intermediate.max(config.shared_intermediate);
         let ctx = ComputeContext::new(KernelBackend::Auto, 1)
             .expect("single-threaded MoE compute context");
-        let quant = QuantScratch::new(h.max(config.shared_intermediate), 1);
+        let quant_cols = h.max(config.moe_intermediate).max(config.shared_intermediate);
+        let quant = QuantScratch::new(quant_cols, t);
         Self {
             config,
             max_tokens,
@@ -296,9 +346,12 @@ impl Qwen4MoeWorkspace {
             shared_output: vec![0.0; t * h],
             shared_gate: vec![0.0; t],
             shared_gated_output: vec![0.0; t * h],
-            expert_scratch: vec![0.0; h],
-            gate_scratch: vec![0.0; scratch],
-            up_scratch: vec![0.0; scratch],
+            gate_scratch: vec![0.0; t * scratch],
+            up_scratch: vec![0.0; t * scratch],
+            expert_tokens: vec![0; t],
+            expert_weights: vec![0.0; t],
+            gather_x: vec![0.0; t * h],
+            expert_batch_out: vec![0.0; t * h],
             ctx,
             quant,
         }
@@ -318,31 +371,39 @@ impl Qwen4MoeWorkspace {
         let e = config.num_experts;
         let h = config.hidden_size;
         let scratch = config.moe_intermediate.max(config.shared_intermediate);
-        let elems = t * e
+        let f32_elems = t * e
             + t * e
-            + t * config.top_k
             + t * config.top_k
             + 3 * t * h
             + t
-            + h
-            + 2 * scratch;
-        elems * core::mem::size_of::<f32>()
-            + QuantScratch::bytes_for(h.max(config.shared_intermediate), 1)
+            + 2 * t * scratch
+            + t
+            + 2 * t * h;
+        let u32_elems = t * config.top_k + t;
+        f32_elems * core::mem::size_of::<f32>()
+            + u32_elems * core::mem::size_of::<u32>()
+            + QuantScratch::bytes_for(
+                h.max(config.moe_intermediate).max(config.shared_intermediate),
+                t,
+            )
     }
 
     pub fn scratch_bytes(&self) -> usize {
         (self.logits.len()
             + self.probs.len()
-            + self.selected.len()
             + self.routing_weights.len()
             + self.expert_output.len()
             + self.shared_output.len()
             + self.shared_gate.len()
             + self.shared_gated_output.len()
-            + self.expert_scratch.len()
             + self.gate_scratch.len()
-            + self.up_scratch.len())
+            + self.up_scratch.len()
+            + self.expert_weights.len()
+            + self.gather_x.len()
+            + self.expert_batch_out.len())
             * core::mem::size_of::<f32>()
+            + (self.selected.len() + self.expert_tokens.len())
+                * core::mem::size_of::<u32>()
             + self.quant.bytes()
     }
 }
@@ -369,23 +430,6 @@ fn moe_sigmoid(x: f32) -> f32 {
         let e = x.exp();
         e / (1.0 + e)
     }
-}
-
-fn moe_linear(
-    src: &[f32],
-    weight: &Qwen4LinearWeight<'_>,
-    rows_out: usize,
-    cols: usize,
-    dst: &mut [f32],
-    ctx: &ComputeContext,
-    scratch: &mut QuantScratch,
-) {
-    assert_eq!(src.len(), cols, "MoE linear input length");
-    assert!(weight.is_shape(rows_out, cols), "MoE linear weight shape");
-    assert_eq!(dst.len(), rows_out, "MoE linear output length");
-    weight
-        .matvec(ctx, src, dst, scratch)
-        .expect("MoE linear matvec failed");
 }
 
 /// Run one Qwen4 MoE block over `[T, hidden_size]` token activations.
@@ -435,154 +479,173 @@ pub fn qwen4_moe_forward<'a>(
         };
     }
 
+    // 1. Batched router projection for all tokens, then per-token float32
+    // softmax and deterministic top-k.
+    weights
+        .router
+        .matvec_batch(
+            &workspace.ctx,
+            hidden,
+            tokens,
+            &mut workspace.logits[..tokens * e_n],
+            &mut workspace.quant,
+        )
+        .expect("MoE batched router matmul failed");
+    for t in 0..tokens {
+        let logits_off = t * e_n;
+        let mut max = f32::NEG_INFINITY;
+        for i in 0..e_n {
+            let v = workspace.logits[logits_off + i];
+            if v > max {
+                max = v;
+            }
+        }
+        let mut sum = 0.0f32;
+        for i in 0..e_n {
+            let p = (workspace.logits[logits_off + i] - max).exp();
+            workspace.probs[logits_off + i] = p;
+            sum += p;
+        }
+        let inv = if sum > 0.0 { 1.0 / sum } else { 1.0 / e_n as f32 };
+        for i in 0..e_n {
+            workspace.probs[logits_off + i] *= inv;
+        }
+        let sel_off = t * k;
+        for slot in 0..k {
+            let mut best_e = 0usize;
+            let mut best_p = f32::NEG_INFINITY;
+            let mut found = false;
+            for e in 0..e_n {
+                if workspace.selected[sel_off..sel_off + slot].contains(&(e as u32)) {
+                    continue;
+                }
+                let p = workspace.probs[logits_off + e];
+                if !found || p > best_p {
+                    found = true;
+                    best_p = p;
+                    best_e = e;
+                }
+            }
+            workspace.selected[sel_off + slot] = best_e as u32;
+            workspace.routing_weights[sel_off + slot] = best_p;
+        }
+        if config.norm_topk_prob {
+            let sum: f32 = workspace.routing_weights[sel_off..sel_off + k].iter().sum();
+            if sum > 0.0 {
+                let inv = 1.0 / sum;
+                for w in workspace.routing_weights[sel_off..sel_off + k].iter_mut() {
+                    *w *= inv;
+                }
+            }
+        }
+    }
+
+    // 2. Batched shared-expert SwiGLU projections and shared gate.
+    let shared_len = tokens * sinter;
+    weights
+        .shared_gate
+        .matvec_batch(
+            &workspace.ctx,
+            hidden,
+            tokens,
+            &mut workspace.gate_scratch[..shared_len],
+            &mut workspace.quant,
+        )
+        .expect("MoE batched shared_gate matmul failed");
+    weights
+        .shared_up
+        .matvec_batch(
+            &workspace.ctx,
+            hidden,
+            tokens,
+            &mut workspace.up_scratch[..shared_len],
+            &mut workspace.quant,
+        )
+        .expect("MoE batched shared_up matmul failed");
+    for i in 0..shared_len {
+        let g = workspace.gate_scratch[i];
+        let sig = moe_sigmoid(g);
+        workspace.gate_scratch[i] = g * sig * workspace.up_scratch[i];
+    }
+    weights
+        .shared_down
+        .matvec_batch(
+            &workspace.ctx,
+            &workspace.gate_scratch[..shared_len],
+            tokens,
+            &mut workspace.shared_output[..tokens * h],
+            &mut workspace.quant,
+        )
+        .expect("MoE batched shared_down matmul failed");
     for t in 0..tokens {
         let x = &hidden[t * h..(t + 1) * h];
-        // 1. Router logits and float32 softmax probabilities.
-        {
-            let logits = &mut workspace.logits[t * e_n..(t + 1) * e_n];
-            moe_linear(
-                x,
-                &weights.router,
-                e_n,
-                h,
-                logits,
-                &workspace.ctx,
-                &mut workspace.quant,
-            );
-        }
-        let logits_snapshot_max = {
-            let logits = &workspace.logits[t * e_n..(t + 1) * e_n];
-            let mut max = f32::NEG_INFINITY;
-            for &v in logits {
-                if v > max {
-                    max = v;
-                }
-            }
-            max
-        };
-        {
-            let logits = &workspace.logits[t * e_n..(t + 1) * e_n];
-            let probs = &mut workspace.probs[t * e_n..(t + 1) * e_n];
-            let mut sum = 0.0f32;
-            for i in 0..e_n {
-                let p = (logits[i] - logits_snapshot_max).exp();
-                probs[i] = p;
-                sum += p;
-            }
-            let inv = if sum > 0.0 { 1.0 / sum } else { 1.0 / e_n as f32 };
-            for p in probs.iter_mut() {
-                *p *= inv;
-            }
-        }
-        // 2. Deterministic top-k (descending probability, lower expert id on ties).
-        {
-            let probs = &workspace.probs[t * e_n..(t + 1) * e_n];
-            let sel = &mut workspace.selected[t * k..(t + 1) * k];
-            let wts = &mut workspace.routing_weights[t * k..(t + 1) * k];
-            for slot in 0..k {
-                let mut best_e = 0usize;
-                let mut best_p = f32::NEG_INFINITY;
-                let mut found = false;
-                for e in 0..e_n {
-                    if sel[..slot].contains(&(e as u32)) {
-                        continue;
-                    }
-                    let p = probs[e];
-                    if !found || p > best_p {
-                        found = true;
-                        best_p = p;
-                        best_e = e;
-                    }
-                }
-                sel[slot] = best_e as u32;
-                wts[slot] = best_p;
-            }
-            if config.norm_topk_prob {
-                let sum: f32 = wts.iter().sum();
-                if sum > 0.0 {
-                    let inv = 1.0 / sum;
-                    for w in wts.iter_mut() {
-                        *w *= inv;
-                    }
-                }
-            }
-        }
-        // 3. Shared expert SwiGLU + sigmoid shared gate.
-        {
-            let gate = &mut workspace.gate_scratch[..sinter];
-            let up = &mut workspace.up_scratch[..sinter];
-            moe_linear(
-                x,
-                &weights.shared_gate,
-                sinter,
-                h,
-                gate,
-                &workspace.ctx,
-                &mut workspace.quant,
-            );
-            moe_linear(
-                x,
-                &weights.shared_up,
-                sinter,
-                h,
-                up,
-                &workspace.ctx,
-                &mut workspace.quant,
-            );
-            for i in 0..sinter {
-                let g = gate[i];
-                let sig = moe_sigmoid(g);
-                gate[i] = g * sig * up[i];
-            }
-            let sout = &mut workspace.shared_output[t * h..(t + 1) * h];
-            moe_linear(
-                gate,
-                &weights.shared_down,
-                h,
-                sinter,
-                sout,
-                &workspace.ctx,
-                &mut workspace.quant,
-            );
-            let mut glogit = 0.0f32;
-            for i in 0..h {
-                glogit += x[i] * weights.shared_gate_inp[i];
-            }
-            let alpha = moe_sigmoid(glogit);
-            workspace.shared_gate[t] = alpha;
-            let sg = &mut workspace.shared_gated_output[t * h..(t + 1) * h];
-            for i in 0..h {
-                sg[i] = alpha * sout[i];
-            }
-        }
-        // 4. Routed experts: only selected expert ids are requested/computed.
-        {
-            let sel = &workspace.selected[t * k..(t + 1) * k];
-            let wts = &workspace.routing_weights[t * k..(t + 1) * k];
-            let eout = &mut workspace.expert_output[t * h..(t + 1) * h];
-            for v in eout.iter_mut() {
-                *v = 0.0;
-            }
-            for slot in 0..k {
-                let expert = sel[slot] as usize;
-                let ok = experts.expert_ffn(
-                    expert,
-                    x,
-                    &mut workspace.gate_scratch[..inter],
-                    &mut workspace.up_scratch[..inter],
-                    &mut workspace.expert_scratch,
-                );
-                assert!(ok, "MoE expert {expert} FFN failed");
-                let w = wts[slot];
-                for i in 0..h {
-                    eout[i] += w * workspace.expert_scratch[i];
-                }
-            }
-        }
-        // 5. Final output = routed weighted sum + gated shared expert.
-        let ot = &mut out[t * h..(t + 1) * h];
+        let sout = &workspace.shared_output[t * h..(t + 1) * h];
+        let mut glogit = 0.0f32;
         for i in 0..h {
-            ot[i] = workspace.expert_output[t * h + i] + workspace.shared_gated_output[t * h + i];
+            glogit += x[i] * weights.shared_gate_inp[i];
+        }
+        let alpha = moe_sigmoid(glogit);
+        workspace.shared_gate[t] = alpha;
+        let sg = &mut workspace.shared_gated_output[t * h..(t + 1) * h];
+        for i in 0..h {
+            sg[i] = alpha * sout[i];
+        }
+    }
+
+    // 3. Routed experts: group selected tokens by expert id so each expert's
+    // weights are streamed once per chunk and evaluated with batched matmul.
+    for v in workspace.expert_output[..tokens * h].iter_mut() {
+        *v = 0.0;
+    }
+    for expert in 0..e_n {
+        let mut cnt = 0usize;
+        for t in 0..tokens {
+            let sel_off = t * k;
+            let mut found = None;
+            for slot in 0..k {
+                if workspace.selected[sel_off + slot] as usize == expert {
+                    found = Some(workspace.routing_weights[sel_off + slot]);
+                    break;
+                }
+            }
+            if let Some(w) = found {
+                workspace.expert_tokens[cnt] = t as u32;
+                workspace.expert_weights[cnt] = w;
+                workspace.gather_x[cnt * h..(cnt + 1) * h]
+                    .copy_from_slice(&hidden[t * h..(t + 1) * h]);
+                cnt += 1;
+            }
+        }
+        if cnt == 0 {
+            continue;
+        }
+        let ok = experts.expert_ffn_batch(
+            expert,
+            &workspace.gather_x[..cnt * h],
+            cnt,
+            &mut workspace.gate_scratch[..cnt * inter],
+            &mut workspace.up_scratch[..cnt * inter],
+            &mut workspace.expert_batch_out[..cnt * h],
+            &mut workspace.quant,
+        );
+        assert!(ok, "MoE expert {expert} batched FFN failed");
+        for gi in 0..cnt {
+            let t = workspace.expert_tokens[gi] as usize;
+            let w = workspace.expert_weights[gi];
+            let bout = &workspace.expert_batch_out[gi * h..(gi + 1) * h];
+            let eout = &mut workspace.expert_output[t * h..(t + 1) * h];
+            for i in 0..h {
+                eout[i] += w * bout[i];
+            }
+        }
+    }
+    // 4. Final output = routed weighted sum + gated shared expert.
+    for t in 0..tokens {
+        let ot = &mut out[t * h..(t + 1) * h];
+        let eout = &workspace.expert_output[t * h..(t + 1) * h];
+        let sg = &workspace.shared_gated_output[t * h..(t + 1) * h];
+        for i in 0..h {
+            ot[i] = eout[i] + sg[i];
         }
     }
 

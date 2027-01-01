@@ -1194,7 +1194,8 @@ pub struct QsaBlockWorkspace {
     k_out: Vec<f32>,
     v_out: Vec<f32>,
     q_proj_out: Vec<f32>,
-    idx_out: Vec<f32>,
+    idx_q_out: Vec<f32>,
+    idx_k_out: Vec<f32>,
     last_query_rope: Vec<f32>,
     last_key_rope: Vec<f32>,
     last_value: Vec<f32>,
@@ -1226,25 +1227,27 @@ impl QsaBlockWorkspace {
             .collect();
         let q_out = 2 * config.num_heads * config.head_dim;
         let kv_out = config.num_kv_heads * config.head_dim;
-        let idx_out = (config.indexer_heads + config.indexer_kv_heads) * config.indexer_head_dim;
         let ctx = ComputeContext::new(KernelBackend::Auto, 1)
             .expect("single-threaded QSA compute context");
         let quant = QuantScratch::new(
             config
                 .hidden_size
                 .max(config.num_heads * config.head_dim),
-            1,
+            t,
         );
+        let idx_q_out = config.indexer_heads * config.indexer_head_dim;
+        let idx_k_out = config.indexer_kv_heads * config.indexer_head_dim;
         Self {
             config,
             max_tokens,
             inv_freq,
             cos: vec![0.0; config.rotary_dim],
             sin: vec![0.0; config.rotary_dim],
-            k_out: vec![0.0; kv_out],
-            v_out: vec![0.0; kv_out],
-            q_proj_out: vec![0.0; q_out],
-            idx_out: vec![0.0; idx_out],
+            k_out: vec![0.0; t * kv_out],
+            v_out: vec![0.0; t * kv_out],
+            q_proj_out: vec![0.0; t * q_out],
+            idx_q_out: vec![0.0; t * idx_q_out],
+            idx_k_out: vec![0.0; t * idx_k_out],
             last_query_rope: vec![0.0; config.num_heads * config.head_dim],
             last_key_rope: vec![0.0; kv_out],
             last_value: vec![0.0; kv_out],
@@ -1257,7 +1260,7 @@ impl QsaBlockWorkspace {
             selected_indices: vec![-1; t * width],
             attention_weights: vec![0.0; config.num_heads * width],
             attention_output: vec![0.0; config.num_heads * config.head_dim],
-            gated_output: vec![0.0; config.num_heads * config.head_dim],
+            gated_output: vec![0.0; t * config.num_heads * config.head_dim],
             ctx,
             quant,
         }
@@ -1277,30 +1280,37 @@ impl QsaBlockWorkspace {
         let t = max_tokens.max(1);
         let width = config.selection_width();
         let half = config.rotary_dim / 2;
+        // The projections and gated output rows are batch-sized; per-token
+        // stage/attention scratch stays single-row and is overwritten each
+        // token so the last-token stages have their existing semantics.
         let q_out = 2 * config.num_heads * config.head_dim;
         let kv_out = config.num_kv_heads * config.head_dim;
-        let idx_out = (config.indexer_heads + config.indexer_kv_heads) * config.indexer_head_dim;
-        let head_dim = config.head_dim;
+        let idx_q = config.indexer_heads * config.indexer_head_dim;
+        let idx_k = config.indexer_kv_heads * config.indexer_head_dim;
         let nh = config.num_heads;
+        let head_dim = config.head_dim;
         let f32_elems = half
             + 2 * config.rotary_dim
+            + 2 * t * kv_out
+            + t * q_out
+            + t * idx_q
+            + t * idx_k
+            + nh * head_dim
             + 2 * kv_out
-            + q_out
-            + idx_out
-            + 2 * nh * head_dim
-            + 2 * kv_out
-            + 2 * nh * head_dim
-            + config.indexer_heads * config.indexer_head_dim
+            + nh * head_dim
+            + idx_q
             + config.indexer_head_dim
             + config.max_groups()
-            + nh * width;
+            + nh * width
+            + nh * head_dim
+            + t * nh * head_dim;
         f32_elems * core::mem::size_of::<f32>()
             + config.group_budget() * core::mem::size_of::<usize>()
             + config.max_groups() * core::mem::size_of::<bool>()
             + t * width * core::mem::size_of::<i32>()
             + QuantScratch::bytes_for(
                 config.hidden_size.max(config.num_heads * config.head_dim),
-                1,
+                t,
             )
     }
 
@@ -1311,7 +1321,8 @@ impl QsaBlockWorkspace {
             + self.k_out.len()
             + self.v_out.len()
             + self.q_proj_out.len()
-            + self.idx_out.len()
+            + self.idx_q_out.len()
+            + self.idx_k_out.len()
             + self.last_query_rope.len()
             + self.last_key_rope.len()
             + self.last_value.len()
@@ -1357,21 +1368,22 @@ fn qsa_sigmoid(x: f32) -> f32 {
     }
 }
 
-fn qsa_linear(
-    x: &[f32],
+fn qsa_linear_batch(
+    xs: &[f32],
     weight: &Qwen4LinearWeight<'_>,
     out: &mut [f32],
     rows_out: usize,
     cols: usize,
+    tokens: usize,
     ctx: &ComputeContext,
     scratch: &mut QuantScratch,
 ) {
-    assert_eq!(x.len(), cols, "linear input length");
+    assert_eq!(xs.len(), tokens * cols, "linear batch input length");
     assert!(weight.is_shape(rows_out, cols), "linear weight shape");
-    assert_eq!(out.len(), rows_out, "linear output length");
+    assert_eq!(out.len(), tokens * rows_out, "linear batch output length");
     weight
-        .matvec(ctx, x, out, scratch)
-        .expect("QSA linear matvec failed");
+        .matvec_batch(ctx, xs, tokens, out, scratch)
+        .expect("QSA batched linear matmul failed");
 }
 
 fn qsa_rms_norm_in_place(x: &mut [f32], weight: &[f32], eps: f32) {
@@ -1485,62 +1497,89 @@ pub fn qsa_block_forward<'a>(
     let inv_sqrt_idxd = 1.0f32 / (idxd as f32).sqrt();
     let inv_sqrt_d = 1.0f32 / (d as f32).sqrt();
 
+    // Batched input projections: all token rows are projected stationarily
+    // before the sequential recurrent/state update over the chunk.
+    qsa_linear_batch(
+        &hidden[..tokens * h],
+        &weights.q_proj,
+        &mut workspace.q_proj_out[..tokens * 2 * hq * d],
+        2 * hq * d,
+        h,
+        tokens,
+        &workspace.ctx,
+        &mut workspace.quant,
+    );
+    qsa_linear_batch(
+        &hidden[..tokens * h],
+        &weights.k_proj,
+        &mut workspace.k_out[..tokens * hkv * d],
+        hkv * d,
+        h,
+        tokens,
+        &workspace.ctx,
+        &mut workspace.quant,
+    );
+    qsa_linear_batch(
+        &hidden[..tokens * h],
+        &weights.v_proj,
+        &mut workspace.v_out[..tokens * hkv * d],
+        hkv * d,
+        h,
+        tokens,
+        &workspace.ctx,
+        &mut workspace.quant,
+    );
+    qsa_linear_batch(
+        &hidden[..tokens * h],
+        &weights.indexer_q_proj,
+        &mut workspace.idx_q_out[..tokens * idxh * idxd],
+        idxh * idxd,
+        h,
+        tokens,
+        &workspace.ctx,
+        &mut workspace.quant,
+    );
+    qsa_linear_batch(
+        &hidden[..tokens * h],
+        &weights.indexer_k_proj,
+        &mut workspace.idx_k_out[..tokens * config.indexer_kv_heads * idxd],
+        config.indexer_kv_heads * idxd,
+        h,
+        tokens,
+        &workspace.ctx,
+        &mut workspace.quant,
+    );
+
     for local_t in 0..tokens {
         // `state.len` is the next token position and advances after each token.
         let t = state.len;
-        let x = &hidden[local_t * h..(local_t + 1) * h];
         let pos = t;
 
         // RoPE coefficients for this token (text-only: all MRoPE grids equal).
         qsa_fill_rope(pos, &workspace.inv_freq, &mut workspace.cos, &mut workspace.sin);
 
-        // Attention q/k/v projections. q_proj is shaped [heads, 2*head_dim]:
-        // first D rows per head are query, next D rows are the sigmoid gate.
-        qsa_linear(
-            x,
-            &weights.q_proj,
-            &mut workspace.q_proj_out,
-            2 * hq * d,
-            h,
-            &workspace.ctx,
-            &mut workspace.quant,
-        );
-        qsa_linear(
-            x,
-            &weights.k_proj,
-            &mut workspace.k_out,
-            hkv * d,
-            h,
-            &workspace.ctx,
-            &mut workspace.quant,
-        );
-        qsa_linear(
-            x,
-            &weights.v_proj,
-            &mut workspace.v_out,
-            hkv * d,
-            h,
-            &workspace.ctx,
-            &mut workspace.quant,
-        );
+        // Attention q/k/v projections were computed as a batch above;
+        // q_proj is shaped [heads, 2*head_dim]: first D rows per head are
+        // query, next D rows are the sigmoid gate.
+        let q_proj_t = &workspace.q_proj_out[local_t * 2 * hq * d..(local_t + 1) * 2 * hq * d];
+        let k_proj_t = &workspace.k_out[local_t * hkv * d..(local_t + 1) * hkv * d];
+        let v_proj_t = &workspace.v_out[local_t * hkv * d..(local_t + 1) * hkv * d];
         for head in 0..hq {
-            let q_src = &workspace.q_proj_out[head * 2 * d..head * 2 * d + d];
+            let q_src = &q_proj_t[head * 2 * d..head * 2 * d + d];
             let q_dst = &mut workspace.last_query_rope[head * d..(head + 1) * d];
             q_dst.copy_from_slice(q_src);
             qsa_rms_norm_in_place(q_dst, weights.q_norm, config.rms_eps);
             qsa_rope_in_place(q_dst, &workspace.cos, &workspace.sin);
-            let g_src = &workspace.q_proj_out[head * 2 * d + d..head * 2 * d + 2 * d];
+            let g_src = &q_proj_t[head * 2 * d + d..head * 2 * d + 2 * d];
             workspace.last_gate[head * d..(head + 1) * d].copy_from_slice(g_src);
         }
         for head in 0..hkv {
             let k_dst = &mut workspace.last_key_rope[head * d..(head + 1) * d];
-            k_dst.copy_from_slice(&workspace.k_out[head * d..(head + 1) * d]);
+            k_dst.copy_from_slice(&k_proj_t[head * d..(head + 1) * d]);
             qsa_rms_norm_in_place(k_dst, weights.k_norm, config.rms_eps);
             qsa_rope_in_place(k_dst, &workspace.cos, &workspace.sin);
         }
-        for i in 0..hkv * d {
-            workspace.last_value[i] = workspace.v_out[i];
-        }
+        workspace.last_value[..hkv * d].copy_from_slice(&v_proj_t[..hkv * d]);
 
         // Append this token's K/V to the retained full-history cache.
         let kv_base = t * hkv * d;
@@ -1549,32 +1588,19 @@ pub fn qsa_block_forward<'a>(
         state.kv_values[kv_base..kv_base + hkv * d]
             .copy_from_slice(&workspace.last_value[..hkv * d]);
 
-        // Indexer projection: qk = [q (idxh*idxd) | k (idxd, shared)].
-        qsa_linear(
-            x,
-            &weights.indexer_q_proj,
-            &mut workspace.idx_out[..idxh * idxd],
-            idxh * idxd,
-            h,
-            &workspace.ctx,
-            &mut workspace.quant,
-        );
-        qsa_linear(
-            x,
-            &weights.indexer_k_proj,
-            &mut workspace.idx_out[idxh * idxd..],
-            config.indexer_kv_heads * idxd,
-            h,
-            &workspace.ctx,
-            &mut workspace.quant,
-        );
+        // Indexer projections were computed as a batch above; qk is
+        // [q (idxh*idxd) | k (idxd, shared)] per token.
+        let idx_q_t = &workspace.idx_q_out[local_t * idxh * idxd..(local_t + 1) * idxh * idxd];
+        let idx_k_t = &workspace.idx_k_out
+            [local_t * config.indexer_kv_heads * idxd
+                ..(local_t + 1) * config.indexer_kv_heads * idxd];
         for h_i in 0..idxh {
             let dst = &mut workspace.last_indexer_q[h_i * idxd..(h_i + 1) * idxd];
-            dst.copy_from_slice(&workspace.idx_out[h_i * idxd..(h_i + 1) * idxd]);
+            dst.copy_from_slice(&idx_q_t[h_i * idxd..(h_i + 1) * idxd]);
             qsa_rms_norm_in_place(dst, weights.indexer_q_norm, config.rms_eps);
             qsa_rope_in_place(dst, &workspace.cos, &workspace.sin);
         }
-        let raw_k = &workspace.idx_out[idxh * idxd..(idxh + 1) * idxd];
+        let raw_k = &idx_k_t[..idxd];
 
         // Append raw index key + RoPE coefficients to the partial group tail.
         let s = state.tail_len;
@@ -1731,25 +1757,28 @@ pub fn qsa_block_forward<'a>(
                 dst[d_i] = acc;
             }
         }
-        // Output gate (sigmoid) and projection.
+        // Output gate (sigmoid) into the batch-sized gated output buffer;
+        // the output projection runs once for the whole chunk below.
+        let gated_t =
+            &mut workspace.gated_output[local_t * hq * d..(local_t + 1) * hq * d];
         for h_i in 0..hq {
             for d_i in 0..d {
                 let off = h_i * d + d_i;
-                workspace.gated_output[off] =
+                gated_t[off] =
                     workspace.attention_output[off] * qsa_sigmoid(workspace.last_gate[off]);
             }
         }
-        let ot = &mut out[local_t * h..(local_t + 1) * h];
-        qsa_linear(
-            &workspace.gated_output,
-            &weights.o_proj,
-            ot,
-            h,
-            hq * d,
-            &workspace.ctx,
-            &mut workspace.quant,
-        );
     }
+    qsa_linear_batch(
+        &workspace.gated_output[..tokens * hq * d],
+        &weights.o_proj,
+        out,
+        h,
+        hq * d,
+        tokens,
+        &workspace.ctx,
+        &mut workspace.quant,
+    );
 
     QsaBlockStages {
         selected_indices: &workspace.selected_indices[..tokens * width],

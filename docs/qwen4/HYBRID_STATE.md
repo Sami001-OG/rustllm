@@ -45,15 +45,15 @@ At context 2048 and prefill batch 32:
 | 10 QSA layers: indexer group + tail summaries | 2,662,400
 | 1 PLE layer: token history + short convolution | 294,920
 | **Persistent state payload** | **152,707,080** (~145.63 MiB)
-| Shared block workspaces (GDN 5,556,736 + QSA 538,112 + PLE 229,820 + HC 117,376 + MoE 879,136) | 7,321,180
+| Shared block workspaces (GDN 5,556,736 + QSA 2,547,904 + PLE 1,893,532 + HC 2,740,224 + MoE 1,662,336) | 14,400,732
 | Batch-32 residual stream buffers | 2,621,952
-| **Scratch total** | **9,943,132** (~9.48 MiB)
+| **Scratch total** | **17,022,684** (~16.23 MiB)
 | Runtime overhead (vocab 248,320) | 6,078,464
 | Model file bytes across the 3 pinned shards (storage, not RAM) | 32,897,838,496 |
 
 `state_allocation_bytes` equals `152,707,080 + 40*size_of::<Qwen4LayerState>() + 4 + size_of::<PleState>()` on the target ABI (exact value exposed by `Qwen4HybridState::allocation_bytes`). Tokenizer, active weights and per-shard hot pages are added from `Qwen4MemoryInputs`; tests verify a concrete example's total and page rounding.
 
-Workspace totals now include one preallocated `QuantScratch` per shared block workspace for raw quantized `Qwen4LinearWeight` matvecs (GDN batch-32 305,152 + QSA 25,408 + PLE 12,704 + HC 50,816 + MoE 12,704 = 406,784 B at these dimensions; AArch64 formula, see `QuantScratch::bytes_for`). GDN projections now use batched `matmul_multi` across prefill tokens (`matvec_batch`), so its scratch scales with the prefill batch; QSA/PLE/HC/MoE remain per-token for now. The mixed-quant split-GGUF binding also owns about 3.23 MiB of metadata at real dimensions (adjusted zero-centred norm vectors, per-layer expert streaming scratch/counters and the output-projection scratch), with no large tensor copies; see [`QUANT_BINDING.md`](QUANT_BINDING.md).
+Workspace totals now include preallocated `QuantScratch` and batch activation buffers for all five block workspaces so prefill projections run through batched `Qwen4LinearWeight::matvec_batch` / `matmul_multi`: GDN all five projections, QSA q/k/v/o/indexer projections (state/attention update remains sequential per token), PLE key/value projections (table row fetch and recurrent short conv remain sequential), HC down/up/block-inject projections, and MoE router/shared projections plus Q4_K routed-expert FFNs grouped by selected expert. Batch-32 `QuantScratch` sizes at these dimensions are GDN 305,152 + QSA 305,152 + PLE 16,512 + HC 610,304 + MoE 152,576 B (AArch64 formula, `QuantScratch::bytes_for`); the remaining workspace growth is batch-sized projection/activation buffers (e.g. QSA q_proj rows 8,192 x 32, PLE key/value rows 8,192/2,048 x 32, HC normed/gate 8,192 x 32, MoE routed gather/output buffers). Scratch total rises from 9,943,132 to 17,022,684 B (+7.08 MiB) at context 2048/batch 32; persistent state remains 152,707,080 B. The mixed-quant split-GGUF binding also owns about 3.23 MiB of metadata at real dimensions (adjusted zero-centred norm vectors, per-layer expert streaming scratch/counters and the output-projection scratch), with no large tensor copies; see [`QUANT_BINDING.md`](QUANT_BINDING.md).
 
 ## Explicitly unsupported paths
 
