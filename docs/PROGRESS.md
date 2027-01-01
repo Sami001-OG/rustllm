@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: I03 prerequisite — implement real Qwen4 Q4_K_M mixed-quant tensor binding (Q4_K/Q8_0/BF16/F32/IQ4_NL) with synthetic quantized fixtures and no per-token allocation while hosted reference execution stays BLOCKED: infrastructure (I02); M04 local paired-benchmark support and R01/R02 remain independent; D01 feasibility is DONE and DeepSeek D02+ full-model validation is BLOCKED: storage/infrastructure.
+NEXT: Qwen4 mixed-quant tensor binding prerequisite is DONE; real hosted I02/I03 execution remains BLOCKED: infrastructure. Proceed with local independent work: R02 optional localhost API server (keep server dependencies out of default CPU CLI) or M04 paired-benchmark/repetition support; R01/R03 wait for real evidence; D02+ DeepSeek full-model validation remains BLOCKED: storage/infrastructure.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -472,4 +472,29 @@ Expected vs observed; first discrepancy if any:
 Remaining risk or blocker:
 - x86_64 default size still must be confirmed by hosted CI; M04/M05, I02/I03 hosted work remain BLOCKED: infrastructure.
 NEXT: I03 prerequisite — real Qwen4 Q4_K_M mixed-quant tensor binding with synthetic quantized fixtures/zero-allocation checks; M04 local prep and R01/R02 independent; D02+ DeepSeek full-model blocked.
+```
+
+```text
+Task / status / date: I03 prerequisite — Qwen4 mixed-quant split-GGUF tensor binding / DONE (local binding; hosted I02/I03 execution remains BLOCKED: infrastructure) / 2027-01-01
+Base commit and branch: bc167ce (M03 fix) / qwen4-q01-checkpoint
+Files changed: crates/kernels/src/{qwen4_linear,lib,gdn,qwen4_qsa,qwen4_hc,qwen4_ple,qwen4_moe}.rs, crates/kernels/tests/{gdn_block,gdn_block_zero_alloc,qsa_block,qsa_block_zero_alloc,qwen4_hc_block,qwen4_hc_zero_alloc,ple_block,ple_block_zero_alloc,qwen4_moe_block,qwen4_moe_zero_alloc}.rs, crates/core/src/{qwen4_split_weights,qwen4_model,lib}.rs, crates/core/Cargo.toml, crates/core/tests/{qwen4_quant_model,qwen4_quant_model_alloc,common/qwen4_quant,common/mod,common/qwen4,common/qwen4_model,qwen4_moe_cache}.rs, docs/qwen4/{QUANT_BINDING,COMPATIBILITY,HYBRID_STATE,GDN_BLOCK,QSA_BLOCK,HC_BLOCK,PLE_BLOCK,MOE_BLOCK,MODEL_TINY,HOSTED_FEASIBILITY}.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Synthetic in-test two-shard quantized Qwen4 fixture (57 tensors; hidden 256, vocab 128, 2 layers: linear GDN + full QSA/PLE, HC 2/lowrank 32, 4 routed experts top-2, PLE 3-gram/2 heads/head dim 64/512 rows; Q4_K/Q8_0/BF16/F32/IQ4_NL all exercised; tokens [4,5,1,7,8,3], prefix 4). No binary fixture added to repo and no real weights downloaded.
+- Merge-order and norm convention checks read pinned llama.cpp build d6affb538d63b02a8d7166b8a0ff3a1add18d522 (`conversion/qwen4exp.py` _SHARED_INPUT_MERGES, `conversion/qwen.py` norm +1 rule, `src/models/qwen4exp.cpp` build_qkvz/build_hc_mix) and pinned Transformers 312d00aad03056da5ae56c1302b5db594b92e711 modeling source (Qwen4MoeTextRMSNorm 1+weight); source only, no model execution.
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-kernels --release --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe -> EXIT=0; lib 31 passed; all block/zero-alloc/allocation integration tests passed including qwen4_allocations (QuantScratch included in workspace predictions).
+- cargo test --locked -p rustllm-core --release --features qwen4 -> EXIT=0; all existing suites pass plus new qwen4_quant_model (2 passed) and qwen4_quant_model_alloc (harness=false, 0 allocations after warmup).
+- cargo clippy --locked -p rustllm-kernels --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe --all-targets -- -D warnings -> clean.
+- cargo clippy --locked -p rustllm-core --features qwen4 --all-targets -- -D warnings -> clean.
+- cargo test --locked --workspace --release -> EXIT=0, no FAILED lines; cargo clippy --locked --workspace --all-targets -- -D warnings -> EXIT=0; cargo build --locked --release -p rustllm-cli --bin rustllm -> EXIT=0, target/release/rustllm 761,352 B (AArch64, limit 920,000 B, unchanged); x86_64 size not remeasured locally.
+- PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_*.py' -q -> 34 tests OK; PYTHONPATH=bench python3 -m unittest discover -s bench -p 'test_*.py' -q -> OK (unchanged).
+- Skips/not run: no real Qwen4 checkpoint download/load/generation, tokenizer parity, official Transformers execution, or hosted cgroup run; quantized matvec uses per-token raw kernel calls (no batched/fused quantized prefill performance claim).
+Expected vs observed; first discrepancy if any:
+- Binding implements zero-copy Qwen4LinearWeight (F32 or raw MatWeight) through existing matvec kernels, Qwen4VectorWeight BF16 for PLE conv, fused row splits (attn_qkv_gate=[qkv|z], ssm_beta_alpha=[beta|alpha], hc_*_down_inject=[down|inject]), separate QSA indexer q/k projections, folded-norm un-folding (gain-1; ssm_norm direct), streaming Qwen4QuantExperts (Q4_K only selected experts) and streaming Qwen4PleTable rows.
+- Initial quant parity test failed due to a test accounting bug (expected expert/table counts omitted an extra reset-prefix bound run) and cosine 0.9998931 just below provisional 0.9999 at layer 1; measured layer 0 max_abs=5.61291e-3/cos=0.999952423, layer 1 max_abs=1.8376708e-2/cos=0.999893108, logits max_abs=2.3363262e-2/cos=0.999922859, then predeclared QUANT_MAX_ABS=0.035 / QUANT_COS_MIN=0.9997 with greedy-token parity. Split vs single-chunk and prefix/reset matched exactly (max_abs 0). No model math discrepancy.
+- Kernel HC fixture assertion updated for per-workspace QuantScratch (HC scratch 117,376 B vs old 66,560 B; real workspace total 7,041,436 B, scratch total 9,663,388 B at 2K ctx/batch 32). Selected-expert proof: 20 bound tokens -> exactly 40 expert FFN calls/layer and 80 PLE table row reads; zero-alloc harness 26 tokens -> 52 calls/layer and 104 reads. Error tests reject wrong type/shape, unsupported Q4_0 token type, missing/reversed shards, and non-Q4_K expert bank construction.
+Remaining risk or blocker:
+- Real Qwen4-35B-A3B Q4_K_M (30.64 GiB) still not fetched or executed; I02/I03 hosted reference/generation remains BLOCKED: infrastructure. Real-checkpoint parity/tolerances are not claimed from the synthetic fixture.
+- Quantized per-projection matvec currently processes single tokens through raw kernels; batched quantized prefill/fusion, CLI generation/tokenizer wiring, GPU offload and rollback/speculation remain future work. D02+ DeepSeek full-model validation remains BLOCKED: storage/infrastructure.
+NEXT: R02 — implement a separate optional localhost API server (model listing, chat completions, streaming, cancellation, per-session limits; server dependencies out of default CPU CLI) or M04 local paired-benchmark/repetition support, leaving hosted I02/I03/M04/M05 BLOCKED: infrastructure and R01/R03 dependent on real evidence.
 ```

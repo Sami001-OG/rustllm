@@ -62,10 +62,10 @@ fn qwen4_moe_forward_does_not_allocate() {
     let expert_up = fill(e * inter * h, 0.7);
     let expert_down = fill(e * h * inter, 0.8);
     let weights = Qwen4MoeWeights {
-        router: &router,
-        shared_gate: &shared_gate,
-        shared_up: &shared_up,
-        shared_down: &shared_down,
+        router: (&router[..]).into(),
+        shared_gate: (&shared_gate[..]).into(),
+        shared_up: (&shared_up[..]).into(),
+        shared_down: (&shared_down[..]).into(),
         shared_gate_inp: &shared_gate_inp,
     };
     let experts = DenseExpertWeights {

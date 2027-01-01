@@ -9,7 +9,7 @@ Generation remains disabled; engine/model integration is still pending.
 | Item | Purpose |
 |---|---|
 | `Qwen4HcConfig` | `hidden_size`, `hc_count`, `hc_lowrank`, `rms_eps`; `hc_dim() = hc_count * hidden_size` |
-| `Qwen4HcWeights<'a>` | Borrowed FP32 weights: `hc_norm` `[hc_dim]` (zero-centred), `down` `[lowrank, hc_dim]`, `up` `[hc_dim, lowrank]`, optional `block_inject` `[hc_count, hc_dim]` |
+| `Qwen4HcWeights<'a>` | Weight views: borrowed F32 `hc_norm` `[hc_dim]` (zero-centred), dense FP32 or zero-copy quantized `down` `[lowrank, hc_dim]`, `up` `[hc_dim, lowrank]`, optional `block_inject` `[hc_count, hc_dim]` |
 | `Qwen4HcWorkspace` | Per-token scratch: `normed [hc_dim]`, `low [lowrank]`, `gate [hc_dim]`; reusable, no per-token allocation |
 | `qwen4_hc_prepare` | Grouped norm, down/up mixing, optional injection weights; writes `mixed_out [T, hidden]`, optional `injection_out [T, hc]` and optional `normed_debug [T, hc_dim]` |
 | `qwen4_hc_join` | Residual join `hyper_input + block_out * injection` across streams |
@@ -40,7 +40,7 @@ joined = hyper_input + (block_out[:, None, :] * inject[:, :, None]).flatten_stre
 
 `crates/kernels/tests/qwen4_hc_zero_alloc.rs` asserts **0 allocations** for prepare (with/without debug output), join and final mixer after warmup/workspace construction.
 
-Fixture dimensions: hidden 6, HC 4, lowrank 5, T=3; real Qwen4 dimensions hidden 2048, HC 4, lowrank 256, `hc_dim=8192`; workspace scratch bound `(8192 + 256 + 8192) * 4 = 66,560` bytes (test asserts this).
+Fixture dimensions: hidden 6, HC 4, lowrank 5, T=3; real Qwen4 dimensions hidden 2048, HC 4, lowrank 256, `hc_dim=8192`; FP32 workspace buffers `(8192 + 256 + 8192) * 4 = 66,560` bytes, plus `QuantScratch` for mixed-quant weights (`50,816` bytes at `max_cols=8192, batch=1` on AArch64), total scratch `117,376` bytes (test asserts this).
 
 ## Commands actually run
 
@@ -53,7 +53,7 @@ Outcome on 2026-12-31: library 31 tests passed; `gdn_block`, `gdn_block_zero_all
 
 ## Integration notes / remaining work
 
-- Weights are FP32 borrowed slices. Real Q4_K_M HC tensors are mixed Q8_0/BF16/F32 (per-layer converter overrides); Q11/I01 model binding must wrap/dequantize them without changing this block API or allocating per token.
+- Weights accept dense FP32 slices or zero-copy quantized `Qwen4LinearWeight` handles; real Q4_K_M HC tensors (merged Q8_0/BF16 fused down+inject plus F32 folded norms) are bound by `qwen4_split_weights` with fused-row splitting and norm un-folding, without per-token allocation (see [`QUANT_BINDING.md`](QUANT_BINDING.md)).
 - `block_inject` is optional and validated only when injection output is requested; final mixer must pass `None`.
 - Engine integration, PLE injection into hyper streams, hybrid state/rollback and budget accounting remain Q09–Q11/I01. Generation is disabled.
 - x86_64 default binary size was not remeasured locally.

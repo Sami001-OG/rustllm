@@ -12,6 +12,9 @@
 //! and never need to load or scan all routed experts just to route. This is a
 //! standalone block kernel; engine integration remains Q11/I01.
 
+use crate::qwen4_linear::Qwen4LinearWeight;
+use crate::{ComputeContext, KernelBackend, QuantScratch};
+
 /// Configuration for one Qwen4 MoE block. Real Qwen4-35B-A3B:
 /// hidden 2048, 256 routed experts, top-8, routed intermediate 512, shared
 /// intermediate 512, `norm_topk_prob = true`.
@@ -43,11 +46,12 @@ impl Qwen4MoeConfig {
 /// * `shared_up`: `[shared_intermediate, hidden_size]` (`ffn_up_shexp.weight`);
 /// * `shared_down`: `[hidden_size, shared_intermediate]` (`ffn_down_shexp.weight`);
 /// * `shared_gate_inp`: `[hidden_size]` (`ffn_gate_inp_shexp.weight`).
+#[derive(Clone, Copy)]
 pub struct Qwen4MoeWeights<'a> {
-    pub router: &'a [f32],
-    pub shared_gate: &'a [f32],
-    pub shared_up: &'a [f32],
-    pub shared_down: &'a [f32],
+    pub router: Qwen4LinearWeight<'a>,
+    pub shared_gate: Qwen4LinearWeight<'a>,
+    pub shared_up: Qwen4LinearWeight<'a>,
+    pub shared_down: Qwen4LinearWeight<'a>,
     pub shared_gate_inp: &'a [f32],
 }
 
@@ -66,6 +70,13 @@ pub trait Qwen4MoeExpertSource {
         up_scratch: &mut [f32],
         out: &mut [f32],
     ) -> bool;
+
+    /// Validate that this source matches `config` before model execution.
+    /// Dense sources check exact lengths; custom streaming sources override
+    /// this when they can validate their backing tensors.
+    fn validate(&self, _config: Qwen4MoeConfig) -> bool {
+        true
+    }
 }
 
 /// Direct FP32 expert weights for tests/small models (all expert weights live
@@ -88,6 +99,10 @@ impl<'a> DenseExpertWeights<'a> {
 }
 
 impl Qwen4MoeExpertSource for DenseExpertWeights<'_> {
+    fn validate(&self, config: Qwen4MoeConfig) -> bool {
+        DenseExpertWeights::validate(self, config)
+    }
+
     fn expert_ffn(
         &self,
         expert: usize,
@@ -224,6 +239,10 @@ impl<'a> StackedExpertWeights<'a> {
 }
 
 impl Qwen4MoeExpertSource for StackedExpertWeights<'_> {
+    fn validate(&self, config: Qwen4MoeConfig) -> bool {
+        StackedExpertWeights::validate(self, config)
+    }
+
     fn expert_ffn(
         &self,
         expert: usize,
@@ -252,6 +271,8 @@ pub struct Qwen4MoeWorkspace {
     expert_scratch: Vec<f32>,
     gate_scratch: Vec<f32>,
     up_scratch: Vec<f32>,
+    ctx: ComputeContext,
+    quant: QuantScratch,
 }
 
 impl Qwen4MoeWorkspace {
@@ -261,6 +282,9 @@ impl Qwen4MoeWorkspace {
         let e = config.num_experts;
         let h = config.hidden_size;
         let scratch = config.moe_intermediate.max(config.shared_intermediate);
+        let ctx = ComputeContext::new(KernelBackend::Auto, 1)
+            .expect("single-threaded MoE compute context");
+        let quant = QuantScratch::new(h.max(config.shared_intermediate), 1);
         Self {
             config,
             max_tokens,
@@ -275,6 +299,8 @@ impl Qwen4MoeWorkspace {
             expert_scratch: vec![0.0; h],
             gate_scratch: vec![0.0; scratch],
             up_scratch: vec![0.0; scratch],
+            ctx,
+            quant,
         }
     }
 
@@ -301,6 +327,7 @@ impl Qwen4MoeWorkspace {
             + h
             + 2 * scratch;
         elems * core::mem::size_of::<f32>()
+            + QuantScratch::bytes_for(h.max(config.shared_intermediate), 1)
     }
 
     pub fn scratch_bytes(&self) -> usize {
@@ -316,6 +343,7 @@ impl Qwen4MoeWorkspace {
             + self.gate_scratch.len()
             + self.up_scratch.len())
             * core::mem::size_of::<f32>()
+            + self.quant.bytes()
     }
 }
 
@@ -343,18 +371,21 @@ fn moe_sigmoid(x: f32) -> f32 {
     }
 }
 
-fn moe_linear(src: &[f32], weight: &[f32], rows_out: usize, cols: usize, dst: &mut [f32]) {
+fn moe_linear(
+    src: &[f32],
+    weight: &Qwen4LinearWeight<'_>,
+    rows_out: usize,
+    cols: usize,
+    dst: &mut [f32],
+    ctx: &ComputeContext,
+    scratch: &mut QuantScratch,
+) {
     assert_eq!(src.len(), cols, "MoE linear input length");
-    assert_eq!(weight.len(), rows_out * cols, "MoE linear weight length");
+    assert!(weight.is_shape(rows_out, cols), "MoE linear weight shape");
     assert_eq!(dst.len(), rows_out, "MoE linear output length");
-    for o in 0..rows_out {
-        let w = &weight[o * cols..(o + 1) * cols];
-        let mut acc = 0.0f32;
-        for i in 0..cols {
-            acc += w[i] * src[i];
-        }
-        dst[o] = acc;
-    }
+    weight
+        .matvec(ctx, src, dst, scratch)
+        .expect("MoE linear matvec failed");
 }
 
 /// Run one Qwen4 MoE block over `[T, hidden_size]` token activations.
@@ -384,10 +415,10 @@ pub fn qwen4_moe_forward<'a>(
     assert_eq!(hidden.len(), tokens * h, "hidden must be [T, hidden_size]");
     assert_eq!(out.len(), tokens * h, "out must be [T, hidden_size]");
     assert!(tokens <= workspace.max_tokens, "tokens exceed workspace capacity");
-    assert_eq!(weights.router.len(), e_n * h, "router weight length");
-    assert_eq!(weights.shared_gate.len(), sinter * h, "shared_gate length");
-    assert_eq!(weights.shared_up.len(), sinter * h, "shared_up length");
-    assert_eq!(weights.shared_down.len(), h * sinter, "shared_down length");
+    assert!(weights.router.is_shape(e_n, h), "router weight shape");
+    assert!(weights.shared_gate.is_shape(sinter, h), "shared_gate shape");
+    assert!(weights.shared_up.is_shape(sinter, h), "shared_up shape");
+    assert!(weights.shared_down.is_shape(h, sinter), "shared_down shape");
     assert_eq!(weights.shared_gate_inp.len(), h, "shared_gate_inp length");
 
     if tokens == 0 {
@@ -409,7 +440,15 @@ pub fn qwen4_moe_forward<'a>(
         // 1. Router logits and float32 softmax probabilities.
         {
             let logits = &mut workspace.logits[t * e_n..(t + 1) * e_n];
-            moe_linear(x, weights.router, e_n, h, logits);
+            moe_linear(
+                x,
+                &weights.router,
+                e_n,
+                h,
+                logits,
+                &workspace.ctx,
+                &mut workspace.quant,
+            );
         }
         let logits_snapshot_max = {
             let logits = &workspace.logits[t * e_n..(t + 1) * e_n];
@@ -472,15 +511,39 @@ pub fn qwen4_moe_forward<'a>(
         {
             let gate = &mut workspace.gate_scratch[..sinter];
             let up = &mut workspace.up_scratch[..sinter];
-            moe_linear(x, weights.shared_gate, sinter, h, gate);
-            moe_linear(x, weights.shared_up, sinter, h, up);
+            moe_linear(
+                x,
+                &weights.shared_gate,
+                sinter,
+                h,
+                gate,
+                &workspace.ctx,
+                &mut workspace.quant,
+            );
+            moe_linear(
+                x,
+                &weights.shared_up,
+                sinter,
+                h,
+                up,
+                &workspace.ctx,
+                &mut workspace.quant,
+            );
             for i in 0..sinter {
                 let g = gate[i];
                 let sig = moe_sigmoid(g);
                 gate[i] = g * sig * up[i];
             }
             let sout = &mut workspace.shared_output[t * h..(t + 1) * h];
-            moe_linear(gate, weights.shared_down, h, sinter, sout);
+            moe_linear(
+                gate,
+                &weights.shared_down,
+                h,
+                sinter,
+                sout,
+                &workspace.ctx,
+                &mut workspace.quant,
+            );
             let mut glogit = 0.0f32;
             for i in 0..h {
                 glogit += x[i] * weights.shared_gate_inp[i];

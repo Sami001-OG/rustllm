@@ -40,6 +40,15 @@ pub mod qwen4_moe;
 #[cfg(feature = "qwen4-qsa")]
 pub mod qwen4_qsa;
 
+#[cfg(any(
+    feature = "gdn",
+    feature = "qwen4-qsa",
+    feature = "qwen4-hc",
+    feature = "qwen4-ple",
+    feature = "qwen4-moe"
+))]
+pub mod qwen4_linear;
+
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(target_arch = "aarch64")]
@@ -577,6 +586,32 @@ impl QuantScratch {
             + extra
             + self.q8_k.len() * core::mem::size_of::<BlockQ8_K>()
             + self.dequant_row.len() * core::mem::size_of::<f32>()
+    }
+
+    /// Exact heap bytes that [`QuantScratch::try_new`] allocates for this
+    /// `(max_cols, max_batch)` pair, without constructing the scratch.
+    pub fn bytes_for(max_cols: usize, max_batch: usize) -> usize {
+        let nb0 = max_cols.div_ceil(QK8_0).max(1);
+        let nbk = max_cols.div_ceil(QK_K).max(1);
+        let mb = max_batch.max(1);
+        #[allow(unused_mut)]
+        let mut bytes = nb0 * mb * core::mem::size_of::<BlockQ8_0>()
+            + nbk * mb * core::mem::size_of::<BlockQ8_K>()
+            + max_cols.max(1) * core::mem::size_of::<f32>();
+        #[cfg(target_arch = "x86_64")]
+        {
+            if raw_k_vnni_available() {
+                bytes += nbk * (mb / 16) * core::mem::size_of::<x86_tiles::Tile>();
+            } else if x86::avx2_fma_available() {
+                bytes += nbk * (mb / 8) * core::mem::size_of::<x86_tiles::Tile8>();
+            }
+            if x86_amx::available() {
+                let elems =
+                    2 * amx_stage_bytes(max_cols, mb) / core::mem::size_of::<x86_amx::AmxBytes>();
+                bytes += elems * core::mem::size_of::<x86_amx::AmxBytes>();
+            }
+        }
+        bytes
     }
 }
 

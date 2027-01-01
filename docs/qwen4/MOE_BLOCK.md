@@ -20,7 +20,7 @@ No alias to Qwen2-MoE/Qwen3-MoE is introduced. Existing `ModelConfig::from_gguf`
 | Item | Purpose |
 |---|---|
 | `Qwen4MoeConfig` | hidden 2048, 256 routed experts, top-8, routed/shared intermediate 512, `norm_topk_prob=true` for real Qwen4; validated generally |
-| `Qwen4MoeWeights<'a>` | FP32 router `[E,H]`, shared gate/up/down and shared gate input `[H]` |
+| `Qwen4MoeWeights<'a>` | Dense FP32 or zero-copy quantized router `[E,H]`, shared gate/up/down; borrowed F32 shared gate input `[H]` |
 | `Qwen4MoeExpertSource` | Trait `expert_ffn(expert, x, gate_scratch, up_scratch, out) -> bool`; called **only for selected expert ids**, allowing streaming/caching and preventing all-expert loading for routing |
 | `DenseExpertWeights<'a>` | FP32 direct source: gate/up `[E, inter, H]`, down `[E, H, inter]` in GGUF/HF output-major layout; only the requested expert slice is touched |
 | `Qwen4MoeWorkspace` | Preallocated scratch for `max_tokens`: logits, probs, selected IDs, weights, expert/shared outputs, token scratch; no per-token allocation |
@@ -62,7 +62,7 @@ Observed: `qwen4_moe_block` 1 passed, `qwen4_moe_zero_alloc` 1 passed, `qwen4_mo
 
 ## Limitations / remaining work
 
-- Kernel weights are FP32 borrowed slices. Real Q4_K_M routed experts are Q4_K (120 tensors), shared experts Q8_0, router/shared gate F32; Q11/I01 binding must expose them through `Qwen4MoeExpertSource`/dequant wrappers without loading all experts or allocating per token. Quantized tolerance is separate.
+- Kernel weights accept dense FP32 or zero-copy quantized linear handles; F32 `shared_gate_inp` stays borrowed. Real Q4_K_M routed experts (Q4_K, 120 tensors) are bound through `Qwen4QuantExperts`, a streaming `Qwen4MoeExpertSource` that slices only selected experts and reuses preallocated `QuantScratch`; shared experts are Q8_0 and router/shared gate F32 (see [`QUANT_BINDING.md`](QUANT_BINDING.md)). Quantized tolerance is separate.
 - Existing engine `forward_moe_into_proj` already matches Qwen4 shared gate and router semantics structurally, but it is driven by `ModelConfig`/`GgufFile` and is not yet connected to `Qwen4Config`/`SplitGguf`; Q11/I01 must add hybrid Qwen4 model execution and memory planning.
 - Cache test uses raw FP32 expert bytes (576 B/expert fixture); real cache slot sizing for Q4_K experts (`gate+up+down` byte sizes) remains Q11/I05 tuning.
 - Generation remains disabled. Default CLI binaries do not enable `qwen4-moe`/`qwen4`; default size unchanged (761,240 B local AArch64, x86_64 not remeasured locally).

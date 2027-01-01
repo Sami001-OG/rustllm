@@ -104,6 +104,9 @@ impl Fixture {
             max_seq: 13,
         };
         let w = &root["weights"];
+        let qk = flatten(&w["indexer.index_qk_proj.weight"]);
+        let q_rows = config.indexer_heads * config.indexer_head_dim;
+        let split = q_rows * config.hidden_size;
         let weights_owned = vec![
             flatten(&w["q_proj.weight"]),
             flatten(&w["k_proj.weight"]),
@@ -111,7 +114,8 @@ impl Fixture {
             flatten(&w["o_proj.weight"]),
             flatten(&w["q_norm.weight"]),
             flatten(&w["k_norm.weight"]),
-            flatten(&w["indexer.index_qk_proj.weight"]),
+            qk[..split].to_vec(),
+            qk[split..].to_vec(),
             flatten(&w["indexer.q_layernorm.weight"]),
             flatten(&w["indexer.k_layernorm.weight"]),
         ];
@@ -120,15 +124,16 @@ impl Fixture {
 
     fn weights(&self) -> QsaBlockWeights<'_> {
         QsaBlockWeights {
-            q_proj: &self.weights_owned[0],
-            k_proj: &self.weights_owned[1],
-            v_proj: &self.weights_owned[2],
-            o_proj: &self.weights_owned[3],
+            q_proj: (&self.weights_owned[0][..]).into(),
+            k_proj: (&self.weights_owned[1][..]).into(),
+            v_proj: (&self.weights_owned[2][..]).into(),
+            o_proj: (&self.weights_owned[3][..]).into(),
             q_norm: &self.weights_owned[4],
             k_norm: &self.weights_owned[5],
-            indexer_qk_proj: &self.weights_owned[6],
-            indexer_q_norm: &self.weights_owned[7],
-            indexer_k_norm: &self.weights_owned[8],
+            indexer_q_proj: (&self.weights_owned[6][..]).into(),
+            indexer_k_proj: (&self.weights_owned[7][..]).into(),
+            indexer_q_norm: &self.weights_owned[8],
+            indexer_k_norm: &self.weights_owned[9],
         }
     }
 

@@ -23,7 +23,7 @@ Generation remains disabled; engine/model integration is still pending.
 | `PleConfig` | hidden, HC, PLE dim, conv kernel, n-gram size, heads/ngram, EOS, RMS eps, multipliers, head offsets/vocab sizes |
 | `PleState` | Previous `ngram_size-1` token context (EOS-initialized) + raw short-conv history `[(K-1)*dilation, hc_dim]`; `reset()` refills EOS/zeros in place |
 | `PleWorkspace` | Preallocated scratch for `max_tokens`; no per-token allocations; `scratch_bytes()` |
-| `PleBlockWeights<'a>` | FP32 borrowed weights: `key_proj [hc_dim, ple_dim]`, `value_proj [hidden, ple_dim]`, zero-centred `norm_key/query/conv [hc_dim]`, `conv1d [hc_dim, kernel]` |
+| `PleBlockWeights<'a>` | Weight views: dense FP32 or quantized `key_proj [hc_dim, ple_dim]` / `value_proj [hidden, ple_dim]`, zero-centred F32 `norm_key/query/conv [hc_dim]`, `conv1d [hc_dim, kernel]` as FP32 or BF16 vector |
 | `PleBlockStages<'a>` | `ngram_ids [T, heads]`, `output [T, hc_dim]` plus last-token embeddings/key/key_normed/value/query_normed/gate/gated_value/gated_value_normed/conv_output |
 | `ple_shifted_tokens` | Pure per-token history/shift helper with exact start/EOS reset semantics |
 | `ple_row_ids` | Pure XOR/hash/partition mapping to row IDs (u128 arithmetic; exact remainder + offset) |
@@ -78,7 +78,7 @@ Outcomes: kernels library 31 tests passed; `ple_block` 1 and `ple_block_zero_all
 
 ## Limitations / remaining work
 
-- PLE block consumes FP32 weights (`key_proj` Q8_0, `value_proj` Q8_0, `ple_conv1d` BF16, norms F32 in real Q4_K_M); Q11/I01 binding must wrap/dequantize these without per-token allocation. Table row dequantization reuses IQ4_NL exactly; F32 is accepted for synthetic fixtures only.
+- PLE block accepts dense FP32 or zero-copy quantized linear weights and a BF16 `conv1d` vector; real Q4_K_M PLE tensors (`ple_key`/`ple_value` Q8_0, `ple_conv1d` BF16, F32 folded norms) are bound by `qwen4_split_weights` without per-token allocation (see [`QUANT_BINDING.md`](QUANT_BINDING.md)). Table row dequantization reuses IQ4_NL exactly; F32 is accepted for synthetic fixtures only.
 - Single sequence, no padding/packed batch; token history is `u32` tokens and EOS reset semantics match pinned text-only path.
 - `PleWorkspace` stores `[max_tokens, ngram_heads]` row IDs for stage/debug access; production integration may shrink or remove that buffer. No table-sized allocation exists in either path.
 - Engine integration (PLE residual add into hyper streams, scheduling, state rollback, memory budget) remains Q10–Q11/I01. Generation is disabled.

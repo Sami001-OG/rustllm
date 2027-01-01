@@ -49,5 +49,5 @@ The script tests cover manifest validation, disk/RAM blockers, mocked feasibilit
 ## Remaining work / blockers
 
 - I02 hosted execution: **BLOCKED: infrastructure** (free host with sufficient disk/RAM/time for artifact + pinned reference not verified; local disk/RAM insufficient).
-- I03 first real generation remains blocked on I02 plus real Q4_K_M tensor binding for the Qwen4 kernels (I01 tiny model uses FP32 views). I04/I05 follow I03.
+- I03 first real generation remains blocked on I02 (no verified authorized free host with enough disk/RAM/time). The local Q4_K_M mixed-quant tensor-binding prerequisite is now implemented and synthetically tested ([`QUANT_BINDING.md`](QUANT_BINDING.md)); real-checkpoint loading/tokenizer/hosted verification remain unexecuted. I04/I05 follow I03.
 - M04/M05 hosted fixed-cap/512 MiB measurements remain blocked by authorized hosted cgroup access; R01–R03 and D01+ remain queued.

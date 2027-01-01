@@ -99,9 +99,13 @@ impl OwnedWeights {
     fn view(&self, with_inject: bool) -> Qwen4HcWeights<'_> {
         Qwen4HcWeights {
             hc_norm: &self.hc_norm,
-            down: &self.down,
-            up: &self.up,
-            block_inject: if with_inject { Some(&self.inject) } else { None },
+            down: (&self.down[..]).into(),
+            up: (&self.up[..]).into(),
+            block_inject: if with_inject {
+                Some((&self.inject[..]).into())
+            } else {
+                None
+            },
         }
     }
 }
@@ -131,7 +135,11 @@ fn qwen4_hyper_connections_match_two_block_fixture_and_final_mixer() {
     };
     assert_eq!(real.hc_dim(), 8192);
     let real_ws = Qwen4HcWorkspace::new(real);
-    assert_eq!(real_ws.scratch_bytes(), (8192 + 256 + 8192) * 4);
+    assert_eq!(
+        real_ws.scratch_bytes(),
+        (8192 + 256 + 8192) * 4
+            + rustllm_kernels::QuantScratch::bytes_for(8192, 1)
+    );
 
     let atol = fx["tolerance"]["fp32_max_abs"].as_f64().unwrap() as f32;
     let cos_min = fx["tolerance"]["fp32_cosine_min"].as_f64().unwrap();

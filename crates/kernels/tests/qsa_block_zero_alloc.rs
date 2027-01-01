@@ -66,16 +66,20 @@ fn qsa_block_prefill_decode_and_reset_do_not_allocate() {
     let q_norm = fill(d, 0.5);
     let k_norm = fill(d, 0.6);
     let indexer_qk_proj = fill((cfg.indexer_heads + 1) * idxd * h, 0.7);
+    let q_rows = cfg.indexer_heads * idxd * h;
+    let indexer_q_proj = indexer_qk_proj[..q_rows].to_vec();
+    let indexer_k_proj = indexer_qk_proj[q_rows..].to_vec();
     let indexer_q_norm = fill(idxd, 0.8);
     let indexer_k_norm = fill(idxd, 0.9);
     let weights = QsaBlockWeights {
-        q_proj: &q_proj,
-        k_proj: &k_proj,
-        v_proj: &v_proj,
-        o_proj: &o_proj,
+        q_proj: (&q_proj[..]).into(),
+        k_proj: (&k_proj[..]).into(),
+        v_proj: (&v_proj[..]).into(),
+        o_proj: (&o_proj[..]).into(),
         q_norm: &q_norm,
         k_norm: &k_norm,
-        indexer_qk_proj: &indexer_qk_proj,
+        indexer_q_proj: (&indexer_q_proj[..]).into(),
+        indexer_k_proj: (&indexer_k_proj[..]).into(),
         indexer_q_norm: &indexer_q_norm,
         indexer_k_norm: &indexer_k_norm,
     };

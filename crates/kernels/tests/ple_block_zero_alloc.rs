@@ -94,12 +94,12 @@ fn ple_prefill_decode_and_reset_do_not_allocate() {
     let norm_conv = fill(hc_dim, 0.5);
     let conv1d = fill(hc_dim * cfg.conv_kernel, 0.6);
     let weights = PleBlockWeights {
-        key_proj: &key_proj,
-        value_proj: &value_proj,
+        key_proj: (&key_proj[..]).into(),
+        value_proj: (&value_proj[..]).into(),
         norm_key: &norm_key,
         norm_query: &norm_query,
         norm_conv: &norm_conv,
-        conv1d: &conv1d,
+        conv1d: (&conv1d[..]).into(),
     };
     let tokens = vec![4u32, 5, 1, 7, 8];
     let hidden = fill(tokens.len() * hc_dim, 0.7);

@@ -27,6 +27,9 @@
 //! This block is not wired into the engine/model loader yet; generation stays
 //! disabled until integration.
 
+use crate::qwen4_linear::{Qwen4LinearWeight, Qwen4VectorWeight};
+use crate::{ComputeContext, KernelBackend, QuantScratch};
+
 /// Row source abstraction for the PLE n-gram table. A storage-backed
 /// implementation resolves the table shard once and reads/dequantizes only
 /// the requested row into `dst` (length `head_dim`).
@@ -245,6 +248,8 @@ pub struct PleWorkspace {
     gated_value: Vec<f32>,
     gated_normed: Vec<f32>,
     conv_out: Vec<f32>,
+    ctx: ComputeContext,
+    quant: QuantScratch,
 }
 
 impl PleWorkspace {
@@ -260,6 +265,9 @@ impl PleWorkspace {
         let hc_dim = shape.hc_dim();
         let h = shape.hidden_size;
         let heads = shape.ngram_heads();
+        let ctx = ComputeContext::new(KernelBackend::Auto, 1)
+            .expect("single-threaded PLE compute context");
+        let quant = QuantScratch::new(shape.ple_embed_dim, 1);
         Self {
             shifted: vec![0; shape.ngram_size],
             ngram_ids: vec![0; heads],
@@ -275,6 +283,8 @@ impl PleWorkspace {
             conv_out: vec![0.0; hc_dim],
             max_tokens,
             geometry: shape,
+            ctx,
+            quant,
         }
     }
 
@@ -310,6 +320,7 @@ impl PleWorkspace {
                 + hc_dim
                 + hc_dim)
                 * core::mem::size_of::<f32>()
+            + QuantScratch::bytes_for(shape.ple_embed_dim, 1)
     }
 
     pub fn scratch_bytes(&self) -> usize {
@@ -325,6 +336,7 @@ impl PleWorkspace {
                 + self.gated_normed.len()
                 + self.conv_out.len())
                 * core::mem::size_of::<f32>()
+            + self.quant.bytes()
     }
 }
 
@@ -332,13 +344,14 @@ impl PleWorkspace {
 /// `key_proj [hc_dim, ple_embed_dim]`, `value_proj [hidden, ple_embed_dim]`,
 /// zero-centred grouped RMSNorm weights `norm_key/norm_query/norm_conv [hc_dim]`,
 /// and depthwise `conv1d` flattened `[hc_dim, conv_kernel]`.
+#[derive(Clone, Copy)]
 pub struct PleBlockWeights<'a> {
-    pub key_proj: &'a [f32],
-    pub value_proj: &'a [f32],
+    pub key_proj: Qwen4LinearWeight<'a>,
+    pub value_proj: Qwen4LinearWeight<'a>,
     pub norm_key: &'a [f32],
     pub norm_query: &'a [f32],
     pub norm_conv: &'a [f32],
-    pub conv1d: &'a [f32],
+    pub conv1d: Qwen4VectorWeight<'a>,
 }
 
 /// Borrowed stage outputs of a PLE forward call. `ngram_ids` is
@@ -376,18 +389,21 @@ fn ple_silu(x: f32) -> f32 {
     x * ple_sigmoid(x)
 }
 
-fn ple_linear_row(src: &[f32], weight: &[f32], rows_out: usize, cols: usize, dst: &mut [f32]) {
+fn ple_linear_row(
+    src: &[f32],
+    weight: &Qwen4LinearWeight<'_>,
+    rows_out: usize,
+    cols: usize,
+    dst: &mut [f32],
+    ctx: &ComputeContext,
+    scratch: &mut QuantScratch,
+) {
     assert_eq!(src.len(), cols, "PLE linear input length");
-    assert_eq!(weight.len(), rows_out * cols, "PLE linear weight length");
+    assert!(weight.is_shape(rows_out, cols), "PLE linear weight shape");
     assert_eq!(dst.len(), rows_out, "PLE linear output length");
-    for o in 0..rows_out {
-        let w = &weight[o * cols..(o + 1) * cols];
-        let mut acc = 0.0f32;
-        for i in 0..cols {
-            acc += w[i] * src[i];
-        }
-        dst[o] = acc;
-    }
+    weight
+        .matvec(ctx, src, dst, scratch)
+        .expect("PLE linear matvec failed");
 }
 
 /// Grouped zero-centred RMSNorm (effective scale `1 + weight`) matching
@@ -482,7 +498,7 @@ pub fn ple_row_ids(config: &PleConfig, shifted: &[u32], ids_out: &mut [u64]) {
 fn ple_short_conv_step(
     state: &mut [f32],
     config: &PleConfig,
-    conv_weight: &[f32],
+    conv_weight: &Qwen4VectorWeight<'_>,
     normed: &[f32],
     out: &mut [f32],
 ) {
@@ -496,7 +512,7 @@ fn ple_short_conv_step(
     assert_eq!(out.len(), hc_dim);
     // Window = [state rows..., normed]; channel c output uses window[j*dilation][c].
     for c in 0..hc_dim {
-        let w = &conv_weight[c * k..(c + 1) * k];
+        let w_off = c * k;
         let mut acc = 0.0f32;
         for j in 0..k {
             let row = j * dilation;
@@ -505,7 +521,7 @@ fn ple_short_conv_step(
             } else {
                 normed[c]
             };
-            acc += w[j] * val;
+            acc += conv_weight.get(w_off + j) * val;
         }
         out[c] = ple_silu(acc);
     }
@@ -555,8 +571,8 @@ pub fn qwen4_ple_forward<'a>(
     assert_eq!(out.len(), t_count * hc_dim, "out must be [T, hc_dim]");
     assert!(t_count <= workspace.max_tokens, "tokens exceed workspace capacity");
     assert_eq!(table.head_dim(), head_dim, "PLE table head dim mismatch");
-    assert_eq!(weights.key_proj.len(), hc_dim * ple_dim, "key_proj length");
-    assert_eq!(weights.value_proj.len(), h * ple_dim, "value_proj length");
+    assert!(weights.key_proj.is_shape(hc_dim, ple_dim), "key_proj shape");
+    assert!(weights.value_proj.is_shape(h, ple_dim), "value_proj shape");
     assert_eq!(weights.norm_key.len(), hc_dim, "norm_key length");
     assert_eq!(weights.norm_query.len(), hc_dim, "norm_query length");
     assert_eq!(weights.norm_conv.len(), hc_dim, "norm_conv length");
@@ -601,10 +617,12 @@ pub fn qwen4_ple_forward<'a>(
         // 3. Projections, grouped norms, gating.
         ple_linear_row(
             &workspace.embeddings,
-            weights.key_proj,
+            &weights.key_proj,
             hc_dim,
             ple_dim,
             &mut workspace.key,
+            &workspace.ctx,
+            &mut workspace.quant,
         );
         ple_rms_norm_grouped(
             &workspace.key,
@@ -615,10 +633,12 @@ pub fn qwen4_ple_forward<'a>(
         );
         ple_linear_row(
             &workspace.embeddings,
-            weights.value_proj,
+            &weights.value_proj,
             h,
             ple_dim,
             &mut workspace.value,
+            &workspace.ctx,
+            &mut workspace.quant,
         );
         let x = &hidden[local_t * hc_dim..(local_t + 1) * hc_dim];
         ple_rms_norm_grouped(
@@ -662,7 +682,7 @@ pub fn qwen4_ple_forward<'a>(
         ple_short_conv_step(
             &mut state.short_conv_state,
             config,
-            weights.conv1d,
+            &weights.conv1d,
             &workspace.gated_normed,
             &mut workspace.conv_out,
         );

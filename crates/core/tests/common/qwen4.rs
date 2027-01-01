@@ -209,7 +209,8 @@ pub struct TinyModel {
     qsa_o_proj: Vec<f32>,
     qsa_q_norm: Vec<f32>,
     qsa_k_norm: Vec<f32>,
-    qsa_indexer_qk_proj: Vec<f32>,
+    qsa_indexer_q_proj: Vec<f32>,
+    qsa_indexer_k_proj: Vec<f32>,
     qsa_indexer_q_norm: Vec<f32>,
     qsa_indexer_k_norm: Vec<f32>,
     ple_key_proj: Vec<f32>,
@@ -232,7 +233,8 @@ impl TinyModel {
         let q_proj_rows = 2 * cfg.head_count * cfg.head_dim;
         let kv_rows = cfg.head_count_kv * cfg.head_dim;
         let q_rows = cfg.head_count * cfg.head_dim;
-        let idx_rows = (cfg.indexer_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
+        let idx_q_rows = cfg.indexer_heads * cfg.indexer_head_dim;
+        let idx_k_rows = cfg.indexer_kv_heads * cfg.indexer_head_dim;
         let ple_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
         let table_rows = cfg.ple_vocab_sizes.iter().sum::<u64>() as usize;
         let table_elems = table_rows * cfg.ple_head_dim;
@@ -273,7 +275,8 @@ impl TinyModel {
             qsa_o_proj: fill(h * q_rows, 1.31),
             qsa_q_norm: fill(cfg.head_dim, 1.41),
             qsa_k_norm: fill(cfg.head_dim, 1.51),
-            qsa_indexer_qk_proj: fill(idx_rows * h, 1.61),
+            qsa_indexer_q_proj: fill(idx_q_rows * h, 1.61),
+            qsa_indexer_k_proj: fill(idx_k_rows * h, 1.615),
             qsa_indexer_q_norm: fill(cfg.indexer_head_dim, 1.71),
             qsa_indexer_k_norm: fill(cfg.indexer_head_dim, 1.81),
             ple_key_proj: fill(hc_dim * cfg.ple_embed_dim, 1.91),
@@ -315,34 +318,35 @@ impl TinyModel {
             }
         }
         let gdn_weights = GdnBlockWeights {
-            in_proj_qkv: &self.gdn_in_proj_qkv,
-            in_proj_z: &self.gdn_in_proj_z,
-            in_proj_b: &self.gdn_in_proj_b,
-            in_proj_a: &self.gdn_in_proj_a,
+            in_proj_qkv: (&self.gdn_in_proj_qkv[..]).into(),
+            in_proj_z: (&self.gdn_in_proj_z[..]).into(),
+            in_proj_b: (&self.gdn_in_proj_b[..]).into(),
+            in_proj_a: (&self.gdn_in_proj_a[..]).into(),
             conv1d: &self.gdn_conv1d,
             dt_bias: &self.gdn_dt_bias,
             a_log: &self.gdn_a_log,
             norm_weight: &self.gdn_norm_weight,
-            out_proj: &self.gdn_out_proj,
+            out_proj: (&self.gdn_out_proj[..]).into(),
         };
         let qsa_weights = QsaBlockWeights {
-            q_proj: &self.qsa_q_proj,
-            k_proj: &self.qsa_k_proj,
-            v_proj: &self.qsa_v_proj,
-            o_proj: &self.qsa_o_proj,
+            q_proj: (&self.qsa_q_proj[..]).into(),
+            k_proj: (&self.qsa_k_proj[..]).into(),
+            v_proj: (&self.qsa_v_proj[..]).into(),
+            o_proj: (&self.qsa_o_proj[..]).into(),
             q_norm: &self.qsa_q_norm,
             k_norm: &self.qsa_k_norm,
-            indexer_qk_proj: &self.qsa_indexer_qk_proj,
+            indexer_q_proj: (&self.qsa_indexer_q_proj[..]).into(),
+            indexer_k_proj: (&self.qsa_indexer_k_proj[..]).into(),
             indexer_q_norm: &self.qsa_indexer_q_norm,
             indexer_k_norm: &self.qsa_indexer_k_norm,
         };
         let ple_weights = PleBlockWeights {
-            key_proj: &self.ple_key_proj,
-            value_proj: &self.ple_value_proj,
+            key_proj: (&self.ple_key_proj[..]).into(),
+            value_proj: (&self.ple_value_proj[..]).into(),
             norm_key: &self.ple_norm_key,
             norm_query: &self.ple_norm_query,
             norm_conv: &self.ple_norm_conv,
-            conv1d: &self.ple_conv1d,
+            conv1d: (&self.ple_conv1d[..]).into(),
         };
         let Qwen4RuntimeState { sequence, scratch } = runtime;
         let _ = gdn_block_forward(

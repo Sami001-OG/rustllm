@@ -21,17 +21,20 @@ use rustllm_kernels::gdn::{gdn_block_forward, GdnBlockWeights};
 use rustllm_kernels::qwen4_hc::{
     qwen4_hc_final_mix, qwen4_hc_join_in_place, qwen4_hc_prepare, Qwen4HcWeights,
 };
-use rustllm_kernels::qwen4_moe::{
-    qwen4_moe_forward, Qwen4MoeWeights, StackedExpertWeights,
-};
+use rustllm_kernels::qwen4_linear::Qwen4LinearWeight;
+use rustllm_kernels::qwen4_moe::{qwen4_moe_forward, Qwen4MoeExpertSource, Qwen4MoeWeights};
 use rustllm_kernels::qwen4_ple::{qwen4_ple_forward, PleBlockWeights, PleConfig, PleRowSource};
 use rustllm_kernels::qwen4_qsa::{qsa_block_forward, QsaBlockWeights};
+use rustllm_kernels::{ComputeContext, KernelBackend, QuantScratch};
+use std::cell::RefCell;
 
 /// Optional per-layer observer invoked as `(layer_idx, start_position,
 /// hyper_streams_chunk)` after each decoder layer.
 pub type Qwen4LayerObserver<'o> = dyn FnMut(usize, usize, &[f32]) + 'o;
 
-/// Attention weights for one Qwen4 decoder layer (FP32 kernel views).
+/// Attention weights for one Qwen4 decoder layer (dense FP32 or zero-copy
+/// quantized kernel views).
+#[derive(Clone, Copy)]
 pub enum Qwen4AttentionWeights<'a> {
     Linear(GdnBlockWeights<'a>),
     Full(QsaBlockWeights<'a>),
@@ -40,12 +43,13 @@ pub enum Qwen4AttentionWeights<'a> {
 /// Complete per-layer weights for one Qwen4 decoder layer. Hyper-connection
 /// weights for both mixers include `block_inject`; PLE weights are present iff
 /// the layer is listed in `Qwen4Config::ple_layers`.
+#[derive(Clone, Copy)]
 pub struct Qwen4LayerWeights<'a> {
     pub attention: Qwen4AttentionWeights<'a>,
     pub attn_hc: Qwen4HcWeights<'a>,
     pub mlp_hc: Qwen4HcWeights<'a>,
     pub moe: Qwen4MoeWeights<'a>,
-    pub experts: StackedExpertWeights<'a>,
+    pub experts: &'a dyn Qwen4MoeExpertSource,
     pub ple: Option<PleBlockWeights<'a>>,
 }
 
@@ -53,10 +57,10 @@ pub struct Qwen4LayerWeights<'a> {
 /// (`token_embd`/`output` are `[vocab, hidden]`). `final_hc` is the
 /// `hyper_connection_mixer` weight set with `block_inject = None`.
 pub struct Qwen4Weights<'a> {
-    pub token_embd: &'a [f32],
-    pub output: &'a [f32],
+    pub token_embd: Qwen4LinearWeight<'a>,
+    pub output: Qwen4LinearWeight<'a>,
     pub final_hc: Qwen4HcWeights<'a>,
-    pub layers: &'a [Qwen4LayerWeights<'a>],
+    pub layers: Vec<Qwen4LayerWeights<'a>>,
 }
 
 /// Validated tiny Qwen4 model bound to its config, weights and PLE table.
@@ -65,6 +69,8 @@ pub struct Qwen4Model<'a> {
     ple_cfg: PleConfig,
     weights: Qwen4Weights<'a>,
     table: &'a dyn PleRowSource,
+    output_ctx: ComputeContext,
+    output_quant: RefCell<QuantScratch>,
 }
 
 fn expect_len(name: &str, slice: &[f32], expected: usize) -> Result<(), CoreError> {
@@ -72,6 +78,20 @@ fn expect_len(name: &str, slice: &[f32], expected: usize) -> Result<(), CoreErro
         return Err(CoreError::Config(format!(
             "qwen4 model weight `{name}` length {} != expected {expected}",
             slice.len()
+        )));
+    }
+    Ok(())
+}
+
+fn expect_linear_shape(
+    name: &str,
+    weight: &Qwen4LinearWeight<'_>,
+    rows: usize,
+    cols: usize,
+) -> Result<(), CoreError> {
+    if !weight.is_shape(rows, cols) {
+        return Err(CoreError::Config(format!(
+            "qwen4 model weight `{name}` shape does not match expected [{rows}, {cols}]"
         )));
     }
     Ok(())
@@ -87,10 +107,12 @@ fn validate_hc_weights(
     let hc = cfg.hc_count;
     let lr = cfg.hc_lowrank;
     expect_len(&format!("{name}.hc_norm"), w.hc_norm, hc_dim)?;
-    expect_len(&format!("{name}.down"), w.down, lr * hc_dim)?;
-    expect_len(&format!("{name}.up"), w.up, hc_dim * lr)?;
+    expect_linear_shape(&format!("{name}.down"), &w.down, lr, hc_dim)?;
+    expect_linear_shape(&format!("{name}.up"), &w.up, hc_dim, lr)?;
     match (require_inject, w.block_inject) {
-        (true, Some(inject)) => expect_len(&format!("{name}.block_inject"), inject, hc * hc_dim)?,
+        (true, Some(inject)) => {
+            expect_linear_shape(&format!("{name}.block_inject"), &inject, hc, hc_dim)?
+        }
         (true, None) => {
             return Err(CoreError::Config(format!(
                 "qwen4 model `{name}` requires block_inject weights"
@@ -119,8 +141,8 @@ impl<'a> Qwen4Model<'a> {
         let h = cfg.n_embd;
         let hc_dim = cfg.hc_dim;
         let vocab = cfg.n_vocab;
-        expect_len("token_embd.weight", weights.token_embd, vocab * h)?;
-        expect_len("output.weight", weights.output, vocab * h)?;
+        expect_linear_shape("token_embd.weight", &weights.token_embd, vocab, h)?;
+        expect_linear_shape("output.weight", &weights.output, vocab, h)?;
         validate_hc_weights("hyper_connection_mixer", &weights.final_hc, cfg, false)?;
         if weights.layers.len() != cfg.n_layers {
             return Err(CoreError::Config(format!(
@@ -170,27 +192,34 @@ impl<'a> Qwen4Model<'a> {
             let is_linear = cfg.recurrent_layers[layer_idx];
             match (&lw.attention, is_linear) {
                 (Qwen4AttentionWeights::Linear(w), true) => {
-                    expect_len(&format!("layers[{layer_idx}].in_proj_qkv"), w.in_proj_qkv, cfg.conv_dim * h)?;
-                    expect_len(&format!("layers[{layer_idx}].in_proj_z"), w.in_proj_z, cfg.value_dim * h)?;
-                    expect_len(&format!("layers[{layer_idx}].in_proj_b"), w.in_proj_b, cfg.linear_value_heads * h)?;
-                    expect_len(&format!("layers[{layer_idx}].in_proj_a"), w.in_proj_a, cfg.linear_value_heads * h)?;
+                    expect_linear_shape(&format!("layers[{layer_idx}].in_proj_qkv"), &w.in_proj_qkv, cfg.conv_dim, h)?;
+                    expect_linear_shape(&format!("layers[{layer_idx}].in_proj_z"), &w.in_proj_z, cfg.value_dim, h)?;
+                    expect_linear_shape(&format!("layers[{layer_idx}].in_proj_b"), &w.in_proj_b, cfg.linear_value_heads, h)?;
+                    expect_linear_shape(&format!("layers[{layer_idx}].in_proj_a"), &w.in_proj_a, cfg.linear_value_heads, h)?;
                     expect_len(&format!("layers[{layer_idx}].conv1d"), w.conv1d, cfg.conv_dim * cfg.linear_conv_kernel)?;
                     expect_len(&format!("layers[{layer_idx}].dt_bias"), w.dt_bias, cfg.linear_value_heads)?;
                     expect_len(&format!("layers[{layer_idx}].a_log"), w.a_log, cfg.linear_value_heads)?;
                     expect_len(&format!("layers[{layer_idx}].norm_weight"), w.norm_weight, cfg.linear_value_head_dim)?;
-                    expect_len(&format!("layers[{layer_idx}].out_proj"), w.out_proj, h * cfg.value_dim)?;
+                    expect_linear_shape(&format!("layers[{layer_idx}].out_proj"), &w.out_proj, h, cfg.value_dim)?;
                 }
                 (Qwen4AttentionWeights::Full(w), false) => {
-                    expect_len(&format!("layers[{layer_idx}].q_proj"), w.q_proj, 2 * cfg.q_dim * h)?;
-                    expect_len(&format!("layers[{layer_idx}].k_proj"), w.k_proj, cfg.kv_dim * h)?;
-                    expect_len(&format!("layers[{layer_idx}].v_proj"), w.v_proj, cfg.kv_dim * h)?;
-                    expect_len(&format!("layers[{layer_idx}].o_proj"), w.o_proj, h * cfg.q_dim)?;
+                    expect_linear_shape(&format!("layers[{layer_idx}].q_proj"), &w.q_proj, 2 * cfg.q_dim, h)?;
+                    expect_linear_shape(&format!("layers[{layer_idx}].k_proj"), &w.k_proj, cfg.kv_dim, h)?;
+                    expect_linear_shape(&format!("layers[{layer_idx}].v_proj"), &w.v_proj, cfg.kv_dim, h)?;
+                    expect_linear_shape(&format!("layers[{layer_idx}].o_proj"), &w.o_proj, h, cfg.q_dim)?;
                     expect_len(&format!("layers[{layer_idx}].q_norm"), w.q_norm, cfg.head_dim)?;
                     expect_len(&format!("layers[{layer_idx}].k_norm"), w.k_norm, cfg.head_dim)?;
-                    expect_len(
-                        &format!("layers[{layer_idx}].indexer_qk_proj"),
-                        w.indexer_qk_proj,
-                        (cfg.indexer_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim * h,
+                    expect_linear_shape(
+                        &format!("layers[{layer_idx}].indexer_q_proj"),
+                        &w.indexer_q_proj,
+                        cfg.indexer_heads * cfg.indexer_head_dim,
+                        h,
+                    )?;
+                    expect_linear_shape(
+                        &format!("layers[{layer_idx}].indexer_k_proj"),
+                        &w.indexer_k_proj,
+                        cfg.indexer_kv_heads * cfg.indexer_head_dim,
+                        h,
                     )?;
                     expect_len(&format!("layers[{layer_idx}].indexer_q_norm"), w.indexer_q_norm, cfg.indexer_head_dim)?;
                     expect_len(&format!("layers[{layer_idx}].indexer_k_norm"), w.indexer_k_norm, cfg.indexer_head_dim)?;
@@ -201,25 +230,31 @@ impl<'a> Qwen4Model<'a> {
                     )))
                 }
             }
-            expect_len(&format!("layers[{layer_idx}].router"), lw.moe.router, cfg.expert_count * h)?;
-            expect_len(&format!("layers[{layer_idx}].shared_gate"), lw.moe.shared_gate, cfg.expert_ff_shexp * h)?;
-            expect_len(&format!("layers[{layer_idx}].shared_up"), lw.moe.shared_up, cfg.expert_ff_shexp * h)?;
-            expect_len(&format!("layers[{layer_idx}].shared_down"), lw.moe.shared_down, h * cfg.expert_ff_shexp)?;
+            expect_linear_shape(&format!("layers[{layer_idx}].router"), &lw.moe.router, cfg.expert_count, h)?;
+            expect_linear_shape(&format!("layers[{layer_idx}].shared_gate"), &lw.moe.shared_gate, cfg.expert_ff_shexp, h)?;
+            expect_linear_shape(&format!("layers[{layer_idx}].shared_up"), &lw.moe.shared_up, cfg.expert_ff_shexp, h)?;
+            expect_linear_shape(&format!("layers[{layer_idx}].shared_down"), &lw.moe.shared_down, h, cfg.expert_ff_shexp)?;
             expect_len(&format!("layers[{layer_idx}].shared_gate_inp"), lw.moe.shared_gate_inp, h)?;
             if !lw.experts.validate(moe_cfg) {
                 return Err(CoreError::Config(format!(
-                    "qwen4 layer {layer_idx} routed expert weight lengths are invalid"
+                    "qwen4 layer {layer_idx} routed expert weights are invalid"
                 )));
             }
             let needs_ple = cfg.ple_layers.contains(&layer_idx);
             match (&lw.ple, needs_ple) {
                 (Some(p), true) => {
-                    expect_len(&format!("layers[{layer_idx}].ple_key_proj"), p.key_proj, hc_dim * cfg.ple_embed_dim)?;
-                    expect_len(&format!("layers[{layer_idx}].ple_value_proj"), p.value_proj, h * cfg.ple_embed_dim)?;
+                    expect_linear_shape(&format!("layers[{layer_idx}].ple_key_proj"), &p.key_proj, hc_dim, cfg.ple_embed_dim)?;
+                    expect_linear_shape(&format!("layers[{layer_idx}].ple_value_proj"), &p.value_proj, h, cfg.ple_embed_dim)?;
                     expect_len(&format!("layers[{layer_idx}].ple_norm_key"), p.norm_key, hc_dim)?;
                     expect_len(&format!("layers[{layer_idx}].ple_norm_query"), p.norm_query, hc_dim)?;
                     expect_len(&format!("layers[{layer_idx}].ple_norm_conv"), p.norm_conv, hc_dim)?;
-                    expect_len(&format!("layers[{layer_idx}].ple_conv1d"), p.conv1d, hc_dim * cfg.ple_conv_kernel)?;
+                    if p.conv1d.len() != hc_dim * cfg.ple_conv_kernel {
+                        return Err(CoreError::Config(format!(
+                            "qwen4 model weight `layers[{layer_idx}].ple_conv1d` length {} != expected {}",
+                            p.conv1d.len(),
+                            hc_dim * cfg.ple_conv_kernel
+                        )));
+                    }
                 }
                 (None, false) => {}
                 (Some(_), false) => {
@@ -234,11 +269,16 @@ impl<'a> Qwen4Model<'a> {
                 }
             }
         }
+        let output_ctx =
+            ComputeContext::new(KernelBackend::Auto, 1).map_err(CoreError::Kernel)?;
+        let output_quant = QuantScratch::try_new(h, 1).map_err(CoreError::Kernel)?;
         Ok(Self {
             cfg,
             ple_cfg,
             weights,
             table,
+            output_ctx,
+            output_quant: RefCell::new(output_quant),
         })
     }
 
@@ -365,10 +405,14 @@ impl<'a> Qwen4Model<'a> {
             ..
         } = scratch;
         for (t, &tok) in tokens.iter().enumerate() {
-            let src = &self.weights.token_embd[tok as usize * h..(tok as usize + 1) * h];
+            let row = &mut block_out[t * h..(t + 1) * h];
+            self.weights
+                .token_embd
+                .row_into(tok as usize, row)
+                .map_err(|e| CoreError::Format(format!("qwen4 token embedding row failed: {e}")))?;
             for stream in 0..hc_count {
                 let off = (t * hc_count + stream) * h;
-                hyper[off..off + h].copy_from_slice(src);
+                hyper[off..off + h].copy_from_slice(row);
             }
         }
         let hc_cfg = qwen4_shapes::hc_config(cfg);
@@ -446,7 +490,7 @@ impl<'a> Qwen4Model<'a> {
             let _ = qwen4_moe_forward(
                 moe_cfg,
                 &lw.moe,
-                &lw.experts,
+                lw.experts,
                 moe,
                 &mixed[..n * h],
                 &mut block_out[..n * h],
@@ -468,15 +512,15 @@ impl<'a> Qwen4Model<'a> {
             &hyper[..n * hc_dim],
             &mut mixed[..n * h],
         );
-        for t in 0..n {
-            let x = &mixed[t * h..(t + 1) * h];
-            for v in 0..vocab {
-                let w = &self.weights.output[v * h..(v + 1) * h];
-                let mut acc = 0.0f32;
-                for i in 0..h {
-                    acc += w[i] * x[i];
-                }
-                logits_out[t * vocab + v] = acc;
+        {
+            let mut output_quant = self.output_quant.borrow_mut();
+            for t in 0..n {
+                let x = &mixed[t * h..(t + 1) * h];
+                let out = &mut logits_out[t * vocab..(t + 1) * vocab];
+                self.weights
+                    .output
+                    .matvec(&self.output_ctx, x, out, &mut output_quant)
+                    .map_err(|e| CoreError::Format(format!("qwen4 output projection failed: {e}")))?;
             }
         }
         runtime.finish_chunk(n)?;

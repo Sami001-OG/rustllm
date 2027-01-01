@@ -73,6 +73,15 @@ harness = false
 required-features = ["qwen4"]
 
 [[test]]
+name = "qwen4_quant_model"
+required-features = ["qwen4"]
+
+[[test]]
+name = "qwen4_quant_model_alloc"
+harness = false
+required-features = ["qwen4"]
+
+[[test]]
 name = "moe_trace"
 required-features = ["moe-trace"]
 

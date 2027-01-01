@@ -24,8 +24,8 @@ Public API:
 | Item | Purpose |
 |---|---|
 | `Qwen4AttentionWeights<'a>` | `Linear(GdnBlockWeights)` or `Full(QsaBlockWeights)` per layer |
-| `Qwen4LayerWeights<'a>` | attention, attn/mlp hyper-connection weights, MoE router/shared weights, `StackedExpertWeights`, optional PLE weights |
-| `Qwen4Weights<'a>` | token embedding, output/lm_head, final HC mixer, layer slice |
+| `Qwen4LayerWeights<'a>` | attention, attn/mlp hyper-connection weights, MoE router/shared weights, borrowed `&dyn Qwen4MoeExpertSource` (dense `StackedExpertWeights` or streaming `Qwen4QuantExperts`), optional PLE weights |
+| `Qwen4Weights<'a>` | token embedding and output/lm_head (`Qwen4LinearWeight`: dense FP32 or quantized tensor), final HC mixer, owned layer-view list |
 | `Qwen4Model::new` | validates config, all weight lengths, PLE table head dim/row coverage and layer/PLE placement before use; returns `CoreError::Config` on mismatch |
 | `Qwen4Model::forward_chunk` | `tokens -> logits [T, vocab]` using `Qwen4RuntimeState`; validates token IDs, logits length, runtime/scratch compatibility and batch/context before mutation; optional `Qwen4LayerObserver` receives `(layer_idx, start_position, hyper_chunk)` after each layer |
 | `StackedExpertWeights` (kernel) | fused stacked expert source implementing `Qwen4MoeExpertSource`, matching the fixture/GGUF `[E,2*I,H]` + `[E,H,I]` layout |
@@ -69,7 +69,7 @@ Outcomes:
 
 ## Limitations / remaining work
 
-- Weights are borrowed FP32 views for the tiny integration model; real Q4_K_M mixed Q4_K/Q8_0/BF16/F32 tensors are not wrapped/dequantized into FP32 views yet. The fixture validates FP32 equations only; quantized tolerance is separate.
+- The independent composite fixture validates dense FP32 equations. Mixed-quant Q4_K/Q8_0/BF16/F32/IQ4_NL split-GGUF binding is implemented separately (`qwen4_split_weights`) and verified against an equivalent dequantized FP32 model on a synthetic quantized fixture within a predeclared quantized tolerance; see [`QUANT_BINDING.md`](QUANT_BINDING.md). The real Q4_K_M checkpoint is not downloaded or executed locally (I02 BLOCKED: infrastructure).
 - CLI generation remains disabled; tokenizer/CLI wiring, real checkpoint loading and full hosted parity are later integration/hosted tasks (I02/I03).
 - Rollback/speculation remains explicitly rejected for Qwen4; GPU execution remains unsupported and rejected.
 - Official Transformers execution with torch was unavailable locally; the independent fixture is a NumPy transcription of the pinned equations (existing Q03 caveat).

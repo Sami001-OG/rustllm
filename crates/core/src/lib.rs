@@ -52,6 +52,8 @@ pub mod qwen4_ple;
 mod qwen4_shapes;
 #[cfg(feature = "qwen4")]
 pub mod qwen4_model;
+#[cfg(feature = "qwen4")]
+pub mod qwen4_split_weights;
 pub mod scratch;
 pub mod speculative;
 
@@ -101,6 +103,8 @@ pub use qwen4_ple::Qwen4PleTable;
 pub use qwen4_model::{
     Qwen4AttentionWeights, Qwen4LayerObserver, Qwen4LayerWeights, Qwen4Model, Qwen4Weights,
 };
+#[cfg(feature = "qwen4")]
+pub use qwen4_split_weights::{Qwen4QuantExperts, Qwen4SplitWeights};
 #[cfg(feature = "qwen4")]
 pub use budget::{plan_qwen4_memory, Qwen4MemoryInputs, Qwen4MemoryPlan, QWEN4_PAGE_BYTES};
 #[cfg(feature = "qwen4")]

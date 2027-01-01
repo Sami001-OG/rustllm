@@ -9,7 +9,7 @@ Generation remains disabled; engine/model integration is still pending.
 | Item | Purpose |
 |---|---|
 | `QsaBlockConfig` | hidden size, Q/KV heads, head dim, rotary dim, RoPE theta, RMS eps, indexer heads (1 shared key head), indexer head dim, group size, token budget, max sequence |
-| `QsaBlockWeights<'a>` | Borrowed FP32 weights: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `q_norm`, `k_norm`, `indexer_qk_proj`, `indexer_q_norm`, `indexer_k_norm` |
+| `QsaBlockWeights<'a>` | Weight views: dense FP32 or quantized `q_proj`, `k_proj`, `v_proj`, `o_proj`, separate `indexer_q_proj`/`indexer_k_proj`, and F32 `q_norm`, `k_norm`, `indexer_q_norm`, `indexer_k_norm` |
 | `QsaBlockState` | Persistent retained KV history `[max_seq, H_kv, D]` keys+values, completed indexer group summaries, raw tail keys and tail cos/sin; `reset()` clears in place |
 | `QsaBlockWorkspace` | Preallocated scratch for max prefill tokens; no `[T, T]` or `[heads, T, T]` matrix |
 | `QsaBlockStages<'a>` | `selected_indices [T, width]`, `output [T, hidden]`, plus last-token `query_rope`, `key_rope`, `value`, `gate`, `indexer_q`, selected-slot `attention_weights`, `attention_output` |
@@ -60,7 +60,7 @@ cargo clippy --locked -p rustllm-kernels --features gdn,qwen4-qsa --all-targets 
 ## Limitations / integration notes
 
 - Single sequence, no padding, no packed-sequence jumps, no static-cache negative prefix. Q03 fixture and this kernel are no-padding; padding/packed support is deferred.
-- Weights are FP32 borrowed slices. Real Q4_K_M QSA weights are Q8_0 (`attn_q/k/v/output`), BF16 (`indexer.q_proj/k_proj`), F32 norms; model binding (Q11/I01) must wrap/dequantize without per-token allocation. Quantized tolerance is separate from Q03 FP32 tolerance.
+- Matrix weights accept dense FP32 or zero-copy `Qwen4LinearWeight` handles. Real Q4_K_M QSA weights (`attn_q/k/v/output` Q8_0, separate `indexer.q_proj/k_proj` BF16, F32 folded norms) are bound by `qwen4_split_weights` without per-token allocation (see [`QUANT_BINDING.md`](QUANT_BINDING.md)); quantized tolerance is separate from Q03 FP32 tolerance.
 - Indexer q/k/group projections still use scalar nested loops and run sequentially per token; no SIMD/NEON optimization yet. Prefill indexer scoring is O(T × groups × indexer_heads × indexer_dim) time but stores only O(T × width) selection indices and O(heads × width) attention weights.
 - State rollback/speculation, KV cache dtype conversion (F16/Q8), engine scheduling, and memory-budget planning remain Q11/I01 work.
 - Default CLI features do not enable `qwen4-qsa`; default binary size unchanged. x86_64 binary size not remeasured locally.

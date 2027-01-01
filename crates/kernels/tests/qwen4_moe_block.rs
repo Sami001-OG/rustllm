@@ -138,10 +138,10 @@ fn qwen4_moe_matches_q03_fixture_selected_weights_shared_and_final() {
     };
     assert!(experts.validate(cfg));
     let weights = Qwen4MoeWeights {
-        router: &router,
-        shared_gate: &shared_gate,
-        shared_up: &shared_up,
-        shared_down: &shared_down,
+        router: (&router[..]).into(),
+        shared_gate: (&shared_gate[..]).into(),
+        shared_up: (&shared_up[..]).into(),
+        shared_down: (&shared_down[..]).into(),
         shared_gate_inp: &shared_gate_inp,
     };
     let hidden = flatten_f32(&fx["inputs"]["hidden_states"]); // [3,8]

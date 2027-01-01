@@ -57,6 +57,9 @@
 //!   implemented here.
 
 /// Qwen4-35B-A3B RMSNorm epsilon (`text_config.rms_norm_eps = 1e-6`).
+use crate::qwen4_linear::Qwen4LinearWeight;
+use crate::{ComputeContext, KernelBackend, QuantScratch};
+
 pub const QWEN4_RMS_NORM_EPS: f32 = 1e-6;
 
 /// Shape parameters for the QSA indexer selector.
@@ -1042,14 +1045,16 @@ impl QsaBlockConfig {
 /// Borrowed FP32 block weights in the Q03 fixture / HF linear convention
 /// (output-major matrices `[out_features, in_features]`; norm weights are
 /// stored zero-based and applied as `1 + weight`).
+#[derive(Clone, Copy)]
 pub struct QsaBlockWeights<'a> {
-    pub q_proj: &'a [f32],
-    pub k_proj: &'a [f32],
-    pub v_proj: &'a [f32],
-    pub o_proj: &'a [f32],
+    pub q_proj: Qwen4LinearWeight<'a>,
+    pub k_proj: Qwen4LinearWeight<'a>,
+    pub v_proj: Qwen4LinearWeight<'a>,
+    pub o_proj: Qwen4LinearWeight<'a>,
     pub q_norm: &'a [f32],
     pub k_norm: &'a [f32],
-    pub indexer_qk_proj: &'a [f32],
+    pub indexer_q_proj: Qwen4LinearWeight<'a>,
+    pub indexer_k_proj: Qwen4LinearWeight<'a>,
     pub indexer_q_norm: &'a [f32],
     pub indexer_k_norm: &'a [f32],
 }
@@ -1203,6 +1208,8 @@ pub struct QsaBlockWorkspace {
     attention_weights: Vec<f32>,
     attention_output: Vec<f32>,
     gated_output: Vec<f32>,
+    ctx: ComputeContext,
+    quant: QuantScratch,
 }
 
 impl QsaBlockWorkspace {
@@ -1220,6 +1227,14 @@ impl QsaBlockWorkspace {
         let q_out = 2 * config.num_heads * config.head_dim;
         let kv_out = config.num_kv_heads * config.head_dim;
         let idx_out = (config.indexer_heads + config.indexer_kv_heads) * config.indexer_head_dim;
+        let ctx = ComputeContext::new(KernelBackend::Auto, 1)
+            .expect("single-threaded QSA compute context");
+        let quant = QuantScratch::new(
+            config
+                .hidden_size
+                .max(config.num_heads * config.head_dim),
+            1,
+        );
         Self {
             config,
             max_tokens,
@@ -1243,6 +1258,8 @@ impl QsaBlockWorkspace {
             attention_weights: vec![0.0; config.num_heads * width],
             attention_output: vec![0.0; config.num_heads * config.head_dim],
             gated_output: vec![0.0; config.num_heads * config.head_dim],
+            ctx,
+            quant,
         }
     }
 
@@ -1281,6 +1298,10 @@ impl QsaBlockWorkspace {
             + config.group_budget() * core::mem::size_of::<usize>()
             + config.max_groups() * core::mem::size_of::<bool>()
             + t * width * core::mem::size_of::<i32>()
+            + QuantScratch::bytes_for(
+                config.hidden_size.max(config.num_heads * config.head_dim),
+                1,
+            )
     }
 
     pub fn scratch_bytes(&self) -> usize {
@@ -1305,6 +1326,7 @@ impl QsaBlockWorkspace {
             + self.group_order.len() * core::mem::size_of::<usize>()
             + self.used_groups.len() * core::mem::size_of::<bool>()
             + self.selected_indices.len() * core::mem::size_of::<i32>()
+            + self.quant.bytes()
     }
 }
 
@@ -1335,18 +1357,21 @@ fn qsa_sigmoid(x: f32) -> f32 {
     }
 }
 
-fn qsa_linear(x: &[f32], weight: &[f32], out: &mut [f32], rows_out: usize, cols: usize) {
+fn qsa_linear(
+    x: &[f32],
+    weight: &Qwen4LinearWeight<'_>,
+    out: &mut [f32],
+    rows_out: usize,
+    cols: usize,
+    ctx: &ComputeContext,
+    scratch: &mut QuantScratch,
+) {
     assert_eq!(x.len(), cols, "linear input length");
-    assert_eq!(weight.len(), rows_out * cols, "linear weight length");
+    assert!(weight.is_shape(rows_out, cols), "linear weight shape");
     assert_eq!(out.len(), rows_out, "linear output length");
-    for o in 0..rows_out {
-        let w = &weight[o * cols..(o + 1) * cols];
-        let mut acc = 0.0f32;
-        for i in 0..cols {
-            acc += w[i] * x[i];
-        }
-        out[o] = acc;
-    }
+    weight
+        .matvec(ctx, x, out, scratch)
+        .expect("QSA linear matvec failed");
 }
 
 fn qsa_rms_norm_in_place(x: &mut [f32], weight: &[f32], eps: f32) {
@@ -1424,16 +1449,21 @@ pub fn qsa_block_forward<'a>(
     let kb = config.group_budget();
     let rep = hq / hkv;
 
-    assert_eq!(weights.q_proj.len(), 2 * hq * d * h, "q_proj length");
-    assert_eq!(weights.k_proj.len(), hkv * d * h, "k_proj length");
-    assert_eq!(weights.v_proj.len(), hkv * d * h, "v_proj length");
-    assert_eq!(weights.o_proj.len(), h * hq * d, "o_proj length");
+    assert!(weights.q_proj.is_shape(2 * hq * d, h), "q_proj shape");
+    assert!(weights.k_proj.is_shape(hkv * d, h), "k_proj shape");
+    assert!(weights.v_proj.is_shape(hkv * d, h), "v_proj shape");
+    assert!(weights.o_proj.is_shape(h, hq * d), "o_proj shape");
     assert_eq!(weights.q_norm.len(), d, "q_norm length");
     assert_eq!(weights.k_norm.len(), d, "k_norm length");
-    assert_eq!(
-        weights.indexer_qk_proj.len(),
-        (idxh + config.indexer_kv_heads) * idxd * h,
-        "indexer_qk_proj length"
+    assert!(
+        weights.indexer_q_proj.is_shape(idxh * idxd, h),
+        "indexer_q_proj shape"
+    );
+    assert!(
+        weights
+            .indexer_k_proj
+            .is_shape(config.indexer_kv_heads * idxd, h),
+        "indexer_k_proj shape"
     );
     assert_eq!(weights.indexer_q_norm.len(), idxd, "indexer_q_norm length");
     assert_eq!(weights.indexer_k_norm.len(), idxd, "indexer_k_norm length");
@@ -1466,9 +1496,33 @@ pub fn qsa_block_forward<'a>(
 
         // Attention q/k/v projections. q_proj is shaped [heads, 2*head_dim]:
         // first D rows per head are query, next D rows are the sigmoid gate.
-        qsa_linear(x, weights.q_proj, &mut workspace.q_proj_out, 2 * hq * d, h);
-        qsa_linear(x, weights.k_proj, &mut workspace.k_out, hkv * d, h);
-        qsa_linear(x, weights.v_proj, &mut workspace.v_out, hkv * d, h);
+        qsa_linear(
+            x,
+            &weights.q_proj,
+            &mut workspace.q_proj_out,
+            2 * hq * d,
+            h,
+            &workspace.ctx,
+            &mut workspace.quant,
+        );
+        qsa_linear(
+            x,
+            &weights.k_proj,
+            &mut workspace.k_out,
+            hkv * d,
+            h,
+            &workspace.ctx,
+            &mut workspace.quant,
+        );
+        qsa_linear(
+            x,
+            &weights.v_proj,
+            &mut workspace.v_out,
+            hkv * d,
+            h,
+            &workspace.ctx,
+            &mut workspace.quant,
+        );
         for head in 0..hq {
             let q_src = &workspace.q_proj_out[head * 2 * d..head * 2 * d + d];
             let q_dst = &mut workspace.last_query_rope[head * d..(head + 1) * d];
@@ -1498,10 +1552,21 @@ pub fn qsa_block_forward<'a>(
         // Indexer projection: qk = [q (idxh*idxd) | k (idxd, shared)].
         qsa_linear(
             x,
-            weights.indexer_qk_proj,
-            &mut workspace.idx_out,
-            (idxh + config.indexer_kv_heads) * idxd,
+            &weights.indexer_q_proj,
+            &mut workspace.idx_out[..idxh * idxd],
+            idxh * idxd,
             h,
+            &workspace.ctx,
+            &mut workspace.quant,
+        );
+        qsa_linear(
+            x,
+            &weights.indexer_k_proj,
+            &mut workspace.idx_out[idxh * idxd..],
+            config.indexer_kv_heads * idxd,
+            h,
+            &workspace.ctx,
+            &mut workspace.quant,
         );
         for h_i in 0..idxh {
             let dst = &mut workspace.last_indexer_q[h_i * idxd..(h_i + 1) * idxd];
@@ -1675,7 +1740,15 @@ pub fn qsa_block_forward<'a>(
             }
         }
         let ot = &mut out[local_t * h..(local_t + 1) * h];
-        qsa_linear(&workspace.gated_output, weights.o_proj, ot, h, hq * d);
+        qsa_linear(
+            &workspace.gated_output,
+            &weights.o_proj,
+            ot,
+            h,
+            hq * d,
+            &workspace.ctx,
+            &mut workspace.quant,
+        );
     }
 
     QsaBlockStages {

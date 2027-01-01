@@ -260,10 +260,10 @@ fn qwen4_moe_fixture_matches_direct_and_cached_sources_and_existing_router() {
         up.extend_from_slice(&gate_up[base + inter * h..base + 2 * inter * h]);
     }
     let weights = Qwen4MoeWeights {
-        router: &router,
-        shared_gate: &shared_gate,
-        shared_up: &shared_up,
-        shared_down: &shared_down,
+        router: (&router[..]).into(),
+        shared_gate: (&shared_gate[..]).into(),
+        shared_up: (&shared_up[..]).into(),
+        shared_down: (&shared_down[..]).into(),
         shared_gate_inp: &shared_gate_inp,
     };
     let hidden = flatten_f32(&fx["inputs"]["hidden_states"]);

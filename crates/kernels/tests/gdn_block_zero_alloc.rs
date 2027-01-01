@@ -65,15 +65,15 @@ fn gdn_block_prefill_decode_and_reset_do_not_allocate() {
     let norm_weight = vec![1.0f32; vd];
     let out_proj = fill(h * vtotal, 0.8);
     let weights = GdnBlockWeights {
-        in_proj_qkv: &in_proj_qkv,
-        in_proj_z: &in_proj_z,
-        in_proj_b: &in_proj_b,
-        in_proj_a: &in_proj_a,
+        in_proj_qkv: (&in_proj_qkv[..]).into(),
+        in_proj_z: (&in_proj_z[..]).into(),
+        in_proj_b: (&in_proj_b[..]).into(),
+        in_proj_a: (&in_proj_a[..]).into(),
         conv1d: &conv1d,
         dt_bias: &dt_bias,
         a_log: &a_log,
         norm_weight: &norm_weight,
-        out_proj: &out_proj,
+        out_proj: (&out_proj[..]).into(),
     };
     let prefix = fill(4 * h, 0.9);
     let token = fill(h, 1.0);

@@ -7,7 +7,9 @@ use rustllm_core::{
 };
 use rustllm_kernels::gdn::GdnBlockWeights;
 use rustllm_kernels::qwen4_hc::Qwen4HcWeights;
-use rustllm_kernels::qwen4_moe::{Qwen4MoeWeights, StackedExpertWeights};
+use rustllm_kernels::qwen4_moe::{
+    Qwen4MoeConfig, Qwen4MoeExpertSource, Qwen4MoeWeights, StackedExpertWeights,
+};
 use rustllm_kernels::qwen4_ple::PleBlockWeights;
 use rustllm_kernels::qwen4_qsa::QsaBlockWeights;
 use serde_json::Value;
@@ -161,9 +163,9 @@ impl OwnedHc {
     fn view(&self, with_inject: bool) -> Qwen4HcWeights<'_> {
         Qwen4HcWeights {
             hc_norm: &self.hc_norm,
-            down: &self.down,
-            up: &self.up,
-            block_inject: with_inject.then_some(&self.inject),
+            down: (&self.down[..]).into(),
+            up: (&self.up[..]).into(),
+            block_inject: with_inject.then_some((&self.inject[..]).into()),
         }
     }
 }
@@ -196,15 +198,15 @@ impl OwnedGdn {
     }
     fn view(&self) -> GdnBlockWeights<'_> {
         GdnBlockWeights {
-            in_proj_qkv: &self.in_proj_qkv,
-            in_proj_z: &self.in_proj_z,
-            in_proj_b: &self.in_proj_b,
-            in_proj_a: &self.in_proj_a,
+            in_proj_qkv: (&self.in_proj_qkv[..]).into(),
+            in_proj_z: (&self.in_proj_z[..]).into(),
+            in_proj_b: (&self.in_proj_b[..]).into(),
+            in_proj_a: (&self.in_proj_a[..]).into(),
             conv1d: &self.conv1d,
             dt_bias: &self.dt_bias,
             a_log: &self.a_log,
             norm_weight: &self.norm_weight,
-            out_proj: &self.out_proj,
+            out_proj: (&self.out_proj[..]).into(),
         }
     }
 }
@@ -216,13 +218,16 @@ struct OwnedQsa {
     o_proj: Vec<f32>,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
-    indexer_qk_proj: Vec<f32>,
+    indexer_q_proj: Vec<f32>,
+    indexer_k_proj: Vec<f32>,
     indexer_q_norm: Vec<f32>,
     indexer_k_norm: Vec<f32>,
 }
 
 impl OwnedQsa {
-    fn load(v: &Value) -> Self {
+    fn load(v: &Value, cfg: &Qwen4Config) -> Self {
+        let qk = flatten_f32(&v["indexer.index_qk_proj.weight"]);
+        let split = cfg.indexer_heads * cfg.indexer_head_dim * cfg.n_embd;
         Self {
             q_proj: flatten_f32(&v["q_proj.weight"]),
             k_proj: flatten_f32(&v["k_proj.weight"]),
@@ -230,20 +235,22 @@ impl OwnedQsa {
             o_proj: flatten_f32(&v["o_proj.weight"]),
             q_norm: flatten_f32(&v["q_norm.weight"]),
             k_norm: flatten_f32(&v["k_norm.weight"]),
-            indexer_qk_proj: flatten_f32(&v["indexer.index_qk_proj.weight"]),
+            indexer_q_proj: qk[..split].to_vec(),
+            indexer_k_proj: qk[split..].to_vec(),
             indexer_q_norm: flatten_f32(&v["indexer.q_layernorm.weight"]),
             indexer_k_norm: flatten_f32(&v["indexer.k_layernorm.weight"]),
         }
     }
     fn view(&self) -> QsaBlockWeights<'_> {
         QsaBlockWeights {
-            q_proj: &self.q_proj,
-            k_proj: &self.k_proj,
-            v_proj: &self.v_proj,
-            o_proj: &self.o_proj,
+            q_proj: (&self.q_proj[..]).into(),
+            k_proj: (&self.k_proj[..]).into(),
+            v_proj: (&self.v_proj[..]).into(),
+            o_proj: (&self.o_proj[..]).into(),
             q_norm: &self.q_norm,
             k_norm: &self.k_norm,
-            indexer_qk_proj: &self.indexer_qk_proj,
+            indexer_q_proj: (&self.indexer_q_proj[..]).into(),
+            indexer_k_proj: (&self.indexer_k_proj[..]).into(),
             indexer_q_norm: &self.indexer_q_norm,
             indexer_k_norm: &self.indexer_k_norm,
         }
@@ -274,18 +281,37 @@ impl OwnedMoe {
     }
     fn view_moe(&self) -> Qwen4MoeWeights<'_> {
         Qwen4MoeWeights {
-            router: &self.router,
-            shared_gate: &self.shared_gate,
-            shared_up: &self.shared_up,
-            shared_down: &self.shared_down,
+            router: (&self.router[..]).into(),
+            shared_gate: (&self.shared_gate[..]).into(),
+            shared_up: (&self.shared_up[..]).into(),
+            shared_down: (&self.shared_down[..]).into(),
             shared_gate_inp: &self.shared_gate_inp,
         }
     }
-    fn view_experts(&self) -> StackedExpertWeights<'_> {
+}
+
+impl Qwen4MoeExpertSource for OwnedMoe {
+    fn validate(&self, config: Qwen4MoeConfig) -> bool {
         StackedExpertWeights {
             gate_up: &self.gate_up,
             down: &self.down,
         }
+        .validate(config)
+    }
+
+    fn expert_ffn(
+        &self,
+        expert: usize,
+        x: &[f32],
+        gate_scratch: &mut [f32],
+        up_scratch: &mut [f32],
+        out: &mut [f32],
+    ) -> bool {
+        StackedExpertWeights {
+            gate_up: &self.gate_up,
+            down: &self.down,
+        }
+        .expert_ffn(expert, x, gate_scratch, up_scratch, out)
     }
 }
 
@@ -311,12 +337,12 @@ impl OwnedPle {
     }
     fn view(&self) -> PleBlockWeights<'_> {
         PleBlockWeights {
-            key_proj: &self.key_proj,
-            value_proj: &self.value_proj,
+            key_proj: (&self.key_proj[..]).into(),
+            value_proj: (&self.value_proj[..]).into(),
             norm_key: &self.norm_key,
             norm_query: &self.norm_query,
             norm_conv: &self.norm_conv,
-            conv1d: &self.conv1d,
+            conv1d: (&self.conv1d[..]).into(),
         }
     }
 }
@@ -356,13 +382,13 @@ impl FixtureModel {
             let (gdn, qsa) = if is_linear {
                 (Some(OwnedGdn::load(&l["linear_attn"])), None)
             } else if l.get("self_attn").is_some() {
-                (None, Some(OwnedQsa::load(&l["self_attn"])))
+                (None, Some(OwnedQsa::load(&l["self_attn"], &cfg)))
             } else {
                 // Generator uses "attention" for both variants.
                 if cfg.recurrent_layers[layers.len()] {
                     (Some(OwnedGdn::load(&l["attention"])), None)
                 } else {
-                    (None, Some(OwnedQsa::load(&l["attention"])))
+                    (None, Some(OwnedQsa::load(&l["attention"], &cfg)))
                 }
             };
             layers.push(OwnedLayer {
@@ -396,7 +422,7 @@ impl FixtureModel {
             attn_hc: l.attn_hc.view(true),
             mlp_hc: l.mlp_hc.view(true),
             moe: l.moe.view_moe(),
-            experts: l.moe.view_experts(),
+            experts: &l.moe,
             ple: l.ple.as_ref().map(|p| p.view()),
         }
     }
@@ -407,10 +433,10 @@ impl FixtureModel {
         let layer_views: Vec<Qwen4LayerWeights<'_>> =
             (0..self.layers.len()).map(|i| self.layer_view(i)).collect();
         let weights = Qwen4Weights {
-            token_embd: &self.token_embd,
-            output: &self.output,
+            token_embd: (&self.token_embd[..]).into(),
+            output: (&self.output[..]).into(),
             final_hc: self.final_hc.view(false),
-            layers: &layer_views,
+            layers: layer_views,
         };
         let model = Qwen4Model::new(&self.cfg, weights, &self.table).expect("fixture model validates");
         f(&model, &self.cfg)

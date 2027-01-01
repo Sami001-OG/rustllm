@@ -9,7 +9,7 @@ Generation is still disabled; this is a block kernel, not engine/model integrati
 | Item | Purpose |
 |---|---|
 | `GdnBlockShape` | `hidden_size`, `num_k_heads`, `num_v_heads`, `key_dim`, `value_dim`, `conv_kernel`; validates grouping and computes `conv_dim`, `conv_state_len`, `recurrent_len`, `state_bytes` |
-| `GdnBlockWeights<'a>` | Borrowed FP32 weights: `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `conv1d` (`[conv_dim, conv_kernel]` row-major), `dt_bias`, `a_log`, `norm_weight`, `out_proj` |
+| `GdnBlockWeights<'a>` | Weight views: dense FP32 or zero-copy quantized `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj`; borrowed F32 `conv1d` (`[conv_dim, conv_kernel]` row-major), `dt_bias`, `a_log`, `norm_weight` |
 | `GdnBlockState` | Persistent per-layer/per-sequence FP32 recurrent state `[H_v, D_k, D_v]` plus raw convolution history `[conv_kernel - 1, conv_dim]`; `reset()` zeroes both |
 | `GdnWorkspace` | Preallocated scratch for `max_tokens`; allocate once per prefill capacity and reuse for incremental decode |
 | `GdnBlockStages<'a>` | Borrowed stage slices: `conv_output`, `beta`, `g`, `query`, `key`, `value`, `core_attn_output`, `normed_output`, `output` |
@@ -61,7 +61,7 @@ The initial Q03 GDN reference passed `np.ones(vd)` as the gated-norm weight and 
 
 ## Integration notes / remaining work
 
-- Weights are FP32 borrowed slices. Real Q4_K_M GDN weights are Q8_0 (`attn_qkv_gate`, `ssm_out`), BF16 (`ssm_beta_alpha`), and F32 (`ssm_conv1d`, `ssm_a`, `ssm_dt.bias`, `ssm_norm`); Q11/I01 model binding must dequantize or wrap these without changing the block API or allocating per token. This Q06 kernel uses FP32 arithmetic; quantized tolerance is separate.
+- Matrix weights accept dense FP32 or zero-copy `Qwen4LinearWeight` quantized handles; vectors remain borrowed F32. Real Q4_K_M GDN tensors (`attn_qkv_gate` fused `[qkv|z]` Q8_0, `ssm_beta_alpha` fused `[beta|alpha]` BF16, `ssm_out` Q8_0, F32 conv/bias/A/norm) are bound by `qwen4_split_weights` without per-token allocation (see [`QUANT_BINDING.md`](QUANT_BINDING.md)); quantized tolerance is separate from Q03 FP32 tolerance.
 - `output_gate_type` is fixed to sigmoid in this block (matches Qwen4 config); SiLU gated norm is not exposed.
 - Engine integration, hybrid layer scheduling, state rollback/speculation and KV/state budgeting are Q11/I01 work. Generation remains disabled.
 - Default CLI features do not enable `gdn`; default build size is unchanged. Feature builds (with `serde_json` dev-dependency for fixture tests) passed; default workspace tests/clippy are recorded in PROGRESS.

@@ -21,6 +21,9 @@
 //!
 //! No DeepSeek mixer is substituted.
 
+use crate::qwen4_linear::Qwen4LinearWeight;
+use crate::{ComputeContext, KernelBackend, QuantScratch};
+
 /// Hyper-connection configuration. Real Qwen4-35B-A3B:
 /// `hidden_size=2048`, `hc_count=4`, `hc_lowrank=256`, `rms_eps=1e-6`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,16 +55,17 @@ impl Qwen4HcConfig {
 /// Borrowed FP32 hyper-connection weights in HF linear layout (output-major
 /// `[out_features, in_features]`). `hc_norm` is the stored zero-based RMSNorm
 /// parameter (effective scale `1 + weight`).
+#[derive(Clone, Copy)]
 pub struct Qwen4HcWeights<'a> {
     /// `[hc_count * hidden_size]`
     pub hc_norm: &'a [f32],
     /// `input_mix_weight_down.weight` `[hc_lowrank, hc_count * hidden_size]`
-    pub down: &'a [f32],
+    pub down: Qwen4LinearWeight<'a>,
     /// `input_mix_weight_up.weight` `[hc_count * hidden_size, hc_lowrank]`
-    pub up: &'a [f32],
+    pub up: Qwen4LinearWeight<'a>,
     /// `block_inject_weight.weight` `[hc_count, hc_count * hidden_size]`.
     /// `None` for the final hyper-connection mixer.
-    pub block_inject: Option<&'a [f32]>,
+    pub block_inject: Option<Qwen4LinearWeight<'a>>,
 }
 
 /// Small reusable scratch (per token, sized by config only).
@@ -70,16 +74,23 @@ pub struct Qwen4HcWorkspace {
     normed: Vec<f32>,
     low: Vec<f32>,
     gate: Vec<f32>,
+    ctx: ComputeContext,
+    quant: QuantScratch,
 }
 
 impl Qwen4HcWorkspace {
     pub fn new(config: Qwen4HcConfig) -> Self {
         config.validate();
+        let ctx = ComputeContext::new(KernelBackend::Auto, 1)
+            .expect("single-threaded HC compute context");
+        let quant = QuantScratch::new(config.hc_dim(), 1);
         Self {
             config,
             normed: vec![0.0; config.hc_dim()],
             low: vec![0.0; config.hc_lowrank],
             gate: vec![0.0; config.hc_dim()],
+            ctx,
+            quant,
         }
     }
 
@@ -89,12 +100,13 @@ impl Qwen4HcWorkspace {
 
     pub fn scratch_bytes(&self) -> usize {
         let elems = self.normed.len() + self.low.len() + self.gate.len();
-        elems * core::mem::size_of::<f32>()
+        elems * core::mem::size_of::<f32>() + self.quant.bytes()
     }
 
     pub fn allocation_bytes(config: Qwen4HcConfig) -> usize {
         config.validate();
         (2 * config.hc_dim() + config.hc_lowrank) * core::mem::size_of::<f32>()
+            + QuantScratch::bytes_for(config.hc_dim(), 1)
     }
 }
 
@@ -133,18 +145,21 @@ fn hc_norm_row(src: &[f32], weight: &[f32], hidden_size: usize, eps: f32, dst: &
     }
 }
 
-fn hc_linear_row(src: &[f32], weight: &[f32], rows_out: usize, cols: usize, dst: &mut [f32]) {
+fn hc_linear_row(
+    src: &[f32],
+    weight: &Qwen4LinearWeight<'_>,
+    rows_out: usize,
+    cols: usize,
+    dst: &mut [f32],
+    ctx: &ComputeContext,
+    scratch: &mut QuantScratch,
+) {
     assert_eq!(src.len(), cols, "linear input length");
-    assert_eq!(weight.len(), rows_out * cols, "linear weight length");
+    assert!(weight.is_shape(rows_out, cols), "linear weight shape");
     assert_eq!(dst.len(), rows_out, "linear output length");
-    for o in 0..rows_out {
-        let w = &weight[o * cols..(o + 1) * cols];
-        let mut acc = 0.0f32;
-        for i in 0..cols {
-            acc += w[i] * src[i];
-        }
-        dst[o] = acc;
-    }
+    weight
+        .matvec(ctx, src, dst, scratch)
+        .expect("HC linear matvec failed");
 }
 
 /// Run the Qwen4 pre-block hyper-connection mixing and optional injection on
@@ -186,10 +201,10 @@ pub fn qwen4_hc_prepare(
         assert_eq!(db.len(), tokens * hc_dim, "normed_debug must be [T, hc_dim]");
     }
     assert_eq!(weights.hc_norm.len(), hc_dim, "hc_norm length");
-    assert_eq!(weights.down.len(), low_rank * hc_dim, "down weight length");
-    assert_eq!(weights.up.len(), hc_dim * low_rank, "up weight length");
+    assert!(weights.down.is_shape(low_rank, hc_dim), "down weight shape");
+    assert!(weights.up.is_shape(hc_dim, low_rank), "up weight shape");
     if let Some(inj_w) = weights.block_inject {
-        assert_eq!(inj_w.len(), hc * hc_dim, "block_inject weight length");
+        assert!(inj_w.is_shape(hc, hc_dim), "block_inject weight shape");
     }
     if tokens == 0 {
         return;
@@ -201,11 +216,27 @@ pub fn qwen4_hc_prepare(
         if let Some(db) = normed_debug.as_deref_mut() {
             db[t * hc_dim..(t + 1) * hc_dim].copy_from_slice(&workspace.normed);
         }
-        hc_linear_row(&workspace.normed, weights.down, low_rank, hc_dim, &mut workspace.low);
+        hc_linear_row(
+            &workspace.normed,
+            &weights.down,
+            low_rank,
+            hc_dim,
+            &mut workspace.low,
+            &workspace.ctx,
+            &mut workspace.quant,
+        );
         for v in workspace.low.iter_mut() {
             *v = hc_silu(*v * inv_hc);
         }
-        hc_linear_row(&workspace.low, weights.up, hc_dim, low_rank, &mut workspace.gate);
+        hc_linear_row(
+            &workspace.low,
+            &weights.up,
+            hc_dim,
+            low_rank,
+            &mut workspace.gate,
+            &workspace.ctx,
+            &mut workspace.quant,
+        );
         for v in workspace.gate.iter_mut() {
             *v = hc_sigmoid(*v);
         }
@@ -219,14 +250,15 @@ pub fn qwen4_hc_prepare(
             }
             mixed[d] = sum * inv_hc;
         }
-        if let (Some(inj_w), Some(inj)) = (weights.block_inject, injection_out.as_deref_mut()) {
-            for stream in 0..hc {
-                let w = &inj_w[stream * hc_dim..(stream + 1) * hc_dim];
-                let mut acc = 0.0f32;
-                for i in 0..hc_dim {
-                    acc += w[i] * workspace.normed[i];
-                }
-                inj[t * hc + stream] = 2.0 * hc_sigmoid(acc * inv_hc);
+        if let (Some(inj_w), Some(inj)) =
+            (weights.block_inject, injection_out.as_deref_mut())
+        {
+            let row = &mut inj[t * hc..(t + 1) * hc];
+            inj_w
+                .matvec(&workspace.ctx, &workspace.normed, row, &mut workspace.quant)
+                .expect("HC block_inject matvec failed");
+            for v in row.iter_mut() {
+                *v = 2.0 * hc_sigmoid(*v * inv_hc);
             }
         }
     }

@@ -45,13 +45,15 @@ At context 2048 and prefill batch 32:
 | 10 QSA layers: indexer group + tail summaries | 2,662,400
 | 1 PLE layer: token history + short convolution | 294,920
 | **Persistent state payload** | **152,707,080** (~145.63 MiB)
-| Shared block workspaces (GDN 5,251,584 + QSA 512,704 + PLE 217,116 + HC 66,560 + MoE 866,432) | 6,914,396
+| Shared block workspaces (GDN 5,276,992 + QSA 538,112 + PLE 229,820 + HC 117,376 + MoE 879,136) | 7,041,436
 | Batch-32 residual stream buffers | 2,621,952
-| **Scratch total** | **9,536,348** (~9.09 MiB)
+| **Scratch total** | **9,663,388** (~9.22 MiB)
 | Runtime overhead (vocab 248,320) | 6,078,464
 | Model file bytes across the 3 pinned shards (storage, not RAM) | 32,897,838,496 |
 
 `state_allocation_bytes` equals `152,707,080 + 40*size_of::<Qwen4LayerState>() + 4 + size_of::<PleState>()` on the target ABI (exact value exposed by `Qwen4HybridState::allocation_bytes`). Tokenizer, active weights and per-shard hot pages are added from `Qwen4MemoryInputs`; tests verify a concrete example's total and page rounding.
+
+Workspace totals now include one preallocated `QuantScratch` per shared block workspace for raw quantized `Qwen4LinearWeight` matvecs (GDN 25,408 + QSA 25,408 + PLE 12,704 + HC 50,816 + MoE 12,704 = 127,040 B at these dimensions; AArch64 formula, see `QuantScratch::bytes_for`). The mixed-quant split-GGUF binding also owns about 3.23 MiB of metadata at real dimensions (adjusted zero-centred norm vectors, per-layer expert streaming scratch/counters and the output-projection scratch), with no large tensor copies; see [`QUANT_BINDING.md`](QUANT_BINDING.md).
 
 ## Explicitly unsupported paths
 
@@ -84,7 +86,7 @@ Outcomes:
 
 ## Remaining work
 
-* Weights are still FP32 kernel views; real Q4_K_M Q8_0/BF16/F32/Q4_K wrapping and tiny complete-model wiring are I01.
+* Kernel weight views support both dense FP32 and zero-copy quantized tensors; mixed-quant split-GGUF binding is implemented and synthetically verified in [`QUANT_BINDING.md`](QUANT_BINDING.md), while real-checkpoint execution remains I02/I03 work.
 * `tokenizer_bytes` and `active_weight_bytes` are explicit planning inputs; the I01/CLI path must supply measured/conservative values from the loaded tokenizer and split shard policy. No full 30.6 GiB download/run was done for Q11.
 * No generation/logits/sampler integration yet; generation remains disabled.
 * Exact rollback of recurrent/convolution/PLE state is not implemented; speculative decoding stays disabled.

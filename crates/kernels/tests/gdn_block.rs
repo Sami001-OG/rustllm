@@ -101,15 +101,15 @@ fn gdn_block_matches_q03_fixture_stages_prefix_continuation_reset() {
     let norm_weight = flatten(&w["norm.weight"]);
     let out_proj = flatten(&w["out_proj.weight"]);
     let weights = GdnBlockWeights {
-        in_proj_qkv: &in_proj_qkv,
-        in_proj_z: &in_proj_z,
-        in_proj_b: &in_proj_b,
-        in_proj_a: &in_proj_a,
+        in_proj_qkv: (&in_proj_qkv[..]).into(),
+        in_proj_z: (&in_proj_z[..]).into(),
+        in_proj_b: (&in_proj_b[..]).into(),
+        in_proj_a: (&in_proj_a[..]).into(),
         conv1d: &conv1d,
         dt_bias: &dt_bias,
         a_log: &a_log,
         norm_weight: &norm_weight,
-        out_proj: &out_proj,
+        out_proj: (&out_proj[..]).into(),
     };
 
     let prefix = flatten(&fixture["inputs"]["hidden_prefix"]);

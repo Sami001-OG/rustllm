@@ -183,12 +183,12 @@ fn qwen4_ple_matches_q03_fixture_rows_and_stages_prefix_continuation_reset() {
     let norm_conv = flatten_f32(&w["norm_conv.weight"]);
     let conv1d = flatten_f32(&w["conv1d.weight"]);
     let weights = PleBlockWeights {
-        key_proj: &key_proj,
-        value_proj: &value_proj,
+        key_proj: (&key_proj[..]).into(),
+        value_proj: (&value_proj[..]).into(),
         norm_key: &norm_key,
         norm_query: &norm_query,
         norm_conv: &norm_conv,
-        conv1d: &conv1d,
+        conv1d: (&conv1d[..]).into(),
     };
     let prefix_tokens: Vec<u32> = flatten_u64(&fx["inputs"]["prefix_tokens"])
         .into_iter()

@@ -37,6 +37,9 @@
 //! returned recurrent state in FP32, and casts only outputs back to the input
 //! dtype. This module therefore operates entirely on `f32`.
 
+use crate::qwen4_linear::Qwen4LinearWeight;
+use crate::{ComputeContext, KernelBackend, QuantScratch};
+
 /// Shape parameters of the Gated DeltaNet recurrence.
 ///
 /// Qwen4-35B-A3B's linear-attention config gives `num_k_heads = 16`,
@@ -910,16 +913,17 @@ impl GdnBlockShape {
 ///
 /// The convolution weight is flattened `[conv_dim, conv_kernel]` row-major,
 /// matching GGUF `ssm_conv1d.weight` memory order (`ne0=conv_kernel`).
+#[derive(Clone, Copy)]
 pub struct GdnBlockWeights<'a> {
-    pub in_proj_qkv: &'a [f32],
-    pub in_proj_z: &'a [f32],
-    pub in_proj_b: &'a [f32],
-    pub in_proj_a: &'a [f32],
+    pub in_proj_qkv: Qwen4LinearWeight<'a>,
+    pub in_proj_z: Qwen4LinearWeight<'a>,
+    pub in_proj_b: Qwen4LinearWeight<'a>,
+    pub in_proj_a: Qwen4LinearWeight<'a>,
     pub conv1d: &'a [f32],
     pub dt_bias: &'a [f32],
     pub a_log: &'a [f32],
     pub norm_weight: &'a [f32],
-    pub out_proj: &'a [f32],
+    pub out_proj: Qwen4LinearWeight<'a>,
 }
 
 /// Persistent state of one Gated DeltaNet block: FP32 recurrent state plus the
@@ -988,6 +992,8 @@ pub struct GdnWorkspace {
     core: Vec<f32>,
     normed: Vec<f32>,
     delta: Vec<f32>,
+    ctx: ComputeContext,
+    quant: QuantScratch,
 }
 
 impl GdnWorkspace {
@@ -997,6 +1003,10 @@ impl GdnWorkspace {
         let conv_dim = shape.conv_dim();
         let vtotal = shape.value_total();
         let qn_len = t * shape.num_v_heads * shape.key_dim;
+        let max_cols = shape.hidden_size.max(vtotal);
+        let ctx = ComputeContext::new(KernelBackend::Auto, 1)
+            .expect("single-threaded GDN compute context");
+        let quant = QuantScratch::new(max_cols, 1);
         Self {
             shape,
             max_tokens,
@@ -1011,6 +1021,8 @@ impl GdnWorkspace {
             core: vec![0.0; t * vtotal],
             normed: vec![0.0; t * vtotal],
             delta: vec![0.0; shape.value_dim],
+            ctx,
+            quant,
         }
     }
 
@@ -1040,6 +1052,7 @@ impl GdnWorkspace {
             + 2 * (t * value_total)
             + vd;
         elems * core::mem::size_of::<f32>()
+            + QuantScratch::bytes_for(shape.hidden_size.max(value_total), 1)
     }
 
     pub fn scratch_bytes(&self) -> usize {
@@ -1054,7 +1067,7 @@ impl GdnWorkspace {
             + self.core.len()
             + self.normed.len()
             + self.delta.len();
-        elems * core::mem::size_of::<f32>()
+        elems * core::mem::size_of::<f32>() + self.quant.bytes()
     }
 }
 
@@ -1094,21 +1107,25 @@ fn softplus_f32(x: f32) -> f32 {
     }
 }
 
-fn linear_into(x: &[f32], weight: &[f32], out: &mut [f32], tokens: usize, rows_out: usize, cols: usize) {
-    assert_eq!(weight.len(), rows_out * cols, "linear weight length");
+fn linear_into(
+    x: &[f32],
+    weight: &Qwen4LinearWeight<'_>,
+    out: &mut [f32],
+    tokens: usize,
+    rows_out: usize,
+    cols: usize,
+    ctx: &ComputeContext,
+    scratch: &mut QuantScratch,
+) {
+    assert!(weight.is_shape(rows_out, cols), "linear weight shape");
     assert_eq!(x.len(), tokens * cols, "linear input length");
     assert_eq!(out.len(), tokens * rows_out, "linear output length");
     for t in 0..tokens {
         let xt = &x[t * cols..(t + 1) * cols];
         let ot = &mut out[t * rows_out..(t + 1) * rows_out];
-        for o in 0..rows_out {
-            let w = &weight[o * cols..(o + 1) * cols];
-            let mut acc = 0.0f32;
-            for i in 0..cols {
-                acc += w[i] * xt[i];
-            }
-            ot[o] = acc;
-        }
+        weight
+            .matvec(ctx, xt, ot, scratch)
+            .expect("GDN linear matvec failed");
     }
 }
 
@@ -1172,21 +1189,57 @@ pub fn gdn_block_forward<'a>(
         };
     }
 
-    assert_eq!(weights.in_proj_qkv.len(), conv_dim * h, "in_proj_qkv length");
-    assert_eq!(weights.in_proj_z.len(), value_total * h, "in_proj_z length");
-    assert_eq!(weights.in_proj_b.len(), vh * h, "in_proj_b length");
-    assert_eq!(weights.in_proj_a.len(), vh * h, "in_proj_a length");
+    assert!(weights.in_proj_qkv.is_shape(conv_dim, h), "in_proj_qkv shape");
+    assert!(weights.in_proj_z.is_shape(value_total, h), "in_proj_z shape");
+    assert!(weights.in_proj_b.is_shape(vh, h), "in_proj_b shape");
+    assert!(weights.in_proj_a.is_shape(vh, h), "in_proj_a shape");
     assert_eq!(weights.conv1d.len(), conv_dim * conv_kernel, "conv1d length");
     assert_eq!(weights.dt_bias.len(), vh, "dt_bias length");
     assert_eq!(weights.a_log.len(), vh, "a_log length");
     assert_eq!(weights.norm_weight.len(), vd, "norm_weight length");
-    assert_eq!(weights.out_proj.len(), h * value_total, "out_proj length");
+    assert!(weights.out_proj.is_shape(h, value_total), "out_proj shape");
 
     // 1. Input projections.
-    linear_into(hidden, weights.in_proj_qkv, &mut workspace.proj_qkv[..tokens * conv_dim], tokens, conv_dim, h);
-    linear_into(hidden, weights.in_proj_z, &mut workspace.z[..tokens * value_total], tokens, value_total, h);
-    linear_into(hidden, weights.in_proj_b, &mut workspace.beta[..tokens * vh], tokens, vh, h);
-    linear_into(hidden, weights.in_proj_a, &mut workspace.g[..tokens * vh], tokens, vh, h);
+    linear_into(
+        hidden,
+        &weights.in_proj_qkv,
+        &mut workspace.proj_qkv[..tokens * conv_dim],
+        tokens,
+        conv_dim,
+        h,
+        &workspace.ctx,
+        &mut workspace.quant,
+    );
+    linear_into(
+        hidden,
+        &weights.in_proj_z,
+        &mut workspace.z[..tokens * value_total],
+        tokens,
+        value_total,
+        h,
+        &workspace.ctx,
+        &mut workspace.quant,
+    );
+    linear_into(
+        hidden,
+        &weights.in_proj_b,
+        &mut workspace.beta[..tokens * vh],
+        tokens,
+        vh,
+        h,
+        &workspace.ctx,
+        &mut workspace.quant,
+    );
+    linear_into(
+        hidden,
+        &weights.in_proj_a,
+        &mut workspace.g[..tokens * vh],
+        tokens,
+        vh,
+        h,
+        &workspace.ctx,
+        &mut workspace.quant,
+    );
     for t in 0..tokens {
         for v in 0..vh {
             let idx = t * vh + v;
@@ -1314,18 +1367,16 @@ pub fn gdn_block_forward<'a>(
     }
     {
         let normed = &workspace.normed[..tokens * value_total];
-        for t in 0..tokens {
-            let xt = &normed[t * value_total..(t + 1) * value_total];
-            let ot = &mut out[t * h..(t + 1) * h];
-            for o in 0..h {
-                let w = &weights.out_proj[o * value_total..(o + 1) * value_total];
-                let mut acc = 0.0f32;
-                for i in 0..value_total {
-                    acc += w[i] * xt[i];
-                }
-                ot[o] = acc;
-            }
-        }
+        linear_into(
+            normed,
+            &weights.out_proj,
+            out,
+            tokens,
+            h,
+            value_total,
+            &workspace.ctx,
+            &mut workspace.quant,
+        );
     }
 
     GdnBlockStages {

@@ -58,14 +58,14 @@ fn qwen4_hc_prepare_join_and_final_mixer_do_not_allocate() {
     let inject = fill(hc * hc_dim, 0.4);
     let combine = Qwen4HcWeights {
         hc_norm: &hc_norm,
-        down: &down,
-        up: &up,
-        block_inject: Some(&inject),
+        down: (&down[..]).into(),
+        up: (&up[..]).into(),
+        block_inject: Some((&inject[..]).into()),
     };
     let mixer = Qwen4HcWeights {
         hc_norm: &hc_norm,
-        down: &down,
-        up: &up,
+        down: (&down[..]).into(),
+        up: (&up[..]).into(),
         block_inject: None,
     };
     let tokens = 3usize;
