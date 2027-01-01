@@ -30,8 +30,10 @@ jobs:
         run: |
           cargo test --locked -p rustllm-kernels --release --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe
           cargo test --locked -p rustllm-core --release --features qwen4
+          cargo test --locked -p rustllm-cli --release --features qwen4,bench-trace --test qwen4_cli
           cargo clippy --locked -p rustllm-kernels --features gdn,qwen4-qsa,qwen4-hc,qwen4-ple,qwen4-moe --all-targets -- -D warnings
           cargo clippy --locked -p rustllm-core --features qwen4 --all-targets -- -D warnings
+          cargo clippy --locked -p rustllm-cli --features qwen4,bench-trace --all-targets -- -D warnings
       - name: M02 MoE trace feature tests and clippy
         run: |
           cargo test --locked -p rustllm-core --release --features moe-trace --test moe_trace --test moe_trace_zero_alloc --test moe

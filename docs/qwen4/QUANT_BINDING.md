@@ -2,7 +2,7 @@
 
 Status: **DONE — Qwen4 Q4_K_M tensor binding (`Qwen4SplitWeights` / `Qwen4QuantExperts`) is implemented behind the single opt-in `rustllm-core/qwen4` feature and verified on a synthetic quantized split-GGUF fixture against an equivalent fully dequantized FP32 model within a predeclared quantized tolerance, with a zero-allocation forward/sampling harness and explicit layout/split error tests.**
 
-Real Qwen4-35B-A3B weights are **not** downloaded or executed locally. I02/I03 real-checkpoint execution remains **BLOCKED: infrastructure**; CLI generation remains disabled and this task makes no real-model parity, tokenizer, or speed claim.
+Real Qwen4-35B-A3B weights are **not** downloaded or executed locally. I02/I03 real-checkpoint execution remains **BLOCKED: infrastructure**. Opt-in CLI `run`/`logits` wiring over this binding is implemented separately and verified on a synthetic split fixture ([`CLI_WIRING.md`](CLI_WIRING.md)); this task makes no real-model parity, tokenizer, or speed claim.
 
 ## Bound tensors and layouts
 
@@ -90,5 +90,5 @@ Outcomes (recorded on 2027-01-01):
 ## Memory behaviour and remaining work
 
 - All large weights (Q4_K/Q8_0/BF16 matrices, F32 tensors, Q4_K experts, IQ4_NL table) remain borrowed from split shard mappings. Binding copies only adjusted norm vectors (about 2.65 MiB at real Qwen4 dimensions: `2,783,232` bytes), per-layer expert scratch/call counters (~0.56 MiB for 40 layers at real dimensions) and creates small block scratch in the runtime/model; no 10+ GiB dense or 120 GiB all-expert FP32 expansion exists.
-- Real Q4_K_M remains 30.64 GiB on disk and is not fetched. Full real-model parity with pinned Transformers, tokenizer IDs, CLI generation, hosted fixed-RAM behavior, batch/threaded quantized prefill optimization, GPU offload and rollback/speculation remain blocked or out of scope for this prerequisite. Quantized matvec currently runs one token at a time per projection via the existing raw kernels; batching/fusion is follow-up performance work.
+- Real Q4_K_M remains 30.64 GiB on disk and is not fetched. Full real-model parity with pinned Transformers, real tokenizer IDs, hosted fixed-RAM behavior, batch/threaded quantized prefill optimization, GPU offload and rollback/speculation remain blocked or out of scope for this prerequisite; experimental opt-in CLI wiring on a synthetic split fixture is recorded in [`CLI_WIRING.md`](CLI_WIRING.md). Quantized matvec currently runs one token at a time per projection via the existing raw kernels; batching/fusion is follow-up performance work.
 - Hosted I02 remains **BLOCKED: infrastructure**; D02+ DeepSeek full-model validation remains **BLOCKED: storage/infrastructure**.

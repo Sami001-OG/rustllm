@@ -19,6 +19,10 @@ name = "uniffi-bindgen"
 path = "src/uniffi_bindgen.rs"
 required-features = ["uniffi"]
 
+[[test]]
+name = "qwen4_cli"
+required-features = ["qwen4", "bench-trace"]
+
 [features]
 default = []
 cuda = ["dep:rustllm-gpu-cuda", "rustllm-gpu-cuda/cuda"]
@@ -31,6 +35,9 @@ bench-trace = []
 # Opt-in M03/M04 experimental MoE expert page-retention policy switch.
 # Kept off by default so the default CPU CLI binary/size is unchanged.
 moe-page-policy = ["rustllm-core/moe-page-policy"]
+# Opt-in experimental Qwen4 split-GGUF generation/logits path.
+# Kept off by default so the default CPU CLI binary/size is unchanged.
+qwen4 = ["rustllm-core/qwen4", "rustllm-tokenizer/qwen4"]
 
 [dependencies]
 rustllm-core = { path = "../core" }

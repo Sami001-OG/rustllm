@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: M04 local paired-benchmark/repetition support is DONE (actual M04 fixed-cap measurement and M05 remain BLOCKED: infrastructure). I03 real Qwen4 hosted execution remains BLOCKED: infrastructure (mixed-quant binding prerequisite DONE); R01/R03 wait for real evidence; D02+ DeepSeek full-model validation remains BLOCKED: storage/infrastructure. Next local independent options: strengthen R02/R03 documentation/prep, M05 harness prep after M04, or other non-blocked follow-up.
+NEXT: I03 local prerequisites are DONE (mixed-quant binding + opt-in CLI run/logits on a synthetic split fixture); real Qwen4 checkpoint/tokenizer/Transformers parity and hosted execution remain BLOCKED: infrastructure. M04 local harness is DONE but real fixed-cap M04/M05 measurements are BLOCKED: infrastructure; D02+ DeepSeek full-model validation remains BLOCKED: storage/infrastructure. Continue independent local work as available (e.g. further R02/R03 hardening or synthetic DeepSeek format prerequisites).
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -545,4 +545,30 @@ Remaining risk or blocker:
 - Actual M04 measurement (at least 6 real fixed-cap pairs + old/new + plain stream + llama.cpp) remains BLOCKED: infrastructure and must be executed on an authorized free Linux cgroup v2 host; M05 waits for real M04 evidence and OLMoE artifact. No policy performance/quality claim is made from mocks.
 - large-model.yml not wired to launch paired_memory.py in this local-only task; documented invocation must be added when hosted execution is available.
 NEXT: M05/M04 hosted remain BLOCKED: infrastructure; consider local R03/prep or R02 follow-ups independent of hosted evidence; D02+ DeepSeek full-model BLOCKED: storage/infrastructure.
+```
+
+```text
+Task / status / date: I03 local prerequisite — opt-in Qwen4 CLI run/logits wiring / DONE locally; real I03 BLOCKED: infrastructure / 2027-01-01
+Base commit and branch: 3d7867b (M04 local support) / qwen4-q01-checkpoint
+Files changed: crates/cli/{Cargo.toml,src/main.rs,tests/qwen4_cli.rs}, scripts/qwen4_synthetic_cli_fixture.py, .github/workflows/ci.yml, docs/qwen4/{CLI_WIRING,COMPATIBILITY,QUANT_BINDING,MODEL_TINY,HOSTED_FEASIBILITY}.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Generated synthetic split GGUF via scripts/qwen4_synthetic_cli_fixture.py: 57-tensor tiny Qwen4 Q4_K_M-layout fixture (same types/dims as core quant tests) + minimal 128-token GPT-2 tokenizer subset (ASCII prompt "hi" -> [104,105]); not real Qwen4 tokenizer/checkpoint. No real model downloaded/executed.
+- Uses Q04 SplitGguf/Qwen4Config, mixed binding from 4f52d7e, Qwen4RuntimeState/Qwen4Model forward_chunk, and opt-in rustllm-cli/qwen4 feature (core/qwen4 + tokenizer/qwen4).
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-cli --release --features qwen4,bench-trace --test qwen4_cli -> EXIT=0; 1 test passed (tokenize IDs, run --token-trace deterministic stdout/IDs/stats, logits token/prompt byte-identical 512-byte finite output and top token == first greedy token, unsupported-option exit code 2 checks).
+- cargo clippy --locked -p rustllm-cli --features qwen4,bench-trace --all-targets -- -D warnings -> clean.
+- Manual synthetic CLI smoke: tokenize [104,105]; run -p hi -n 5 --temp 0 --ctx-size 32 --stats --token-trace -> generated IDs [80,68,36,72,33], stdout hex 50 44 24 48 21 0a, stats prompt_tokens=2 threads=1 backend=Qwen4CPU kv=FP32 ctx=32; logits --tokens 104,105 -> tokens=2 ids=[104,105], top5 first token 80, 128 finite f32 (512 B), byte-identical to logits -p hi; errors for --stream-weights, --kv-cache q8_0, --ctx-size 128 (>64), --speculate-ngram, --gpu-strict all exit 2 with explicit messages.
+- cargo build --locked --release -p rustllm-cli --features qwen4,bench-trace --bin rustllm -> optional feature binary 944,392 B (separate optional size, exceeds default AArch64 budget); subsequent default cargo build --locked --release -p rustllm-cli --bin rustllm -> target/release/rustllm 761,352 B unchanged (within 920,000 B default budget).
+- cargo test --locked --workspace --release -> EXIT=0; cargo clippy --locked --workspace --all-targets -- -D warnings -> EXIT=0.
+- CI: added CLI qwen4_cli test + CLI feature Clippy to existing Qwen4 optional-feature step (workflow not executed remotely in this session).
+- Skips/not run: real Qwen4 checkpoint/tokenizer/official Transformers parity, hosted I02/I03 generation, Qwen4 memory ladder I04/I05; x86_64 sizes not locally remeasured.
+Expected vs observed; first discrepancy if any:
+- CLI detects qwen4exp from supplied first shard, uses SplitGguf::open_first, validates config/layout/binding, tokenizes from primary shard, prefills in chunks <=32, decodes one token at a time, supports sampling/stops/chat/stats/bench-trace token trace, and logits command with minimal runtime context.
+- Unsupported options are rejected explicitly (stream-weights, generic max-ram/vram, draft/spec, moe-cache, non-F16 kv-cache, GPU/gpu-strict/fixed GPU layers).
+- Initial CLI test failure was only stderr timing equality assertion (timing numbers naturally vary); changed test to assert deterministic stdout/token trace and stats field presence. No CLI/model math discrepancy.
+- First manual smoke stats lines initially printed `loaded in` after prefill; moved before prefill to match generic CLI ordering.
+Remaining risk or blocker:
+- Real Qwen4-35B-A3B Q4_K_M and official Qwen4Tokenizer/Transformers reference cannot be executed locally (I02/I03 BLOCKED: infrastructure); synthetic GPT-2 tokenizer only validates plumbing, not real tokenizer/chat-template parity or real-model tolerances.
+- Qwen4 CLI path is single-threaded per-token prefill/decode; batched/fused quantized kernels and I05 performance work remain pending; rollback/speculation/GPU explicitly unsupported. I04 memory ladder and M04/M05 real measurements remain BLOCKED: infrastructure; D02+ DeepSeek full-model remains BLOCKED: storage/infrastructure.
+NEXT: real Qwen4 hosted validation (I02/I03/I04/I05) remains BLOCKED: infrastructure; local independent work can continue on R02/R03 hardening or synthetic DeepSeek format/kernel prerequisites without claiming blocked real-model evidence.
 ```

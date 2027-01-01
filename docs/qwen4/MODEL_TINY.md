@@ -70,6 +70,6 @@ Outcomes:
 ## Limitations / remaining work
 
 - The independent composite fixture validates dense FP32 equations. Mixed-quant Q4_K/Q8_0/BF16/F32/IQ4_NL split-GGUF binding is implemented separately (`qwen4_split_weights`) and verified against an equivalent dequantized FP32 model on a synthetic quantized fixture within a predeclared quantized tolerance; see [`QUANT_BINDING.md`](QUANT_BINDING.md). The real Q4_K_M checkpoint is not downloaded or executed locally (I02 BLOCKED: infrastructure).
-- CLI generation remains disabled; tokenizer/CLI wiring, real checkpoint loading and full hosted parity are later integration/hosted tasks (I02/I03).
+- The default CLI build has no Qwen4 generation path; opt-in `rustllm-cli/qwen4` `run`/`logits` wiring over split GGUFs is implemented and synthetically tested ([`CLI_WIRING.md`](CLI_WIRING.md)). Real Qwen4 checkpoint/tokenizer parity and hosted I02/I03 remain the blockers.
 - Rollback/speculation remains explicitly rejected for Qwen4; GPU execution remains unsupported and rejected.
 - Official Transformers execution with torch was unavailable locally; the independent fixture is a NumPy transcription of the pinned equations (existing Q03 caveat).

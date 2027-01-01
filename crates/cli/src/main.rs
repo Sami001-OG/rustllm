@@ -29,6 +29,11 @@ use rustllm_core::{
 };
 use rustllm_kernels::{KernelBackend, RopeLayout};
 use rustllm_tokenizer::Tokenizer;
+#[cfg(feature = "qwen4")]
+use rustllm_core::{
+    validate_qwen4_execution_path, Qwen4Config, Qwen4Model, Qwen4RuntimeState,
+    Qwen4SplitWeights, SplitGguf,
+};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -774,6 +779,10 @@ fn cmd_inspect(a: &Args) -> Result<(), String> {
 
 #[inline(never)]
 fn cmd_logits(a: &Args) -> Result<(), String> {
+    #[cfg(feature = "qwen4")]
+    if qwen4_path_requested(a)? {
+        return cmd_logits_qwen4(a);
+    }
     let repack = if a.stream_weights {
         RepackMode::Stream
     } else if a.no_repack {
@@ -1365,8 +1374,376 @@ impl BenchmarkTokenTrace {
     }
 }
 
+#[cfg(feature = "qwen4")]
+fn qwen4_path_requested(a: &Args) -> Result<bool, String> {
+    let gguf = GgufFile::open(a.model()?, a.alignment()).map_err(err_string)?;
+    Ok(gguf.get_str_opt("general.architecture") == Some("qwen4exp"))
+}
+
+#[cfg(feature = "qwen4")]
+fn validate_qwen4_cli_flags(a: &Args) -> Result<(), String> {
+    if a.stream_weights {
+        return Err("qwen4: --stream-weights is not supported by the experimental Qwen4 split path".into());
+    }
+    if a.max_ram_mb.is_some() || a.max_vram_mb.is_some() {
+        return Err("qwen4: generic --max-ram/--max-vram planning is not supported; use cgroup limits for memory tests".into());
+    }
+    if a.draft_model.is_some() || a.speculate_ngram {
+        return Err("qwen4: speculative decoding and draft models are not supported".into());
+    }
+    if a.moe_cache_mb.is_some() {
+        return Err("qwen4: --moe-cache-mb is not applicable".into());
+    }
+    if a.kv_cache != KvCacheDtype::F16 {
+        return Err("qwen4: hybrid state/KV memory is fixed FP32/F16; other --kv-cache modes are unsupported".into());
+    }
+    if a.gpu_strict {
+        return Err("qwen4: GPU execution is not implemented; use the CPU-only path with --gpu-layers off".into());
+    }
+    let gpu_probe = probe_cli_gpu(a)?;
+    validate_qwen4_execution_path(
+        gpu_probe.is_some(),
+        a.gpu_layers,
+        a.draft_model.is_some() || a.speculate_ngram,
+    )
+    .map_err(err_string)?;
+    Ok(())
+}
+
+#[cfg(feature = "qwen4")]
+fn qwen4_prompt_ids(a: &Args, tok: &Tokenizer, model_name: &str) -> Result<Vec<u32>, String> {
+    let mut prompt = a.prompt_text()?;
+    if a.chat {
+        prompt = format_chat_prompt(tok, model_name, &prompt, a.system.as_deref());
+    }
+    let ids = tok.encode_ex(&prompt, a.parse_special);
+    if ids.is_empty() {
+        return Err("prompt produced zero tokens".into());
+    }
+    Ok(ids)
+}
+
+#[cfg(feature = "qwen4")]
+#[allow(clippy::too_many_arguments)]
+fn qwen4_prefill(
+    model: &Qwen4Model<'_>,
+    runtime: &mut Qwen4RuntimeState,
+    prompt_ids: &[u32],
+    chunk: usize,
+    logits: &mut [f32],
+    vocab: usize,
+) -> Result<(), String> {
+    let chunk = chunk.max(1);
+    let mut pos = 0usize;
+    let mut last_offset = 0usize;
+    while pos < prompt_ids.len() {
+        let n = (prompt_ids.len() - pos).min(chunk);
+        let end = pos + n;
+        model
+            .forward_chunk(
+                runtime,
+                &prompt_ids[pos..end],
+                &mut logits[..n * vocab],
+                None,
+            )
+            .map_err(err_string)?;
+        last_offset = (n - 1) * vocab;
+        pos = end;
+    }
+    logits.copy_within(last_offset..last_offset + vocab, 0);
+    Ok(())
+}
+
+#[cfg(feature = "qwen4")]
+fn cmd_run_qwen4(a: &Args) -> Result<(), String> {
+    validate_qwen4_cli_flags(a)?;
+    let command_start = Instant::now();
+    let load_start = Instant::now();
+    let split = SplitGguf::open_first(a.model()?, a.alignment()).map_err(err_string)?;
+    let cfg = Qwen4Config::from_shards(&split).map_err(err_string)?;
+    let bound = Qwen4SplitWeights::from_split(&cfg, &split).map_err(err_string)?;
+    let tok = Tokenizer::from_gguf(split.primary()).map_err(err_string)?;
+    let model_name = split.primary().get_str_opt("general.name").unwrap_or("");
+    if a.ctx_size == 0 {
+        return Err("--ctx-size must be positive".into());
+    }
+    if a.ctx_size > cfg.n_ctx_train {
+        return Err(format!(
+            "--ctx-size {} exceeds Qwen4 training context {}",
+            a.ctx_size, cfg.n_ctx_train
+        ));
+    }
+    let max_seq = a.ctx_size;
+    let prompt_ids = qwen4_prompt_ids(a, &tok, model_name)?;
+    if prompt_ids.len() > max_seq {
+        return Err(format!(
+            "prompt tokens {} exceed context capacity {}",
+            prompt_ids.len(),
+            max_seq
+        ));
+    }
+    let load_elapsed = load_start.elapsed();
+    let vocab = cfg.n_vocab;
+    let mut stops = a.stops.clone();
+    let specials: Vec<String> = tok.special_tokens().map(|(s, _)| s.to_string()).collect();
+    if a.chat {
+        for s in ["<|im_end|>", "<|eot_id|>"] {
+            if specials.iter().any(|x| x == s) && !stops.iter().any(|x| x == s) {
+                stops.push(s.to_string());
+            }
+        }
+    }
+    let mut stop_tokens: Vec<u32> = tok.eos_token_ids().to_vec();
+    stop_tokens.extend_from_slice(&a.stop_tokens);
+    let params = SampleParams {
+        temperature: a.temp,
+        top_k: a.top_k,
+        top_p: a.top_p,
+        min_p: a.min_p,
+        repeat_penalty: a.repeat_penalty,
+        repeat_last_n: a.repeat_last_n,
+        presence_penalty: a.presence_penalty,
+        frequency_penalty: a.frequency_penalty,
+        seed: a.seed,
+    };
+    let mut runtime =
+        Qwen4RuntimeState::new(&cfg, max_seq, a.prefill_batch).map_err(err_string)?;
+    let chunk = runtime.max_batch().min(32).max(1);
+    let mut logits = Vec::new();
+    logits
+        .try_reserve_exact(chunk * vocab)
+        .map_err(|_| format!("failed to allocate {} logits floats", chunk * vocab))?;
+    logits.resize(chunk * vocab, 0.0);
+    let mut sampling = SamplingScratch::try_new(vocab).map_err(err_string)?;
+    let mut rng = Rng::new(a.seed);
+    let mut history = prompt_ids.clone();
+    history
+        .try_reserve(a.n_predict.saturating_add(16))
+        .map_err(|_| "failed to reserve generation history".to_string())?;
+
+    if a.stats {
+        eprintln!(
+            "loaded in {:.1} ms | prompt_tokens={} | threads=1 backend=Qwen4CPU kv=FP32 ctx={}",
+            load_elapsed.as_secs_f64() * 1000.0,
+            prompt_ids.len(),
+            max_seq
+        );
+    }
+    bound
+        .with_model(&cfg, |model| -> Result<(), String> {
+            let t_start = Instant::now();
+            qwen4_prefill(
+                model,
+                &mut runtime,
+                &prompt_ids,
+                chunk,
+                &mut logits,
+                vocab,
+            )?;
+            let prefill_done = Instant::now();
+            #[cfg(feature = "bench-trace")]
+            let mut token_trace = a
+                .token_trace
+                .as_deref()
+                .map(|_| BenchmarkTokenTrace::new(&prompt_ids));
+            if a.n_predict == 0 {
+                #[cfg(feature = "bench-trace")]
+                if let (Some(path), Some(trace)) = (a.token_trace.as_deref(), token_trace.as_ref()) {
+                    trace.write_json(path)?;
+                }
+                return Ok(());
+            }
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            let mut stream = StopStream::new(stops.iter().map(|s| s.as_bytes()));
+            let mut token = sample_token_with_history(
+                &logits[..vocab],
+                &history,
+                &params,
+                &mut sampling,
+                &mut rng,
+            );
+            let t_first = Instant::now();
+            let mut generated = 0usize;
+            for step in 0..a.n_predict {
+                if stop_tokens.contains(&token) {
+                    #[cfg(feature = "bench-trace")]
+                    if let Some(trace) = token_trace.as_mut() {
+                        trace.stopped_on_eog = true;
+                        trace.eog_token = Some(token);
+                        trace.stop_reason = "eog";
+                    }
+                    break;
+                }
+                generated += 1;
+                #[cfg(feature = "bench-trace")]
+                if let Some(trace) = token_trace.as_mut() {
+                    trace.generated_ids.push(token);
+                }
+                if tok.is_special(token) {
+                    // Non-stop control tokens are not part of user-visible text.
+                } else if let Some(bytes) = tok.token_bytes(token) {
+                    let (text, hit) = stream.feed(bytes);
+                    if !text.is_empty() {
+                        out.write_all(text.as_bytes()).map_err(err_string)?;
+                        out.flush().map_err(err_string)?;
+                    }
+                    if hit {
+                        #[cfg(feature = "bench-trace")]
+                        if let Some(trace) = token_trace.as_mut() {
+                            trace.stop_reason = "stop_sequence";
+                        }
+                        break;
+                    }
+                }
+                if step + 1 == a.n_predict {
+                    break;
+                }
+                if runtime.position() >= max_seq {
+                    #[cfg(feature = "bench-trace")]
+                    if let Some(trace) = token_trace.as_mut() {
+                        trace.stop_reason = "context_limit";
+                    }
+                    break;
+                }
+                history.push(token);
+                model
+                    .forward_chunk(&mut runtime, &[token], &mut logits[..vocab], None)
+                    .map_err(err_string)?;
+                token = sample_token_with_history(
+                    &logits[..vocab],
+                    &history,
+                    &params,
+                    &mut sampling,
+                    &mut rng,
+                );
+            }
+            let tail = stream.finish();
+            if !tail.is_empty() {
+                out.write_all(tail.as_bytes()).map_err(err_string)?;
+            }
+            out.write_all(b"\n").map_err(err_string)?;
+            out.flush().map_err(err_string)?;
+            let t_end = Instant::now();
+            #[cfg(feature = "bench-trace")]
+            if let (Some(path), Some(trace)) = (a.token_trace.as_deref(), token_trace.as_ref()) {
+                trace.write_json(path)?;
+            }
+            if a.stats {
+                let prefill_s = (prefill_done - t_start).as_secs_f64().max(1e-9);
+                let ttft_ms = (t_first - t_start).as_secs_f64() * 1000.0;
+                let load_inclusive_first_token_ms =
+                    (t_first - command_start).as_secs_f64() * 1000.0;
+                let decode_s = (t_end - t_first).as_secs_f64().max(1e-9);
+                let decode_n = generated.saturating_sub(1);
+                eprintln!(
+                    "prefill {:.1} ms ({:.1} tok/s) | TTFT {:.1} ms | decode {} tok in {:.1} ms ({:.1} tok/s) | generated {} | VmHWM {}",
+                    prefill_s * 1000.0,
+                    prompt_ids.len() as f64 / prefill_s,
+                    ttft_ms,
+                    decode_n,
+                    decode_s * 1000.0,
+                    if decode_n > 0 { decode_n as f64 / decode_s } else { 0.0 },
+                    generated,
+                    rss_kb().map(|k| format!("{:.1} MiB", k as f64 / 1024.0)).unwrap_or_else(|| "n/a".into())
+                );
+                eprintln!(
+                    "first_token: post_load_ttft {:.1} ms | load_inclusive {:.1} ms",
+                    ttft_ms,
+                    load_inclusive_first_token_ms
+                );
+            }
+            Ok(())
+        })
+        .map_err(err_string)??;
+    Ok(())
+}
+
+#[cfg(feature = "qwen4")]
+fn cmd_logits_qwen4(a: &Args) -> Result<(), String> {
+    validate_qwen4_cli_flags(a)?;
+    let split = SplitGguf::open_first(a.model()?, a.alignment()).map_err(err_string)?;
+    let cfg = Qwen4Config::from_shards(&split).map_err(err_string)?;
+    let bound = Qwen4SplitWeights::from_split(&cfg, &split).map_err(err_string)?;
+    let tok = Tokenizer::from_gguf(split.primary()).map_err(err_string)?;
+    let model_name = split.primary().get_str_opt("general.name").unwrap_or("");
+    let ids: Vec<u32> = if let Some(list) = &a.tokens {
+        let mut v = Vec::new();
+        for part in list.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            v.push(
+                p.parse::<u32>()
+                    .map_err(|_| format!("invalid token id `{p}`"))?,
+            );
+        }
+        v
+    } else {
+        qwen4_prompt_ids(a, &tok, model_name)?
+    };
+    if ids.is_empty() {
+        return Err("empty token sequence".into());
+    }
+    if ids.len() > cfg.n_ctx_train {
+        return Err(format!(
+            "token sequence {} exceeds Qwen4 training context {}",
+            ids.len(),
+            cfg.n_ctx_train
+        ));
+    }
+    let max_seq = ids.len().max(1);
+    let mut runtime = Qwen4RuntimeState::new(&cfg, max_seq, 1).map_err(err_string)?;
+    let mut logits = vec![0.0f32; cfg.n_vocab];
+    bound
+        .with_model(&cfg, |model| -> Result<(), String> {
+            for &id in &ids {
+                if id as usize >= cfg.n_vocab {
+                    return Err(format!(
+                        "token id {id} out of range for vocabulary {}",
+                        cfg.n_vocab
+                    ));
+                }
+                model
+                    .forward_chunk(&mut runtime, &[id], &mut logits, None)
+                    .map_err(err_string)?;
+            }
+            Ok(())
+        })
+        .map_err(err_string)??;
+    let mut top: Vec<(usize, f32)> = Vec::with_capacity(5);
+    for (idx, &val) in logits.iter().enumerate() {
+        let pos = top
+            .iter()
+            .position(|&(_, cur)| val > cur)
+            .unwrap_or(top.len());
+        if pos < 5 {
+            if top.len() == 5 {
+                top.pop();
+            }
+            top.insert(pos, (idx, val));
+        }
+    }
+    println!("tokens={} ids={ids:?}\ntop5={top:?}", ids.len());
+    let out_path = a.output.as_deref().unwrap_or("logits.bin");
+    let mut f = File::create(out_path).map_err(|e| format!("failed to create `{out_path}`: {e}"))?;
+    let mut bytes = Vec::with_capacity(logits.len() * 4);
+    for v in &logits {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    f.write_all(&bytes)
+        .map_err(|e| format!("failed to write `{out_path}`: {e}"))?;
+    eprintln!("wrote {} f32 logits to {}", logits.len(), out_path);
+    Ok(())
+}
+
 #[inline(never)]
 fn cmd_run(a: &Args) -> Result<(), String> {
+    #[cfg(feature = "qwen4")]
+    if qwen4_path_requested(a)? {
+        return cmd_run_qwen4(a);
+    }
     let command_start = Instant::now();
     let gpu_probe = probe_cli_gpu(a)?;
     let want_gpu = gpu_probe.is_some();
