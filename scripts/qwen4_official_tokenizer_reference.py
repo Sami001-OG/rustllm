@@ -272,6 +272,20 @@ def write_tsv(cases: dict, path: Path) -> None:
                     ",".join(map(str, seg["ids"])),
                 )
             )
+        system = next(
+            (m["content"] for m in chat["messages"] if m.get("role") == "system"), None
+        )
+        prompt = next(m["content"] for m in chat["messages"] if m.get("role") == "user")
+        effort = chat["kwargs"].get("reasoning_effort") or "high"
+        lines.append(
+            "chat\t{}\t{}\t{}\t{}\t{}".format(
+                chat["name"],
+                effort,
+                "" if system is None else system.encode("utf-8").hex(),
+                prompt.encode("utf-8").hex(),
+                ",".join(map(str, chat["ids"])),
+            )
+        )
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

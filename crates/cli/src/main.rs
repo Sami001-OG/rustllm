@@ -111,6 +111,10 @@ PACK OPTIONS:
 const BENCH_TRACE_USAGE: &str =
     "      --token-trace PATH  Write opt-in benchmark sampled token-ID trace JSON\n";
 
+#[cfg(feature = "qwen4")]
+const QWEN4_USAGE: &str =
+    "      --reasoning-effort MODE  Qwen4 chat reasoning effort: xhigh, high (default), low, off\n";
+
 #[cfg(feature = "moe-page-policy")]
 const MOE_PAGE_POLICY_USAGE: &str =
     "      --moe-page-policy-hot-mb MB  Experimental MoE expert page retention (per-layer owned-page budget; requires --stream-weights)\n";
@@ -192,6 +196,8 @@ struct Args {
     token_trace: Option<String>,
     #[cfg(feature = "moe-page-policy")]
     moe_page_policy_hot_mb: Option<u64>,
+    #[cfg(feature = "qwen4")]
+    reasoning_effort: Option<String>,
 }
 
 impl Default for Args {
@@ -245,6 +251,8 @@ impl Default for Args {
             token_trace: None,
             #[cfg(feature = "moe-page-policy")]
             moe_page_policy_hot_mb: None,
+            #[cfg(feature = "qwen4")]
+            reasoning_effort: None,
         }
     }
 }
@@ -338,6 +346,8 @@ fn parse_args() -> Result<Option<Args>, String> {
             print!("{BENCH_TRACE_USAGE}");
             #[cfg(feature = "moe-page-policy")]
             print!("{MOE_PAGE_POLICY_USAGE}");
+            #[cfg(feature = "qwen4")]
+            print!("{QWEN4_USAGE}");
             return Ok(None);
         }
         _ => {
@@ -362,6 +372,8 @@ fn parse_args() -> Result<Option<Args>, String> {
                 print!("{BENCH_TRACE_USAGE}");
                 #[cfg(feature = "moe-page-policy")]
                 print!("{MOE_PAGE_POLICY_USAGE}");
+                #[cfg(feature = "qwen4")]
+                print!("{QWEN4_USAGE}");
                 return Ok(None);
             }
             "-m" | "--model" => a.model = Some(next_arg(&raw, &mut i, &cur)?),
@@ -459,6 +471,14 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--moe-page-policy-hot-mb" => {
                 let mb: u64 = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --moe-page-policy-hot-mb value (MiB)")?;
                 a.moe_page_policy_hot_mb = Some(mb);
+            }
+            #[cfg(feature = "qwen4")]
+            "--reasoning-effort" => {
+                let mode = next_arg(&raw, &mut i, &cur)?;
+                if !matches!(mode.as_str(), "xhigh" | "high" | "low" | "off") {
+                    return Err("--reasoning-effort must be xhigh, high, low, or off".into());
+                }
+                a.reasoning_effort = Some(mode);
             }
             "--draft-model" => {
                 a.draft_model = Some(next_arg(&raw, &mut i, &cur)?);
@@ -558,6 +578,15 @@ fn parse_args() -> Result<Option<Args>, String> {
         }
         if a.draft_model.is_some() || a.speculate_ngram {
             return Err("--moe-page-policy-hot-mb is not supported with speculative decoding".into());
+        }
+    }
+    #[cfg(feature = "qwen4")]
+    if a.reasoning_effort.is_some() {
+        if !a.chat {
+            return Err("--reasoning-effort requires --chat".into());
+        }
+        if !matches!(a.cmd, Cmd::Run | Cmd::Logits) {
+            return Err("--reasoning-effort is only supported by run/logits".into());
         }
     }
     Ok(Some(a))
@@ -782,6 +811,10 @@ fn cmd_logits(a: &Args) -> Result<(), String> {
     #[cfg(feature = "qwen4")]
     if qwen4_path_requested(a)? {
         return cmd_logits_qwen4(a);
+    }
+    #[cfg(feature = "qwen4")]
+    if a.reasoning_effort.is_some() {
+        return Err("--reasoning-effort is only supported by the experimental Qwen4 chat path".into());
     }
     let repack = if a.stream_weights {
         RepackMode::Stream
@@ -1411,12 +1444,15 @@ fn validate_qwen4_cli_flags(a: &Args) -> Result<(), String> {
 }
 
 #[cfg(feature = "qwen4")]
-fn qwen4_prompt_ids(a: &Args, tok: &Tokenizer, model_name: &str) -> Result<Vec<u32>, String> {
-    let mut prompt = a.prompt_text()?;
-    if a.chat {
-        prompt = format_chat_prompt(tok, model_name, &prompt, a.system.as_deref());
-    }
-    let ids = tok.encode_ex(&prompt, a.parse_special);
+fn qwen4_prompt_ids(a: &Args, tok: &Tokenizer, _model_name: &str) -> Result<Vec<u32>, String> {
+    let prompt = a.prompt_text()?;
+    let ids = if a.chat {
+        let effort = a.reasoning_effort.as_deref().unwrap_or("high");
+        tok.encode_qwen4_chat_prompt(&prompt, a.system.as_deref(), effort)
+            .map_err(|e| format!("qwen4 chat tokenization: {e}"))?
+    } else {
+        tok.encode_ex(&prompt, a.parse_special)
+    };
     if ids.is_empty() {
         return Err("prompt produced zero tokens".into());
     }
@@ -1743,6 +1779,10 @@ fn cmd_run(a: &Args) -> Result<(), String> {
     #[cfg(feature = "qwen4")]
     if qwen4_path_requested(a)? {
         return cmd_run_qwen4(a);
+    }
+    #[cfg(feature = "qwen4")]
+    if a.reasoning_effort.is_some() {
+        return Err("--reasoning-effort is only supported by the experimental Qwen4 chat path".into());
     }
     let command_start = Instant::now();
     let gpu_probe = probe_cli_gpu(a)?;

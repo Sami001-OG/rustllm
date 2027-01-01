@@ -109,23 +109,44 @@ fn qwen4_tokenizer_matches_official_tiktoken_reference_cases() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../docs/qwen4/fixtures/tokenizer_official_cases.tsv");
     let text = std::fs::read_to_string(&fixture).expect("read official tokenizer cases");
+    let decode_hex = |hex: &str| -> String {
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        String::from_utf8(bytes).unwrap()
+    };
     let mut checked_raw = 0usize;
     let mut checked_segments = 0usize;
+    let mut checked_chat = 0usize;
     for line in text.lines() {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let cols: Vec<&str> = line.split('\t').collect();
+        if cols.first() == Some(&"chat") {
+            assert_eq!(cols.len(), 6, "bad official chat fixture line: {line}");
+            let name = cols[1];
+            let effort = cols[2];
+            let system = if cols[3].is_empty() {
+                None
+            } else {
+                Some(decode_hex(cols[3]))
+            };
+            let prompt = decode_hex(cols[4]);
+            let expected = parse_ids(cols[5]);
+            let got = tok
+                .encode_qwen4_chat_prompt(&prompt, system.as_deref(), effort)
+                .unwrap();
+            assert_eq!(got, expected, "official chat case `{name}` mismatch");
+            checked_chat += 1;
+            continue;
+        }
         assert_eq!(cols.len(), 5, "bad official fixture line: {line}");
         let kind = cols[0];
         let name = cols[1];
         let allow_special = cols[2] == "1";
-        let hex = cols[3];
-        let bytes: Vec<u8> = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect();
-        let input = String::from_utf8(bytes).unwrap();
+        let input = decode_hex(cols[3]);
         let expected = parse_ids(cols[4]);
         let got = tok.encode_ex(&input, allow_special);
         assert_eq!(got, expected, "official case `{kind}:{name}` mismatch");
@@ -141,4 +162,5 @@ fn qwen4_tokenizer_matches_official_tiktoken_reference_cases() {
     }
     assert_eq!(checked_raw, 8, "expected eight official raw cases");
     assert_eq!(checked_segments, 36, "expected 36 official chat segments");
+    assert_eq!(checked_chat, 4, "expected four official rendered chat cases");
 }

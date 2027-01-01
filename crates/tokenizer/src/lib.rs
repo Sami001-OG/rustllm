@@ -766,6 +766,48 @@ impl Tokenizer {
         String::from_utf8_lossy(&self.decode_bytes(ids, false)).into_owned()
     }
 
+    /// Render a plain-text, single-user Qwen4 chat prompt using the official
+    /// Qwen4ChatEncoder protocol subset (reasoning-effort system instruction,
+    /// optional user system message, anti-injection data segments, assistant
+    /// generation prompt and pre-filled think tag). Scaffolding is tokenized
+    /// with special-token parsing enabled; user/system content is encoded as
+    /// ordinary data so embedded special-looking strings cannot inject control
+    /// tokens. `reasoning_effort` must be `xhigh`, `high`, `low`, or `off`.
+    #[cfg(feature = "qwen4")]
+    pub fn encode_qwen4_chat_prompt(
+        &self,
+        prompt: &str,
+        system: Option<&str>,
+        reasoning_effort: &str,
+    ) -> std::result::Result<Vec<u32>, TokenizerError> {
+        if !matches!(reasoning_effort, "xhigh" | "high" | "low" | "off") {
+            return Err(TokenizerError::Invalid(format!(
+                "unsupported Qwen4 reasoning_effort `{reasoning_effort}` (expected xhigh, high, low, or off)"
+            )));
+        }
+        let mut ids = Vec::new();
+        ids.extend(self.encode_ex("<|im_start|>system\n", true));
+        let instruction = format!("Reasoning effort is set to {reasoning_effort}.");
+        ids.extend(self.encode_ex(&instruction, false));
+        ids.extend(self.encode_ex("<|im_end|>\n", true));
+        if let Some(system) = system {
+            ids.extend(self.encode_ex("<|im_start|>system\n", true));
+            ids.extend(self.encode_ex(system, false));
+            ids.extend(self.encode_ex("<|im_end|>\n", true));
+        }
+        ids.extend(self.encode_ex("<|im_start|>user\n", true));
+        ids.extend(self.encode_ex(prompt, false));
+        ids.extend(self.encode_ex("<|im_end|>\n", true));
+        ids.extend(self.encode_ex("<|im_start|>assistant\n", true));
+        const THINK_OPEN: &str = concat!("<", "think", ">");
+        const THINK_CLOSE: &str = concat!("</", "think", ">");
+        ids.extend(self.encode_ex(THINK_OPEN, true));
+        if reasoning_effort == "off" {
+            ids.extend(self.encode_ex(THINK_CLOSE, true));
+        }
+        Ok(ids)
+    }
+
     /// Streaming-friendly decode: returns complete UTF-8 prefix plus the
     /// number of bytes consumed (incomplete trailing sequences are left).
     pub fn decode_valid_prefix(&self, ids: &[u32]) -> (String, usize) {

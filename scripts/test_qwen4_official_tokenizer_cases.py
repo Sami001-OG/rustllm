@@ -26,6 +26,7 @@ class Qwen4OfficialTokenizerCasesTest(unittest.TestCase):
         rows = [l for l in TSV.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
         self.assertEqual(sum(1 for r in rows if r.startswith("raw\t")), 8)
         self.assertEqual(sum(1 for r in rows if r.startswith("segment\t")), 36)
+        self.assertEqual(sum(1 for r in rows if r.startswith("chat\t")), 4)
         # Verify TSV hex text and ids match the JSON fixture.
         expected = {}
         for c in data["raw_cases"]:
@@ -34,7 +35,11 @@ class Qwen4OfficialTokenizerCasesTest(unittest.TestCase):
             for i, s in enumerate(c["segments"]):
                 expected[("segment", f"{c['name']}_{i}")] = (s["text"].encode().hex(), s["ids"])
         for row in rows:
-            kind, name, _allow, hex_text, ids = row.split("\t")
+            cols = row.split("\t")
+            if cols[0] == "chat":
+                self.assertEqual(len(cols), 6)
+                continue
+            kind, name, _allow, hex_text, ids = cols
             self.assertEqual((hex_text, [int(x) for x in ids.split(",")]), expected[(kind, name)])
 
 

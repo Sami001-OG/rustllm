@@ -14,7 +14,7 @@ Status: **DONE locally on a synthetic split fixture; real Qwen4 checkpoint gener
 
 ### `run`
 
-- Prompt tokenization from `-p/--prompt` or `--prompt-file`, optional `--chat` template (ChatML/Llama-3/default behavior shared with the generic CLI), `--system`, `--no-special`.
+- Prompt tokenization from `-p/--prompt` or `--prompt-file`; optional Qwen4 official text-chat rendering (`--chat`, `--system`, feature-gated `--reasoning-effort xhigh|high|low|off`, default high; anti-injection data segments and pre-filled think tag), raw `--no-special` unchanged.
 - Chunked prompt prefill (chunks of `min(runtime max batch, 32)` tokens, one preallocated `chunk * vocab` logits buffer; last-token logits copied to the front) then single-token incremental decode.
 - Sampling and stops use the same CLI paths: `--temp`, `--top-k`, `--top-p`, `--min-p`, penalties, `--seed`, `--stop`, `--stop-token`, tokenizer EOS ids, `--n-predict`, `--ctx-size` (must be `1..=cfg.n_ctx_train`) and context-limit stop.
 - Streaming stdout plus optional `--stats`:
@@ -66,7 +66,7 @@ Observed synthetic CLI smoke (debug feature build; fixture ~1.6 MiB + 3.6 KiB me
 ## Remaining real-checkpoint gaps
 
 - No real `Qwen4-35B-A3B-Q4_K_M` download/execution locally; I02/I03 real generation remains **BLOCKED: infrastructure**.
-- Real official `Qwen4Tokenizer`/tiktoken parity is still unverified; synthetic GPT-2 subset metadata does not prove real Qwen4 tokenization or chat-template parity.
+- Official tiktoken-model raw and text-chat rendering/tokenization parity is verified in [`TOKENIZER_PARITY.md`](TOKENIZER_PARITY.md); full Qwen4 tool-calling/reasoning-content encoder semantics and real-model execution remain pending.
 - Real-checkpoint layer/logit/tolerance/greedy-ID parity against pinned Transformers (I03), the 16/12/8/6 GiB memory ladder/cold-shard residency (I04), and bottleneck optimization (I05) remain pending hosted execution.
 - Qwen4 path is currently single-threaded per-token prefill/decode; batched quantized matvec/fusion and performance tuning remain I05 work.
 - Qwen4 rollback/speculation and GPU execution remain explicitly unsupported; DeepSeek D02+ remains **BLOCKED: storage/infrastructure**.
