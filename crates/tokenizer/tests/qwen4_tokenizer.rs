@@ -97,3 +97,48 @@ fn qwen4_tokenizer_manual_checks() {
         assert_eq!(tok.decode(&ids), s, "roundtrip failed for {s:?}");
     }
 }
+
+
+#[test]
+fn qwen4_tokenizer_matches_official_tiktoken_reference_cases() {
+    let Some(path) = tokenizer_path() else {
+        return;
+    };
+    let gguf = GgufFile::open(&path, AlignmentPolicy::Gguf).expect("open tokenizer GGUF");
+    let tok = Tokenizer::from_gguf(&gguf).expect("build Qwen4 tokenizer");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/qwen4/fixtures/tokenizer_official_cases.tsv");
+    let text = std::fs::read_to_string(&fixture).expect("read official tokenizer cases");
+    let mut checked_raw = 0usize;
+    let mut checked_segments = 0usize;
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 5, "bad official fixture line: {line}");
+        let kind = cols[0];
+        let name = cols[1];
+        let allow_special = cols[2] == "1";
+        let hex = cols[3];
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let input = String::from_utf8(bytes).unwrap();
+        let expected = parse_ids(cols[4]);
+        let got = tok.encode_ex(&input, allow_special);
+        assert_eq!(got, expected, "official case `{kind}:{name}` mismatch");
+        if kind == "raw" {
+            checked_raw += 1;
+            if !allow_special {
+                assert_eq!(tok.decode(&got), input, "raw case `{name}` decode roundtrip");
+            }
+        } else {
+            assert_eq!(kind, "segment", "unknown case kind {kind}");
+            checked_segments += 1;
+        }
+    }
+    assert_eq!(checked_raw, 8, "expected eight official raw cases");
+    assert_eq!(checked_segments, 36, "expected 36 official chat segments");
+}

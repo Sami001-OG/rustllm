@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: I03 local prerequisites are DONE (mixed-quant binding + opt-in CLI run/logits on a synthetic split fixture) and R02 stop-sequence support is DONE; real Qwen4 checkpoint/tokenizer/Transformers parity and hosted execution remain BLOCKED: infrastructure. M04 local harness is DONE but real fixed-cap M04/M05 measurements are BLOCKED: infrastructure; D02+ DeepSeek full-model validation remains BLOCKED: storage/infrastructure. Continue independent local work as available (further R02/R03 hardening or synthetic DeepSeek format prerequisites).
+NEXT: Official Qwen4 tiktoken-model tokenizer parity (raw + chat segments) is DONE locally; Qwen4 CLI official chat-protocol rendering remains; real Qwen4 checkpoint/Transformers/hosted execution remains BLOCKED: infrastructure. R02 stop sequences and CLI Qwen4 wiring are DONE; M04 harness DONE but real fixed-cap M04/M05 measurements BLOCKED: infrastructure; D02+ DeepSeek full-model validation BLOCKED: storage/infrastructure.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -593,4 +593,24 @@ User:", so delta before hit is empty); corrected test expectation; implementatio
 Remaining risk or blocker:
 - Server remains localhost-only/unauthenticated and lacks tool/structured-output/multimodal/logprobs/continuous batching; tool calls etc unchanged. I02/I03/M04/M05 hosted work and D02+ DeepSeek remain BLOCKED: infrastructure/storage.
 NEXT: continue independent local hardening or synthetic prerequisite work; real hosted Qwen4/DeepSeek/model benchmarks remain blocked.
+```
+
+```text
+Task / status / date: Qwen4 official tokenizer/tiktoken parity (tokenizer-only) / DONE locally; CLI official chat renderer + real hosted parity remain / 2027-01-01
+Base commit and branch: 9d1b173 (R02 stop sequences) / qwen4-q01-checkpoint
+Files changed: scripts/qwen4_official_tokenizer_reference.py, scripts/test_qwen4_official_tokenizer_cases.py, docs/qwen4/fixtures/tokenizer_official_cases.{json,tsv}, crates/tokenizer/tests/qwen4_tokenizer.rs, docs/qwen4/TOKENIZER_PARITY.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Qwen/Qwen4-35B-A3B revision c93e56b88723044caa5fb44d752795e41f7a0cc8 small assets: tiktoken.model 4,827,458 B, tokenizer_config.json 7,334 B, encoding_qwen4.py 32,745 B, tokenizer-compat/tokenizer.json 13,305,274 B sha256 acfb8b5f...; transient metadata-only GGUF shard0 10,948,032 B sha256 3541f3a49fa... (deleted after test; no tensor shards downloaded).
+- Fixture: 8 raw cases + 4 official chat cases = 36 per-segment encodings; README-tokenizer.md exact 36-token prefix reproduced.
+Commands actually run and outcomes (including skips):
+- python3 scripts/qwen4_official_tokenizer_reference.py --official-dir <temp> --out-json ... --out-tsv ... -> fixture generated, README example assertion passed.
+- QWEN4_TOKENIZER_GGUF=<shard0> cargo test --locked -p rustllm-tokenizer --release --features qwen4 --test qwen4_tokenizer -> 3 tests passed (existing tokenizer-compat cases, manual checks, new official tiktoken cases: 8 raw + 36 chat segments exact).
+- python3 -m unittest discover -s scripts -p 'test_qwen4_official_tokenizer_cases.py' -q -> 1 test OK; py_compile OK.
+- Built target/release tokenizer test artifacts locally (~not cleaned; target from rebuild).
+- Skips/not run: tiktoken/transformers pip packages not installable/installed locally; pure-Python reference over official tiktoken.model + official Qwen4ChatEncoder used. Full official Qwen4ChatEncoder CLI rendering not yet ported; real Qwen4 weights/Transformers/hosted I03/I04/I05 still BLOCKED.
+Expected vs observed; first discrepancy if any:
+- Initial manual prototype mistakenly copied README prompt without the literal <think> tag because terminal rendering hid it; corrected to use raw README text containing <think>, after which exact 36-token README example matched. No tokenizer mismatch found: Rust GGUF tokenizer matched every official raw and chat-segment ID on real shard0.
+Remaining risk or blocker:
+- CLI --chat still uses generic ChatML formatting (no official reasoning-effort system prompt, think prefill/close, tools/assistant parsing or segment anti-injection) -> next local parity step. Real model weights/hosted benchmarks remain BLOCKED: infrastructure. (Previous turn had a tool-call generation loop while starting this work; no code damage beyond uncommitted edits now completed/committed.)
+NEXT: port official Qwen4ChatEncoder text/tool protocol into core/CLI behind qwen4 feature and test against tokenizer_official_cases chat IDs; then continue other performance/synthetic DeepSeek prerequisites.
 ```
