@@ -516,6 +516,20 @@ fn health_models_status_and_request_validation() {
     assert_eq!(r.status, 400);
     assert_eq!(r.json()["error"]["code"], "invalid_json");
 
+    // Stop sequence validation and acceptance (real stop buffering is unit/live tested).
+    for bad_stop in [json!(123), json!(""), json!(["a", "b", "c", "d", "e"]), json!([1])] {
+        let mut bad = chat_body("hi", false, 4);
+        bad["stop"] = bad_stop;
+        let r = post_json(server.addr, "/v1/chat/completions", &bad);
+        assert_eq!(r.status, 400, "bad stop accepted");
+        assert_eq!(r.json()["error"]["code"], "invalid_request");
+    }
+    let mut with_stop = chat_body("hi", false, 4);
+    with_stop["stop"] = json!(["STOP", "\nUser:"]);
+    let r = post_json(server.addr, "/v1/chat/completions", &with_stop);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["choices"][0]["message"]["content"], "echo:hi");
+
     // Body cap (1024 bytes configured in TestServer).
     let big = vec![b'x'; 2048];
     let r = http_request(server.addr, "POST", "/v1/chat/completions", &[], &big);
@@ -584,7 +598,7 @@ fn health_models_status_and_request_validation() {
     let final_status = get(server.addr, "/v1/status").json();
     let completed = final_status["counters"]["completed"].as_u64().unwrap();
     let errors = final_status["counters"]["errors"].as_u64().unwrap();
-    assert_eq!(completed, 2); // valid + empty
+    assert_eq!(completed, 3); // valid + with_stop + empty
     assert_eq!(errors, 3); // context, runtime, streaming context
     assert_eq!(
         server.control.resets.load(Ordering::SeqCst) as u64,

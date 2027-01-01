@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: I03 local prerequisites are DONE (mixed-quant binding + opt-in CLI run/logits on a synthetic split fixture); real Qwen4 checkpoint/tokenizer/Transformers parity and hosted execution remain BLOCKED: infrastructure. M04 local harness is DONE but real fixed-cap M04/M05 measurements are BLOCKED: infrastructure; D02+ DeepSeek full-model validation remains BLOCKED: storage/infrastructure. Continue independent local work as available (e.g. further R02/R03 hardening or synthetic DeepSeek format prerequisites).
+NEXT: I03 local prerequisites are DONE (mixed-quant binding + opt-in CLI run/logits on a synthetic split fixture) and R02 stop-sequence support is DONE; real Qwen4 checkpoint/tokenizer/Transformers parity and hosted execution remain BLOCKED: infrastructure. M04 local harness is DONE but real fixed-cap M04/M05 measurements are BLOCKED: infrastructure; D02+ DeepSeek full-model validation remains BLOCKED: storage/infrastructure. Continue independent local work as available (further R02/R03 hardening or synthetic DeepSeek format prerequisites).
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -571,4 +571,26 @@ Remaining risk or blocker:
 - Real Qwen4-35B-A3B Q4_K_M and official Qwen4Tokenizer/Transformers reference cannot be executed locally (I02/I03 BLOCKED: infrastructure); synthetic GPT-2 tokenizer only validates plumbing, not real tokenizer/chat-template parity or real-model tolerances.
 - Qwen4 CLI path is single-threaded per-token prefill/decode; batched/fused quantized kernels and I05 performance work remain pending; rollback/speculation/GPU explicitly unsupported. I04 memory ladder and M04/M05 real measurements remain BLOCKED: infrastructure; D02+ DeepSeek full-model remains BLOCKED: storage/infrastructure.
 NEXT: real Qwen4 hosted validation (I02/I03/I04/I05) remains BLOCKED: infrastructure; local independent work can continue on R02/R03 hardening or synthetic DeepSeek format/kernel prerequisites without claiming blocked real-model evidence.
+```
+
+```text
+Task / status / date: R02 follow-up — OpenAI-compatible stop sequences and partial-prefix buffering / DONE / 2027-01-01
+Base commit and branch: 5ace2d2 (Qwen4 CLI wiring) / qwen4-q01-checkpoint
+Files changed: crates/server/src/{lib,worker}.rs, crates/server/tests/server.rs, docs/API_SERVER.md, docs/PROGRESS.md
+Reference revision, fixture, or benchmark run:
+- Mock server tests (no model) + local live smoke with existing models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf; no downloads.
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-server -> 2 worker unit tests + 3 integration tests passed in debug; server Clippy clean.
+- cargo build --locked --release -p rustllm-server --bin rustllm-server -> target/release/rustllm-server 728,640 B (AArch64 optional server binary; was 725,616 B; default rustllm CLI unchanged at 761,352 B).
+- cargo test --locked -p rustllm-server --release -> EXIT=0 (2 unit + 3 integration tests); cargo test --locked --workspace --release -> EXIT=0; cargo clippy --locked --workspace --all-targets -- -D warnings -> EXIT=0.
+- Live smoke: baseline prompt "Say hello in one short sentence." max_tokens=16 -> "Hello! It's a pleasure to meet you!" finish stop (prompt36/completion10); stop:["pleasure"] nonstream -> "Hello! It's a " finish stop completion6; same request stream:true -> identical deltas/finish/usage; nonmatching stop -> full baseline content.
+- Skips/not run: no real Qwen4 server support, no x86_64 size, no full streaming-disconnect stop test beyond existing explicit cancel/SSE tests.
+Expected vs observed; first discrepancy if any:
+- Added `stop` string/array (max 4 strings, 1..=256 bytes each) to chat request parsing; RealSessionWorker buffers text via process_text_update, holds back suffixes that are proper prefixes of any stop, withholds matching stop text, flushes non-matching tail at EOS/length, and returns finish_reason "stop"; unit tests covered partial prefix/tail/UTF-8.
+- Initial unit test expectation was wrong for stop beginning exactly at emitted boundary ("
+" was withheld as part of "
+User:", so delta before hit is empty); corrected test expectation; implementation behavior was correct. Integration test counts updated for the additional valid with-stop request.
+Remaining risk or blocker:
+- Server remains localhost-only/unauthenticated and lacks tool/structured-output/multimodal/logprobs/continuous batching; tool calls etc unchanged. I02/I03/M04/M05 hosted work and D02+ DeepSeek remain BLOCKED: infrastructure/storage.
+NEXT: continue independent local hardening or synthetic prerequisite work; real hosted Qwen4/DeepSeek/model benchmarks remain blocked.
 ```

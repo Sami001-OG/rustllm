@@ -62,9 +62,10 @@ Required/known fields (unknown fields are ignored for OpenAI client compatibilit
 - `max_tokens` (alias `max_completion_tokens` if `max_tokens` absent): default `min(128, max_tokens_limit)`; must be `1..=max_tokens_limit`.
 - `stream`: boolean, default `false`.
 - Optional sampling: `temperature` (>=0, default 0 greedy), `top_k` (default 40), `top_p` in `(0,1]` default 0.95, `min_p` in `[0,1]` default 0, `repeat_penalty` >0 default 1.0, `repeat_last_n` default 64, `presence_penalty` default 0, `frequency_penalty` default 0, `seed` default 42.
+- Optional `stop`: a string or up to 4 strings (each 1..=256 bytes). Stop strings are matched across token boundaries, withheld from emitted content, and terminate generation with `finish_reason:"stop"`. `completion_tokens` counts generated tokens up to and including the token that completed the stop match.
 - Optional `request_id` (1..=64 chars from ASCII alphanumerics plus `-_.:`) or `X-Request-Id` header for cancellation addressing. If both are present they must agree. Otherwise the server generates `chatcmpl-<created>-<n>`; duplicate in-flight ids return `409 duplicate_request_id`.
 
-Prompt formatting uses the existing ChatML (`<|im_start|>`) and Llama-3 (`<|start_header_id|>`) conventions, with the same default Qwen/SmolLM system prompt behavior as the CLI/mobile helper; other tokenizers fall back to a simple role/content transcript. Generation stops on tokenizer EOS ids or the requested `max_tokens`; special tokens are not emitted as content. Streaming text uses `Tokenizer::decode_valid_prefix` so multi-byte UTF-8 sequences are emitted only when complete. Stop strings, tool/function calling, vision/multi-part content, and logprobs are not implemented.
+Prompt formatting uses the existing ChatML (`<|im_start|>`) and Llama-3 (`<|start_header_id|>`) conventions, with the same default Qwen/SmolLM system prompt behavior as the CLI/mobile helper; other tokenizers fall back to a simple role/content transcript. Generation stops on tokenizer EOS ids or the requested `max_tokens`; special tokens are not emitted as content. Streaming text uses `Tokenizer::decode_valid_prefix` so multi-byte UTF-8 sequences are emitted only when complete. A trailing suffix that could be a prefix of a configured stop string is held back until the next token decides whether it is a stop match or normal text; a non-matching tail is flushed before the final event. Tool/function calling, vision/multi-part content, and logprobs are not implemented.
 
 ### Success response shapes
 
@@ -124,7 +125,7 @@ cargo build --locked --release -p rustllm-server --bin rustllm-server
 cargo tree --locked -p rustllm-cli
 ```
 
-Mock-server integration tests (`crates/server/tests/server.rs`, 3 tests, no model/network needed):
+Server test suite: 2 worker unit tests in `crates/server/src/worker.rs` (`process_text_update` partial-stop-prefix holding/tail flush and UTF-8 boundary cases) plus 3 mock-server integration tests in `crates/server/tests/server.rs` (no model/network needed):
 
 1. `health_models_status_and_request_validation`: health/models/status fields and configured memory summary; valid non-stream completion; wrong model, empty messages, bad role, max_tokens out of range/zero, malformed JSON, body cap `413`, unknown route `404`, wrong method `405`, bad/mismatched request ids, worker `ContextLength` -> `400 context_length_exceeded`, worker runtime failure -> `500 inference_error`, pre-SSE streaming validation error -> `400` JSON, empty output usage, reset-count invariant (`resets == 2 * requests_total`), and deterministic repeated-request content confirming state reset.
 2. `queue_limits_concurrency_memory_and_queued_cancel`: two gated active workers + one queued request; `/v1/status` shows `active=2, queued=1, idle=0`; fourth request returns `429 server_busy`; duplicate in-flight id returns `409`; cancelling the queued request before release returns zero completion tokens/`finish_reason:"cancelled"`; two active requests finish with combined deltas; max observed concurrent workers is exactly 2; worker resets are exactly `2 * jobs` (6 for 3 accepted jobs); completed/cancelled counters and memory totals match; post-completion cancel returns `404`.
@@ -140,10 +141,16 @@ Live localhost smoke on Termux with the existing local `models/Qwen2.5-0.5B-Inst
 - Live cancellation: a streaming request with `request_id=live-cancel`, `max_tokens=64` was cancelled after the first content token; cancel endpoint returned `{"cancelled":true,"id":"live-cancel"}`, stream ended with `finish_reason:"cancelled"`, usage completion 1 / prompt 38, second cancel returned `404 request_not_found`, status `cancelled=1`, `cancel_requests=1`.
 - Unknown cancel id -> `404 request_not_found`; wrong model -> `404 model_not_found`.
 
-Outcomes: server tests 3 passed in debug and release; server Clippy clean with `-D warnings`; default workspace tests/Clippy and binary size checks recorded in `docs/PROGRESS.md`. `target/release/rustllm-server` was built separately at **725,616 bytes** (AArch64; optional server binary, not part of the default CLI size budget); `target/release/rustllm` remained 761,352 bytes (unchanged). x86_64 sizes not locally remeasured.
+Stop-sequence live smoke (same 0.5B local model, port 18082, `max_tokens=16`):
+- baseline greedy prompt `Say hello in one short sentence.` -> `"Hello! It's a pleasure to meet you!"`, `finish_reason=stop`, prompt 36 / completion 10 tokens;
+- non-stream with `stop:["pleasure"]` -> content `"Hello! It's a "` (stop text withheld), `finish_reason=stop`, completion 6 tokens;
+- the same request with `stream:true` emitted identical deltas `"Hello! It's a "` with `finish_reason=stop` and the same usage;
+- non-matching `stop:["zzzz-not-present"]` returned the full baseline content with normal `finish_reason=stop`/usage.
+
+Outcomes: server unit tests 2 passed; integration tests 3 passed in debug and release; server Clippy clean with `-D warnings`; default workspace tests/Clippy and binary size checks recorded in `docs/PROGRESS.md`. `target/release/rustllm-server` was built separately at **728,640 bytes** (AArch64; optional server binary, not part of the default CLI size budget); `target/release/rustllm` remained 761,352 bytes (unchanged). x86_64 sizes not locally remeasured.
 
 ## Remaining limitations
 
 - Loopback-only, unauthenticated, plain HTTP; one request per TCP connection; no TLS/CORS/HTTP/2.
-- Streaming cancellation is explicit or detected on failed write; a disconnected non-streaming client is not cancelled mid-generation. Incomplete UTF-8 bytes at cancellation are not emitted. Stop strings/tool calls/multi-part content/logprobs are not supported.
+- Streaming cancellation is explicit or detected on failed write; a disconnected non-streaming client is not cancelled mid-generation. Incomplete UTF-8 bytes at cancellation are not emitted. Tool calls/multi-part content/logprobs are not supported.
 - Engine uses `RepackMode::Off` and F16 KV; no Qwen4 integration yet (Qwen4 CLI generation remains disabled and hosted I02/I03 remain BLOCKED: infrastructure). No concurrency performance or real-model memory-cap claim beyond the local 0.5B smoke and configured-memory accounting.

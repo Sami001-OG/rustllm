@@ -32,6 +32,8 @@ pub struct ChatRequest {
     pub frequency_penalty: f32,
     pub seed: u64,
     pub stream: bool,
+    /// Optional UTF-8 stop strings (already validated/capped by the server).
+    pub stop: Vec<String>,
 }
 
 /// Why generation stopped.
@@ -158,6 +160,68 @@ fn format_chat_prompt(
     Ok(s)
 }
 
+/// Update `emitted_len` after `full` grew, returning `(new_text_to_emit, hit)`.
+/// Holds back a trailing suffix that is a proper prefix of any stop string so
+/// a stop spanning token boundaries is never partially emitted.
+fn process_text_update(
+    full: &str,
+    emitted_len: &mut usize,
+    stops: &[String],
+) -> (String, bool) {
+    if stops.is_empty() {
+        if full.len() > *emitted_len {
+            let delta = full[*emitted_len..].to_string();
+            *emitted_len = full.len();
+            return (delta, false);
+        }
+        return (String::new(), false);
+    }
+    let mut hit: Option<usize> = None;
+    for stop in stops {
+        if stop.is_empty() {
+            continue;
+        }
+        if let Some(rel) = full[*emitted_len..].find(stop.as_str()) {
+            let pos = *emitted_len + rel;
+            if hit.is_none_or(|h| pos < h) {
+                hit = Some(pos);
+            }
+        }
+    }
+    if let Some(pos) = hit {
+        let delta = if pos > *emitted_len {
+            full[*emitted_len..pos].to_string()
+        } else {
+            String::new()
+        };
+        *emitted_len = pos;
+        return (delta, true);
+    }
+    let mut hold = 0usize;
+    for stop in stops {
+        if stop.is_empty() {
+            continue;
+        }
+        let max_hold = stop.len().saturating_sub(1).min(full.len());
+        for len in (1..=max_hold).rev() {
+            if !full.is_char_boundary(full.len() - len) || !stop.is_char_boundary(len) {
+                continue;
+            }
+            if full.as_bytes()[full.len() - len..] == stop.as_bytes()[..len] {
+                hold = hold.max(len);
+                break;
+            }
+        }
+    }
+    let safe_len = full.len() - hold;
+    if safe_len > *emitted_len {
+        let delta = full[*emitted_len..safe_len].to_string();
+        *emitted_len = safe_len;
+        return (delta, false);
+    }
+    (String::new(), false)
+}
+
 /// Real CPU worker owning one preallocated [`Engine`] and reusable sampling
 /// buffers. Borrows the shared model and tokenizer; all mutable inference state
 /// lives in the engine and buffers owned by this worker.
@@ -275,10 +339,13 @@ impl SessionWorker for RealSessionWorker<'_> {
         let eos = self.tokenizer.eos_token_ids();
         let mut completion_tokens = 0usize;
         let mut emitted_len = 0usize;
+        let mut full_text = String::new();
         let mut finish_reason = FinishReason::Length;
+        let mut flush_tail = true;
         for step in 0..request.max_tokens {
             if cancel.load(Ordering::Relaxed) {
                 finish_reason = FinishReason::Cancelled;
+                flush_tail = false;
                 break;
             }
             if eos.contains(&token) {
@@ -289,13 +356,17 @@ impl SessionWorker for RealSessionWorker<'_> {
             if !self.tokenizer.is_special(token) {
                 self.generated_ids.push(token);
                 let (full, _) = self.tokenizer.decode_valid_prefix(&self.generated_ids);
-                if full.len() > emitted_len {
-                    let delta = full[emitted_len..].to_string();
-                    emitted_len = full.len();
-                    if !delta.is_empty() && !emit(delta) {
-                        finish_reason = FinishReason::Cancelled;
-                        break;
-                    }
+                full_text = full;
+                let (delta, hit) = process_text_update(&full_text, &mut emitted_len, &request.stop);
+                if !delta.is_empty() && !emit(delta) {
+                    finish_reason = FinishReason::Cancelled;
+                    flush_tail = false;
+                    break;
+                }
+                if hit {
+                    finish_reason = FinishReason::Stop;
+                    flush_tail = false;
+                    break;
                 }
             }
             if step + 1 >= request.max_tokens {
@@ -304,6 +375,7 @@ impl SessionWorker for RealSessionWorker<'_> {
             }
             if cancel.load(Ordering::Relaxed) {
                 finish_reason = FinishReason::Cancelled;
+                flush_tail = false;
                 break;
             }
             if self.engine.pos() >= self.engine.max_seq() {
@@ -321,6 +393,12 @@ impl SessionWorker for RealSessionWorker<'_> {
                 &mut self.sampling,
                 &mut rng,
             );
+        }
+        if flush_tail && finish_reason != FinishReason::Cancelled && emitted_len < full_text.len() {
+            let tail = full_text[emitted_len..].to_string();
+            if !tail.is_empty() && !emit(tail) {
+                finish_reason = FinishReason::Cancelled;
+            }
         }
         Ok(ChatOutcome {
             finish_reason,
@@ -342,5 +420,51 @@ impl SessionWorker for RealSessionWorker<'_> {
             + self.sampling.bytes()
             + self.history.capacity() * core::mem::size_of::<u32>()
             + self.generated_ids.capacity() * core::mem::size_of::<u32>()
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::process_text_update;
+
+    #[test]
+    fn process_text_update_holds_partial_stop_prefix_and_flushes_tail() {
+        let stops = vec!["\nUser:".to_string(), "STOP".to_string()];
+        let mut emitted = 0usize;
+        let (delta, hit) = process_text_update("Hello\nUs", &mut emitted, &stops);
+        assert_eq!(delta, "Hello");
+        assert!(!hit);
+        assert_eq!(emitted, 5);
+        let (delta, hit) = process_text_update("Hello\nUser:", &mut emitted, &stops);
+        assert_eq!(delta, "");
+        assert!(hit);
+        let mut emitted2 = 0usize;
+        let (delta, hit) = process_text_update("abcST", &mut emitted2, &stops);
+        assert_eq!(delta, "abc");
+        assert!(!hit);
+        let (delta, hit) = process_text_update("abcSTOPtail", &mut emitted2, &stops);
+        assert_eq!(delta, "");
+        assert!(hit);
+        let mut emitted3 = 0usize;
+        let (delta, hit) = process_text_update("abc", &mut emitted3, &stops);
+        assert_eq!(delta, "abc");
+        assert!(!hit);
+    }
+
+    #[test]
+    fn process_text_update_no_stops_and_utf8_boundaries() {
+        let mut emitted = 0usize;
+        let (delta, hit) = process_text_update("hé", &mut emitted, &[]);
+        assert_eq!(delta, "hé");
+        assert!(!hit);
+        let stops = vec!["é!".to_string()];
+        let mut emitted = 0usize;
+        let (delta, hit) = process_text_update("café", &mut emitted, &stops);
+        assert_eq!(delta, "caf");
+        assert!(!hit);
+        let (delta, hit) = process_text_update("café!", &mut emitted, &stops);
+        assert_eq!(delta, "");
+        assert!(hit);
     }
 }

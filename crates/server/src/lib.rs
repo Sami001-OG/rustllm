@@ -552,6 +552,43 @@ fn parse_chat_request(
     if let Some(id) = &request_id {
         validate_request_id(id)?;
     }
+    let stop = match obj.get("stop") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(items)) => {
+            if items.len() > 4 {
+                return Err(HttpError::new(
+                    400,
+                    "invalid_request",
+                    "`stop` may contain at most 4 strings",
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let text = item.as_str().ok_or_else(|| {
+                    HttpError::new(400, "invalid_request", "`stop` entries must be strings")
+                })?;
+                out.push(text.to_string());
+            }
+            out
+        }
+        Some(_) => {
+            return Err(HttpError::new(
+                400,
+                "invalid_request",
+                "`stop` must be a string or array of strings",
+            ))
+        }
+    };
+    for text in &stop {
+        if text.is_empty() || text.len() > 256 {
+            return Err(HttpError::new(
+                400,
+                "invalid_request",
+                "`stop` strings must be 1..=256 bytes",
+            ));
+        }
+    }
     let request = ChatRequest {
         request_id: request_id.clone().unwrap_or_default(),
         messages,
@@ -566,6 +603,7 @@ fn parse_chat_request(
         frequency_penalty: frequency_penalty as f32,
         seed,
         stream,
+        stop,
     };
     Ok((request, request_id))
 }
