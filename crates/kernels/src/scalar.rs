@@ -261,6 +261,133 @@ pub fn dequantize_iq4_xs(blocks: &[BlockIQ4XS], out: &mut [f32]) {
     }
 }
 
+/// Scalar Q2_K dot with Q8_K activations (reference and fallback).
+pub fn dot_q2_k_q8_k(x: &[BlockQ2_K], y: &[BlockQ8_K]) -> f32 {
+    debug_assert_eq!(x.len(), y.len());
+    let mut sumf = 0.0f32;
+    for (xb, yb) in x.iter().zip(y.iter()) {
+        let dw = f16_to_f32(xb.d);
+        let dm = f16_to_f32(xb.dmin);
+        let mut sum = 0i32;
+        let mut minsum = 0i32;
+        let mut is = 0usize;
+        for half in 0..2 {
+            let q = &xb.qs[half * 32..half * 32 + 32];
+            for j in 0..4 {
+                let shift = 2 * j;
+                for side in 0..2 {
+                    let sc = xb.scales[is];
+                    let mut dot = 0i32;
+                    for l in 0..16 {
+                        let qv = ((q[side * 16 + l] >> shift) & 3) as i32;
+                        dot += qv * yb.qs[is * 16 + l] as i32;
+                    }
+                    sum += dot * (sc & 0x0f) as i32;
+                    minsum += yb.bsums[is] as i32 * (sc >> 4) as i32;
+                    is += 1;
+                }
+            }
+        }
+        sumf += dw * yb.d * sum as f32 - dm * yb.d * minsum as f32;
+    }
+    sumf
+}
+
+fn scalar_q3_k_scales(b: &BlockQ3_K) -> [i8; 16] {
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+    let mut aux = [
+        u32::from_le_bytes(b.scales[0..4].try_into().unwrap()),
+        u32::from_le_bytes(b.scales[4..8].try_into().unwrap()),
+        u32::from_le_bytes(b.scales[8..12].try_into().unwrap()),
+        0u32,
+    ];
+    let tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+    aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+    aux[0] = (aux[0] & KMASK2) | ((tmp & KMASK1) << 4);
+    aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+    let mut scales = [0i8; 16];
+    for i in 0..4 {
+        let bytes = aux[i].to_le_bytes();
+        for j in 0..4 {
+            scales[i * 4 + j] = bytes[j] as i8;
+        }
+    }
+    scales
+}
+
+/// Scalar Q3_K dot with Q8_K activations (reference and fallback).
+pub fn dot_q3_k_q8_k(x: &[BlockQ3_K], y: &[BlockQ8_K]) -> f32 {
+    debug_assert_eq!(x.len(), y.len());
+    let mut sumf = 0.0f32;
+    for (xb, yb) in x.iter().zip(y.iter()) {
+        let d_all = f16_to_f32(xb.d);
+        let scales = scalar_q3_k_scales(xb);
+        let mut sum = 0i32;
+        let mut is = 0usize;
+        for half in 0..2 {
+            let q = &xb.qs[half * 32..half * 32 + 32];
+            for j in 0..4 {
+                let shift = 2 * j;
+                let bit = 1u8 << (half * 4 + j);
+                for side in 0..2 {
+                    let mut dot = 0i32;
+                    for l in 0..16 {
+                        let qv = ((q[side * 16 + l] >> shift) & 3) as i32;
+                        let sub = if xb.hmask[side * 16 + l] & bit != 0 { 0 } else { 4 };
+                        dot += (qv - sub) * yb.qs[is * 16 + l] as i32;
+                    }
+                    sum += dot * (scales[is] as i32 - 32);
+                    is += 1;
+                }
+            }
+        }
+        sumf += d_all * yb.d * sum as f32;
+    }
+    sumf
+}
+
+/// Scalar IQ4_NL dot with Q8_0 activations (reference and fallback).
+pub fn dot_iq4_nl_q8_0(x: &[BlockIQ4NL], y: &[BlockQ8_0]) -> f32 {
+    debug_assert_eq!(x.len(), y.len());
+    let mut sumf = 0.0f32;
+    for (xb, yb) in x.iter().zip(y.iter()) {
+        let mut sum = 0i32;
+        for j in 0..QK_IQ4_NL / 2 {
+            let lo = KVALUES_IQ4NL[(xb.qs[j] & 0x0f) as usize] as i32;
+            let hi = KVALUES_IQ4NL[(xb.qs[j] >> 4) as usize] as i32;
+            sum += lo * yb.qs[j] as i32 + hi * yb.qs[j + QK_IQ4_NL / 2] as i32;
+        }
+        sumf += f16_to_f32(xb.d) * f16_to_f32(yb.d) * sum as f32;
+    }
+    sumf
+}
+
+/// Scalar IQ4_XS dot with Q8_K activations (reference and fallback).
+pub fn dot_iq4_xs_q8_k(x: &[BlockIQ4XS], y: &[BlockQ8_K]) -> f32 {
+    debug_assert_eq!(x.len(), y.len());
+    let mut sumf = 0.0f32;
+    for (xb, yb) in x.iter().zip(y.iter()) {
+        let d = f16_to_f32(xb.d);
+        let mut sum = 0i32;
+        for ib in 0..8usize {
+            let ls = ((xb.scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f) as i32
+                | ((((xb.scales_h >> (2 * ib)) & 3) as i32) << 4);
+            let mut dot = 0i32;
+            for j in 0..16 {
+                let byte = xb.qs[ib * 16 + j];
+                let lo = KVALUES_IQ4NL[(byte & 0x0f) as usize] as i32;
+                let hi = KVALUES_IQ4NL[(byte >> 4) as usize] as i32;
+                dot += lo * yb.qs[ib * 32 + j] as i32 + hi * yb.qs[ib * 32 + j + 16] as i32;
+            }
+            sum += dot * (ls - 32);
+        }
+        sumf += d * yb.d * sum as f32;
+    }
+    sumf
+}
+
 /// Scalar ternary TQ1_0 dot with Q8_0 activations (reference / fallback).
 pub fn dot_tq1_0_q8_0(x: &[BlockTQ1_0], y: &[BlockQ8_0]) -> f32 {
     debug_assert_eq!(y.len(), x.len() * 8);

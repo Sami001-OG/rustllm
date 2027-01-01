@@ -295,23 +295,19 @@ impl Backend for CpuBackend {
                         let q_off = t * qd + qh * hd;
                         let q_slice = &q[q_off..q_off + hd];
                         let out_slice = &mut out[q_off..q_off + hd];
-                        kernels::attention_head(
+                        kernels::attention_head_online(
                             &self.ctx,
                             q_slice,
                             &attn_k[..valid * hd],
                             &attn_v[..valid * hd],
                             valid,
                             attn_scale,
-                            &mut scores[..valid],
                             out_slice,
                         );
                     }
                 }
             }
         } else {
-            let max_tokens = start_pos + n_tokens;
-            let scores_per_head = scores.len() / cfg.n_head.max(1);
-            debug_assert!(scores_per_head >= max_tokens);
             let q_ref: &[f32] = q;
             let threads = self.ctx.threads();
             let mut h0 = 0usize;
@@ -333,7 +329,6 @@ impl Backend for CpuBackend {
                 let k_used = &attn_k[..hcnt * head_stride];
                 let v_used = &attn_v[..hcnt * head_stride];
                 let out_base = out.as_mut_ptr() as usize;
-                let scores_base = scores.as_mut_ptr() as usize;
                 let tasks = hcnt * group;
                 self.ctx.parallel_for_limited(tasks, threads, |_, task| {
                     let slot = task / group;
@@ -346,22 +341,17 @@ impl Backend for CpuBackend {
                         let q_off = t * qd + qh * hd;
                         let q_slice = &q_ref[q_off..q_off + hd];
                         unsafe {
-                            let row_scores = core::slice::from_raw_parts_mut(
-                                (scores_base as *mut f32).add(qh * scores_per_head),
-                                valid,
-                            );
                             let out_slice = core::slice::from_raw_parts_mut(
                                 (out_base as *mut f32).add(q_off),
                                 hd,
                             );
-                            kernels::attention_head(
+                            kernels::attention_head_online(
                                 &self.ctx,
                                 q_slice,
                                 k_ref,
                                 v_ref,
                                 valid,
                                 attn_scale,
-                                row_scores,
                                 out_slice,
                             );
                         }

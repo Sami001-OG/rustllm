@@ -2240,6 +2240,154 @@ pub unsafe fn dequantize_tq1_0(blocks: &[BlockTQ1_0], out: &mut [f32]) {
     }
 }
 
+/// Q3_K scale unpacking shared by native dot kernels.
+#[inline]
+fn q3_k_scales(block: &BlockQ3_K) -> [i32; 16] {
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+    let mut aux = [
+        u32::from_le_bytes(block.scales[0..4].try_into().unwrap()),
+        u32::from_le_bytes(block.scales[4..8].try_into().unwrap()),
+        u32::from_le_bytes(block.scales[8..12].try_into().unwrap()),
+        0u32,
+    ];
+    let tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+    aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+    aux[0] = (aux[0] & KMASK2) | ((tmp & KMASK1) << 4);
+    aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+    let mut scales = [0i32; 16];
+    for i in 0..4 {
+        let bytes = aux[i].to_le_bytes();
+        for j in 0..4 {
+            scales[i * 4 + j] = bytes[j] as i8 as i32;
+        }
+    }
+    scales
+}
+
+/// Native NEON dotprod Q2_K x Q8_K.
+#[target_feature(enable = "neon,dotprod")]
+pub unsafe fn dot_q2_k_q8_k(x: &[BlockQ2_K], y: &[BlockQ8_K]) -> f32 {
+    debug_assert_eq!(x.len(), y.len());
+    let m3 = vdupq_n_u8(3);
+    let zero = vdupq_n_s32(0);
+    let mut sumf = 0.0f32;
+    for (xb, yb) in x.iter().zip(y.iter()) {
+        let dw = h2f(xb.d);
+        let dm = h2f(xb.dmin);
+        let mut sum = 0i32;
+        let mut minsum = 0i32;
+        let mut is = 0usize;
+        for half in 0..2 {
+            let qptr = xb.qs.as_ptr().add(half * 32);
+            for j in 0..4 {
+                let shift = vdupq_n_s8(-((2 * j) as i8));
+                for side in 0..2 {
+                    let sc = xb.scales[is];
+                    let qv = vld1q_u8(qptr.add(side * 16));
+                    let nib = vreinterpretq_s8_u8(vandq_u8(vshlq_u8(qv, shift), m3));
+                    let yv = vld1q_s8(yb.qs.as_ptr().add(is * 16));
+                    let p = vdotq_s32(zero, nib, yv);
+                    sum += vaddvq_s32(p) * (sc & 0x0f) as i32;
+                    minsum += yb.bsums[is] as i32 * (sc >> 4) as i32;
+                    is += 1;
+                }
+            }
+        }
+        sumf += dw * yb.d * sum as f32 - dm * yb.d * minsum as f32;
+    }
+    sumf
+}
+
+/// Native NEON dotprod Q3_K x Q8_K.
+#[target_feature(enable = "neon,dotprod")]
+pub unsafe fn dot_q3_k_q8_k(x: &[BlockQ3_K], y: &[BlockQ8_K]) -> f32 {
+    debug_assert_eq!(x.len(), y.len());
+    let m3 = vdupq_n_u8(3);
+    let four = vdupq_n_u8(4);
+    let zero = vdupq_n_s32(0);
+    let mut sumf = 0.0f32;
+    for (xb, yb) in x.iter().zip(y.iter()) {
+        let d_all = h2f(xb.d);
+        let scales = q3_k_scales(xb);
+        let mut sum = 0i32;
+        let mut is = 0usize;
+        for half in 0..2 {
+            let qptr = xb.qs.as_ptr().add(half * 32);
+            for j in 0..4 {
+                let bit = vdupq_n_u8(1u8 << (half * 4 + j));
+                let shift = vdupq_n_s8(-((2 * j) as i8));
+                for side in 0..2 {
+                    let qv = vld1q_u8(qptr.add(side * 16));
+                    let qbits = vandq_u8(vshlq_u8(qv, shift), m3);
+                    let hm = vld1q_u8(xb.hmask.as_ptr().add(side * 16));
+                    let set = vtstq_u8(hm, bit);
+                    let sub = vandq_u8(vmvnq_u8(set), four);
+                    let val = vsubq_s8(
+                        vreinterpretq_s8_u8(qbits),
+                        vreinterpretq_s8_u8(sub),
+                    );
+                    let yv = vld1q_s8(yb.qs.as_ptr().add(is * 16));
+                    let p = vdotq_s32(zero, val, yv);
+                    sum += vaddvq_s32(p) * (scales[is] - 32);
+                    is += 1;
+                }
+            }
+        }
+        sumf += d_all * yb.d * sum as f32;
+    }
+    sumf
+}
+
+/// Native NEON dotprod IQ4_NL x Q8_0.
+#[target_feature(enable = "neon,dotprod")]
+pub unsafe fn dot_iq4_nl_q8_0(x: &[BlockIQ4NL], y: &[BlockQ8_0]) -> f32 {
+    debug_assert_eq!(x.len(), y.len());
+    let table = vld1q_s8(KVALUES_IQ4NL.as_ptr() as *const i8);
+    let m4 = vdupq_n_u8(0x0f);
+    let zero = vdupq_n_s32(0);
+    let mut sumf = 0.0f32;
+    for (xb, yb) in x.iter().zip(y.iter()) {
+        let qbytes = vld1q_u8(xb.qs.as_ptr());
+        let lo = vqtbl1q_s8(table, vandq_u8(qbytes, m4));
+        let hi = vqtbl1q_s8(table, vshrq_n_u8::<4>(qbytes));
+        let y0 = vld1q_s8(yb.qs.as_ptr());
+        let y1 = vld1q_s8(yb.qs.as_ptr().add(16));
+        let p = vdotq_s32(vdotq_s32(zero, lo, y0), hi, y1);
+        let sum = vaddvq_s32(p);
+        sumf += h2f(xb.d) * h2f(yb.d) * sum as f32;
+    }
+    sumf
+}
+
+/// Native NEON dotprod IQ4_XS x Q8_K.
+#[target_feature(enable = "neon,dotprod")]
+pub unsafe fn dot_iq4_xs_q8_k(x: &[BlockIQ4XS], y: &[BlockQ8_K]) -> f32 {
+    debug_assert_eq!(x.len(), y.len());
+    let table = vld1q_s8(KVALUES_IQ4NL.as_ptr() as *const i8);
+    let m4 = vdupq_n_u8(0x0f);
+    let zero = vdupq_n_s32(0);
+    let mut sumf = 0.0f32;
+    for (xb, yb) in x.iter().zip(y.iter()) {
+        let d = h2f(xb.d);
+        let mut sum = 0i32;
+        for ib in 0..8usize {
+            let ls = ((xb.scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f) as i32
+                | ((((xb.scales_h >> (2 * ib)) & 3) as i32) << 4);
+            let qbytes = vld1q_u8(xb.qs.as_ptr().add(ib * 16));
+            let lo = vqtbl1q_s8(table, vandq_u8(qbytes, m4));
+            let hi = vqtbl1q_s8(table, vshrq_n_u8::<4>(qbytes));
+            let y0 = vld1q_s8(yb.qs.as_ptr().add(ib * 32));
+            let y1 = vld1q_s8(yb.qs.as_ptr().add(ib * 32 + 16));
+            let p = vdotq_s32(vdotq_s32(zero, lo, y0), hi, y1);
+            sum += vaddvq_s32(p) * (ls - 32);
+        }
+        sumf += d * yb.d * sum as f32;
+    }
+    sumf
+}
+
 #[target_feature(enable = "neon")]
 pub unsafe fn dequantize_q2_k(blocks: &[BlockQ2_K], out: &mut [f32]) {
     debug_assert_eq!(out.len(), blocks.len() * QK_K);

@@ -472,6 +472,22 @@ fn is_dequant_fallback_type(ty: TensorType) -> bool {
     )
 }
 
+/// Whether the resolved backend has native SIMD integer dot kernels for the
+/// low-bit formats Q2_K/Q3_K/IQ4_XS and IQ4_NL. On hosts without them those
+/// formats keep the allocation-free dequantize-row fallback.
+#[inline]
+fn has_native_lowbit_dot(resolved: Resolved) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        matches!(resolved.simd, Simd::NeonDot | Simd::NeonI8mm)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = resolved;
+        false
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Activation quantization scratch
 // ---------------------------------------------------------------------------
@@ -872,6 +888,71 @@ pub fn attention_head(
     weighted_sum(ctx, &scores[..len], &v[..len * hd], out, len, hd);
 }
 
+/// Flash-style online-softmax attention for one query head over `len` KV
+/// positions. Keeps only a small fixed block of scores on the stack, rescales
+/// the running output/sum by the block maximum, and never allocates a
+/// full-length score buffer. Numerically stable for large logits; output is
+/// exact zero when `len == 0`.
+pub fn attention_head_online(
+    ctx: &ComputeContext,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    len: usize,
+    scale: f32,
+    out: &mut [f32],
+) {
+    const BLOCK: usize = 32;
+    let hd = q.len();
+    debug_assert!(k.len() >= len * hd && v.len() >= len * hd);
+    debug_assert_eq!(out.len(), hd);
+    if len == 0 {
+        out.fill(0.0);
+        return;
+    }
+    out.fill(0.0);
+    let mut running_max = f32::NEG_INFINITY;
+    let mut running_sum = 0.0f32;
+    let mut block_scores = [0.0f32; BLOCK];
+    let mut base = 0usize;
+    while base < len {
+        let n = BLOCK.min(len - base);
+        let mut block_max = f32::NEG_INFINITY;
+        for i in 0..n {
+            let key = &k[(base + i) * hd..(base + i + 1) * hd];
+            let score = dot_f32(ctx, q, key) * scale;
+            block_scores[i] = score;
+            if score > block_max {
+                block_max = score;
+            }
+        }
+        let new_max = running_max.max(block_max);
+        if running_sum > 0.0 && new_max != running_max {
+            let alpha = (running_max - new_max).exp();
+            for o in out.iter_mut() {
+                *o *= alpha;
+            }
+            running_sum *= alpha;
+        }
+        for i in 0..n {
+            let w = (block_scores[i] - new_max).exp();
+            running_sum += w;
+            let value = &v[(base + i) * hd..(base + i + 1) * hd];
+            for d in 0..hd {
+                out[d] += w * value[d];
+            }
+        }
+        running_max = new_max;
+        base += BLOCK;
+    }
+    if running_sum > 0.0 {
+        let inv = running_sum.recip();
+        for o in out.iter_mut() {
+            *o *= inv;
+        }
+    }
+}
+
 pub fn weighted_sum(
     ctx: &ComputeContext,
     weights: &[f32],
@@ -1161,6 +1242,7 @@ unsafe fn dot_q8_0_family(
                     // scalar affine dot.
                     TensorType::Q4_1 => neon::dot_q4_1_q8_0(cast_blocks(raw)?, q8),
                     TensorType::Q5_1 => neon::dot_q5_1_q8_0(cast_blocks(raw)?, q8),
+                    TensorType::IQ4_NL => neon::dot_iq4_nl_q8_0(cast_blocks(raw)?, q8),
                     _ => unreachable!(),
                 });
             }
@@ -1183,6 +1265,7 @@ unsafe fn dot_q8_0_family(
         TensorType::Q8_0 => scalar::dot_q8_0_q8_0(cast_blocks(raw)?, q8),
         TensorType::Q4_1 => scalar::dot_q4_1_q8_0(cast_blocks(raw)?, q8),
         TensorType::Q5_1 => scalar::dot_q5_1_q8_0(cast_blocks(raw)?, q8),
+        TensorType::IQ4_NL => scalar::dot_iq4_nl_q8_0(cast_blocks(raw)?, q8),
         _ => unreachable!(),
     })
 }
@@ -1201,6 +1284,9 @@ unsafe fn dot_k_family(
                 TensorType::Q4_K => neon::dot_q4_k_q8_k(cast_blocks(raw)?, q8),
                 TensorType::Q5_K => neon::dot_q5_k_q8_k(cast_blocks(raw)?, q8),
                 TensorType::Q6_K => neon::dot_q6_k_q8_k(cast_blocks(raw)?, q8),
+                TensorType::Q2_K => neon::dot_q2_k_q8_k(cast_blocks(raw)?, q8),
+                TensorType::Q3_K => neon::dot_q3_k_q8_k(cast_blocks(raw)?, q8),
+                TensorType::IQ4_XS => neon::dot_iq4_xs_q8_k(cast_blocks(raw)?, q8),
                 _ => unreachable!(),
             });
         }
@@ -1210,6 +1296,9 @@ unsafe fn dot_k_family(
         TensorType::Q4_K => scalar::dot_q4_k_q8_k(cast_blocks(raw)?, q8),
         TensorType::Q5_K => scalar::dot_q5_k_q8_k(cast_blocks(raw)?, q8),
         TensorType::Q6_K => scalar::dot_q6_k_q8_k(cast_blocks(raw)?, q8),
+        TensorType::Q2_K => scalar::dot_q2_k_q8_k(cast_blocks(raw)?, q8),
+        TensorType::Q3_K => scalar::dot_q3_k_q8_k(cast_blocks(raw)?, q8),
+        TensorType::IQ4_XS => scalar::dot_iq4_xs_q8_k(cast_blocks(raw)?, q8),
         _ => unreachable!(),
     })
 }
@@ -2031,6 +2120,12 @@ fn matmul_multi_impl(
                 | TensorType::TQ1_0
                 | TensorType::TQ2_0 => need_q8_0 = true,
                 TensorType::Q4_K | TensorType::Q5_K | TensorType::Q6_K => need_q8_k = true,
+                TensorType::IQ4_NL if has_native_lowbit_dot(resolved) => need_q8_0 = true,
+                TensorType::Q2_K | TensorType::Q3_K | TensorType::IQ4_XS
+                    if has_native_lowbit_dot(resolved) =>
+                {
+                    need_q8_k = true
+                }
                 TensorType::F32 | TensorType::F16 => {}
                 other if is_dequant_fallback_type(other) => has_dequant_fallback = true,
                 other => {
@@ -2853,12 +2948,18 @@ fn matmul_multi_impl(
                         | TensorType::Q5_0
                         | TensorType::Q8_0
                         | TensorType::Q4_1
-                        | TensorType::Q5_1 => {
+                        | TensorType::Q5_1
+                        | TensorType::IQ4_NL => {
                             let q8 =
                                 unsafe { q8_0_all.get_unchecked(t * q8_0_tok..(t + 1) * q8_0_tok) };
                             unsafe { dot_q8_0_family(resolved, ty, raw, q8).unwrap_or(f32::NAN) }
                         }
-                        TensorType::Q4_K | TensorType::Q5_K | TensorType::Q6_K => {
+                        TensorType::Q4_K
+                        | TensorType::Q5_K
+                        | TensorType::Q6_K
+                        | TensorType::Q2_K
+                        | TensorType::Q3_K
+                        | TensorType::IQ4_XS => {
                             let q8 =
                                 unsafe { q8_k_all.get_unchecked(t * q8_k_tok..(t + 1) * q8_k_tok) };
                             unsafe { dot_k_family(resolved, ty, raw, q8).unwrap_or(f32::NAN) }
@@ -3774,6 +3875,84 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn lowbit_native_simd_dot_matches_scalar_reference() {
+        let mut rng = 0x77aa_55cc_33ee_1199u64;
+        let ctx = ComputeContext::new(KernelBackend::Auto, 1).unwrap();
+        for ty in [
+            TensorType::Q2_K,
+            TensorType::Q3_K,
+            TensorType::IQ4_XS,
+            TensorType::IQ4_NL,
+        ] {
+            for &cols in &[256usize, 512] {
+                if ty == TensorType::IQ4_NL && cols == 512 {
+                    // legacy 32-element blocks also support multi-row/multi-block
+                }
+                let bb = ty.block_bytes().unwrap();
+                let nblocks = cols / ty.block_elems().unwrap();
+                let mut bytes = vec![0u8; bb * nblocks];
+                for v in bytes.iter_mut() {
+                    *v = (lcg(&mut rng) & 0xff) as u8;
+                }
+                for i in 0..nblocks {
+                    let off = i * bb;
+                    let (dpos, dmpos) = match ty {
+                        TensorType::Q2_K => (off + bb - 4, Some(off + bb - 2)),
+                        TensorType::Q3_K => (off + bb - 2, None),
+                        TensorType::IQ4_XS => (off, None),
+                        TensorType::IQ4_NL => (off, None),
+                        _ => unreachable!(),
+                    };
+                    bytes[dpos..dpos + 2]
+                        .copy_from_slice(&f32_to_f16(0.004 + 0.001 * i as f32).to_le_bytes());
+                    if let Some(p) = dmpos {
+                        bytes[p..p + 2]
+                            .copy_from_slice(&f32_to_f16(0.003 + 0.0005 * i as f32).to_le_bytes());
+                    }
+                    // Keep sign/scale bytes bounded so the reference is well-conditioned.
+                    if ty == TensorType::IQ4_XS {
+                        bytes[off + 2] &= 0x3f;
+                    }
+                }
+                let x: Vec<f32> = (0..cols).map(|_| rand_f32(&mut rng, 1.0)).collect();
+                let mw = MatWeight::new(ty, &bytes, 1, cols).unwrap();
+                let mut scratch = QuantScratch::new(cols, 1);
+                let mut got = [0.0f32; 1];
+                matvec(&ctx, &mw, &x, &mut got, &mut scratch).unwrap();
+                let q8_k = if cols % QK_K == 0 {
+                    make_q8_k(&x)
+                } else {
+                    Vec::new()
+                };
+                let q8_0 = make_q8_0(&x);
+                let expected = match ty {
+                    TensorType::Q2_K => {
+                        scalar::dot_q2_k_q8_k(bytemuck::cast_slice(&bytes), &q8_k)
+                    }
+                    TensorType::Q3_K => {
+                        scalar::dot_q3_k_q8_k(bytemuck::cast_slice(&bytes), &q8_k)
+                    }
+                    TensorType::IQ4_XS => {
+                        scalar::dot_iq4_xs_q8_k(bytemuck::cast_slice(&bytes), &q8_k)
+                    }
+                    TensorType::IQ4_NL => {
+                        scalar::dot_iq4_nl_q8_0(bytemuck::cast_slice(&bytes), &q8_0)
+                    }
+                    _ => unreachable!(),
+                };
+                assert!(got[0].is_finite(), "{} produced non-finite dot", ty.name());
+                assert!(
+                    (got[0] - expected).abs() <= 2e-3 * (1.0 + expected.abs()),
+                    "{} cols {cols}: SIMD dot {} vs scalar reference {}",
+                    ty.name(),
+                    got[0],
+                    expected
+                );
             }
         }
     }
@@ -5129,6 +5308,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn online_attention_matches_materialized_scores() {
+        let ctx = ComputeContext::new(KernelBackend::Auto, 1).unwrap();
+        let mut rng = 0x1357_9bdf_2468_ace0u64;
+        for &(hd, len, scale) in &[
+            (7usize, 1usize, 0.5f32),
+            (16, 33, 1.0 / 4.0),
+            (64, 97, 0.125),
+            (256, 65, 1.0 / 16.0),
+        ] {
+            let q: Vec<f32> = (0..hd).map(|_| rand_f32(&mut rng, 1.5)).collect();
+            let k: Vec<f32> = (0..len * hd).map(|_| rand_f32(&mut rng, 1.5)).collect();
+            let v: Vec<f32> = (0..len * hd).map(|_| rand_f32(&mut rng, 1.5)).collect();
+            let mut scores = vec![0.0f32; len];
+            let mut reference = vec![0.0f32; hd];
+            attention_head(&ctx, &q, &k, &v, len, scale, &mut scores, &mut reference);
+            let mut got = vec![f32::NAN; hd];
+            attention_head_online(&ctx, &q, &k, &v, len, scale, &mut got);
+            for (i, (&g, &r)) in got.iter().zip(reference.iter()).enumerate() {
+                assert!(g.is_finite());
+                assert!(
+                    (g - r).abs() <= 2e-5 * (1.0 + r.abs()),
+                    "online attention hd {hd} len {len} out[{i}] {g} vs {r}"
+                );
+            }
+            // Large logits must not overflow (max-shift stability).
+            let big: Vec<f32> = k.iter().map(|v| v * 1000.0).collect();
+            let mut big_scores = vec![0.0f32; len];
+            let mut big_ref = vec![0.0f32; hd];
+            attention_head(
+                &ctx,
+                &q,
+                &big,
+                &v,
+                len,
+                scale,
+                &mut big_scores,
+                &mut big_ref,
+            );
+            let mut big_got = vec![0.0f32; hd];
+            attention_head_online(&ctx, &q, &big, &v, len, scale, &mut big_got);
+            assert!(big_got.iter().all(|v| v.is_finite()));
+            for (&g, &r) in big_got.iter().zip(big_ref.iter()) {
+                assert!((g - r).abs() <= 1e-4 * (1.0 + r.abs()));
+            }
+        }
+        // Empty history yields zero output.
+        let mut empty = vec![9.0f32; 4];
+        attention_head_online(&ctx, &[1.0; 4], &[], &[], 0, 0.5, &mut empty);
+        assert!(empty.iter().all(|&v| v == 0.0));
+
     }
 
     #[cfg(target_arch = "x86_64")]
