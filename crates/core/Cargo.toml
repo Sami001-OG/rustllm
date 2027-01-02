@@ -111,3 +111,6 @@ required-features = ["deepseek"]
 [[test]]
 name = "deepseek_engram"
 required-features = ["deepseek"]
+
+[[test]]
+name = "moe_fused_decode"

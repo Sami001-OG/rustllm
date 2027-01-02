@@ -96,14 +96,26 @@ fn run_mode(model: &Model, cache_bytes: usize, threads: usize) {
 
 #[test]
 fn moe_prefill_decode_and_sampling_are_zero_allocation() {
-    let bytes = common::qwen2moe_bytes(true);
-    let path = std::env::temp_dir().join(format!("rustllm_moe_zero_{}.gguf", std::process::id()));
-    fs::write(&path, &bytes).unwrap();
-    let model = Model::load(&path, AlignmentPolicy::Gguf).unwrap();
-    for threads in [1usize, 2] {
-        run_mode(&model, 2 * common::EXPERT_BYTES, threads);
-        run_mode(&model, 0, threads);
+    for (tag, bytes, expert_bytes) in [
+        ("tq2_0", common::qwen2moe_bytes(true), common::EXPERT_BYTES),
+        (
+            "q4_k",
+            common::qwen2moe_q4k_bytes(true),
+            common::Q4K_EXPERT_BYTES,
+        ),
+    ] {
+        let path = std::env::temp_dir().join(format!(
+            "rustllm_moe_zero_{}_{}.gguf",
+            std::process::id(),
+            tag
+        ));
+        fs::write(&path, &bytes).unwrap();
+        let model = Model::load(&path, AlignmentPolicy::Gguf).unwrap();
+        for threads in [1usize, 2] {
+            run_mode(&model, 2 * expert_bytes, threads);
+            run_mode(&model, 0, threads);
+        }
+        drop(model);
+        let _ = fs::remove_file(&path);
     }
-    drop(model);
-    let _ = fs::remove_file(&path);
 }

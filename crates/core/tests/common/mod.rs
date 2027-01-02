@@ -18,7 +18,7 @@
 #![allow(dead_code)]
 
 use rustllm_core::{GgufFile, ModelConfig, TensorType};
-use rustllm_kernels::dequantize_raw;
+use rustllm_kernels::{dequantize_raw, f32_to_f16};
 
 pub const N_EMBD: usize = 256;
 pub const N_HEAD: usize = 4;
@@ -33,6 +33,8 @@ pub const N_EXPERT: usize = 4;
 pub const N_EXPERT_USED: usize = 2;
 pub const VOCAB: usize = 32;
 pub const EXPERT_BYTES: usize = 3 * N_FF_EXP * 66; // 3 TQ2_0 matrices per expert
+/// 3 Q4_K matrices per expert for the Q4_K synthetic fixture.
+pub const Q4K_EXPERT_BYTES: usize = 3 * N_FF_EXP * (N_EMBD / 256) * 144;
 
 pub fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u64).to_le_bytes());
@@ -232,6 +234,29 @@ pub fn make_tq2_0(rows: usize, cols: usize, state: &mut u64) -> Vec<u8> {
     out
 }
 
+pub fn make_q4_k(rows: usize, cols: usize, state: &mut u64) -> Vec<u8> {
+    assert_eq!(cols % 256, 0);
+    let nb = cols / 256;
+    let mut out = vec![0u8; rows * nb * 144];
+    for r in 0..rows {
+        for b in 0..nb {
+            let off = (r * nb + b) * 144;
+            for k in 0..128 {
+                out[off + 16 + k] = (lcg(state) & 0xff) as u8;
+            }
+            // scales: scale=1, min=0 for all 8 sub-blocks
+            out[off..off + 4].copy_from_slice(&[1, 1, 1, 1]);
+            out[off + 4..off + 8].copy_from_slice(&[0, 0, 0, 0]);
+            out[off + 8..off + 12].copy_from_slice(&[1, 1, 1, 1]);
+            let d = f32_to_f16(0.02);
+            let dmin = f32_to_f16(0.0);
+            out[off..off + 2].copy_from_slice(&d.to_le_bytes());
+            out[off + 2..off + 4].copy_from_slice(&dmin.to_le_bytes());
+        }
+    }
+    out
+}
+
 pub fn make_f32(n: usize, amp: f32, state: &mut u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(n * 4);
     for _ in 0..n {
@@ -250,8 +275,20 @@ fn f32_vec(v: &[f32]) -> Vec<u8> {
     out
 }
 
-fn moe_tensors(arch: &str, shared: bool, qk_norm: bool, router_zero: bool, state: &mut u64) -> Vec<(String, Vec<u64>, TensorType, Vec<u8>)> {
+fn moe_tensors(
+    arch: &str,
+    shared: bool,
+    qk_norm: bool,
+    router_zero: bool,
+    state: &mut u64,
+    expert_ty: TensorType,
+) -> Vec<(String, Vec<u64>, TensorType, Vec<u8>)> {
     let n = N_EMBD as u64;
+    let make_expert = |rows: usize, cols: usize, state: &mut u64| match expert_ty {
+        TensorType::TQ2_0 => make_tq2_0(rows, cols, state),
+        TensorType::Q4_K => make_q4_k(rows, cols, state),
+        other => panic!("unsupported synthetic expert type {other:?}"),
+    };
     let mut t: Vec<(String, Vec<u64>, TensorType, Vec<u8>)> = Vec::new();
     t.push((
         "token_embd.weight".into(),
@@ -331,20 +368,20 @@ fn moe_tensors(arch: &str, shared: bool, qk_norm: bool, router_zero: bool, state
     t.push((
         "blk.0.ffn_gate_exps.weight".into(),
         vec![n, N_FF_EXP as u64, N_EXPERT as u64],
-        TensorType::TQ2_0,
-        make_tq2_0(gate_rows, N_EMBD, state),
+        expert_ty,
+        make_expert(gate_rows, N_EMBD, state),
     ));
     t.push((
         "blk.0.ffn_up_exps.weight".into(),
         vec![n, N_FF_EXP as u64, N_EXPERT as u64],
-        TensorType::TQ2_0,
-        make_tq2_0(gate_rows, N_EMBD, state),
+        expert_ty,
+        make_expert(gate_rows, N_EMBD, state),
     ));
     t.push((
         "blk.0.ffn_down_exps.weight".into(),
         vec![N_FF_EXP as u64, n, N_EXPERT as u64],
-        TensorType::TQ2_0,
-        make_tq2_0(N_EXPERT * N_EMBD, N_FF_EXP, state),
+        expert_ty,
+        make_expert(N_EXPERT * N_EMBD, N_FF_EXP, state),
     ));
     if shared {
         t.push((
@@ -390,19 +427,27 @@ fn moe_tensors(arch: &str, shared: bool, qk_norm: bool, router_zero: bool, state
 
 pub fn qwen2moe_bytes(router_zero: bool) -> Vec<u8> {
     let mut state = 0x1357_9bdf_2468_ace0u64;
-    let tensors = moe_tensors("qwen2moe", true, false, router_zero, &mut state);
+    let tensors = moe_tensors("qwen2moe", true, false, router_zero, &mut state, TensorType::TQ2_0);
+    build_gguf(&meta_common("qwen2moe", true, false), &tensors)
+}
+
+/// Same synthetic Qwen2-MoE fixture with Q4_K routed-expert matrices (K-quant
+/// fused decode and x86 VNNI/AVX2 low-bit paths).
+pub fn qwen2moe_q4k_bytes(router_zero: bool) -> Vec<u8> {
+    let mut state = 0x1357_9bdf_2468_ace0u64;
+    let tensors = moe_tensors("qwen2moe", true, false, router_zero, &mut state, TensorType::Q4_K);
     build_gguf(&meta_common("qwen2moe", true, false), &tensors)
 }
 
 pub fn qwen3moe_bytes(router_zero: bool) -> Vec<u8> {
     let mut state = 0x2468_ace0_1357_9bdfu64;
-    let tensors = moe_tensors("qwen3moe", false, true, router_zero, &mut state);
+    let tensors = moe_tensors("qwen3moe", false, true, router_zero, &mut state, TensorType::TQ2_0);
     build_gguf(&meta_common("qwen3moe", false, true), &tensors)
 }
 
 pub fn olmoe_bytes(router_zero: bool) -> Vec<u8> {
     let mut state = 0x1122_3344_5566_7788u64;
-    let tensors = moe_tensors("olmoe", false, true, router_zero, &mut state);
+    let tensors = moe_tensors("olmoe", false, true, router_zero, &mut state, TensorType::TQ2_0);
     build_gguf(&meta_common("olmoe", false, true), &tensors)
 }
 

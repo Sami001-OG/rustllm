@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Native x86_64 low-bit dot kernels (Q2_K/Q3_K/IQ4_XS/IQ4_NL AVX2 + AVX-512 VNNI) are DONE locally and pushed. Next local items: fused MoE expert decode (shared Q8_K activation, row-chunk dispatches across experts) and adaptive default n-gram speculation. Real Qwen4/DeepSeek checkpoint execution and real MoE/GPU benchmarks remain BLOCKED: infrastructure/hardware.
+NEXT: Native x86 low-bit dot kernels and fused MoE expert decode (frozen below) are DONE locally and pushed. Next local item: make adaptive n-gram self-speculation the CLI default gated on measured acceptance. Real Qwen4/DeepSeek checkpoint execution, real MoE/GPU benchmarks and hosted/x86 Native AArch64/bionic size measurement remain BLOCKED: infrastructure/hardware.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -806,4 +806,27 @@ Expected vs observed; first discrepancy if any:
 Remaining risk or blocker:
 - Throughput (1-6 GB/s per call here) is below hand-tuned llama.cpp AVX-512 low-bit kernels; cross-row vectorization/AMX would be the next step. x86_64 default CLI size is 981,808 B (<960 KiB = 983,040 B; 1,760 B above the 960,000 decimal target); AArch64 musl cross build is 864,144 B (<920,000 B). Pre-existing packed_decode sidecar assertion still fails on x86_64.
 NEXT: fused MoE expert decode; then adaptive default n-gram speculation.
+```
+
+
+```text
+Task / status / date: Fused single-token MoE expert decode (shared activation quantization + row-chunk expert dispatch) / DONE / 2027-01-02
+Base commit and branch: (previous x86 low-bit kernels commit) / qwen4-q01-checkpoint
+Files changed: crates/kernels/src/{moe_decode.rs (new),lib.rs}, crates/core/src/{backend.rs,engine.rs,scratch.rs}, crates/cli/src/gpu.rs, crates/core/tests/{common/mod.rs,moe_fused_decode.rs (new),moe_zero_alloc.rs}, crates/core/Cargo.toml, crates/kernels/examples/moe_ffn_bench.rs, docs/PROGRESS.md, GAPS.md
+Reference revision, fixture, or benchmark run:
+- Synthetic Qwen2-MoE fixtures: existing TQ2_0 experts (Q8_0 family) and new Q4_K experts (`qwen2moe_q4k_bytes`, 3x256x256 Q4_K matrices per expert, independent FP32 reference_logits).
+- 1024x2048 expert microbench (`cargo run --locked --release -p rustllm-kernels --example moe_ffn_bench`, 8 experts, 2 threads, Q4_K).
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-core --release --test moe_fused_decode -> 2 passed (TQ2_0 and Q4_K models: fused decode steps > 0 on Auto and Scalar; prefill/decode Auto vs Scalar max_abs < 1e-4, cosine >= 0.9999, identical argmax; cache hits/misses > 0; independent FP32 reference cosine >= 0.999 and identical argmax).
+- cargo test --locked -p rustllm-core --release --test moe --test moe_zero_alloc -> moe 6 passed (unchanged parity/cache/routing tests now exercising fused decode), moe_zero_alloc 1 passed for both TQ2_0 and Q4_K fixtures, threads 1 and 2, hot-cache and streaming modes (0 heap allocations after warmup).
+- cargo test --locked -p rustllm-core --release --lib scratch -> 3 passed (`estimate_bytes_matches_allocation` updated for the new fused scratch buffers).
+- cargo test --locked -p rustllm-kernels --release -> 37 lib passed; cargo clippy --locked --workspace --all-targets --release -- -D warnings -> clean.
+- moe_ffn_bench paired runs: fused 1.879-2.025 ms vs old per-expert path 2.108-2.278 ms (1.03-1.12x faster) on the 2-thread memory-bound sandbox; down outputs bit-identical (max diff 0.0).
+- cargo test --locked -p rustllm-cli --release --features qwen4,bench-trace --test qwen4_cli -> 1 passed.
+- Skips/not run: no real OLMoE/MoE model benchmark (local <400 MB model policy; real MoE benchmark BLOCKED: infrastructure); GPU backends keep the default non-fused path (`moe_decode_supported` false); prefill MoE still uses the per-expert batched path.
+Expected vs observed; first discrepancy if any:
+- First fused run declined eligible experts because the buffer-size guard compared the Q8_K input length against Q8_0 block count (8 > 1); fixed by per-family guards, then sliced Q8_K only for the K family (out-of-range slice fixed). Parity and zero-alloc tests passed afterwards; outputs match the old path exactly on Q4_K (integer dots + identical f32 combine order).
+Remaining risk or blocker:
+- Gain is modest on a 2-thread memory-bound host (1.03-1.12x); the structural win is finer row-chunk load balancing across all threads when few experts are selected (e.g. top-2 on 4+ cores) and one shared activation quantization per layer instead of one per expert. Prefill MoE remains unfused; raw weights are used (no repacked/AMX expert layouts).
+NEXT: adaptive default n-gram self-speculation.
 ```

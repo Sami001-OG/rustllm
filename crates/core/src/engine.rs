@@ -12,7 +12,10 @@ use crate::moe_cache::{CacheAccess, MoeCacheStats, MoeHotCache};
 use crate::moe_page_policy::{MoeExpertPagePlan, MoeExpertPolicyStats};
 use crate::prefetch::MmapPrefetcher;
 use crate::scratch::{Scratch, MOE_WORKERS};
-use rustllm_kernels::{self as kernels, KernelBackend, MatWeight, QuantScratch, Resolved};
+use rustllm_kernels::{
+    self as kernels, KernelBackend, MatWeight, MoeDecodeScratch, MoeFfnExpert, QuantScratch,
+    Resolved, TensorType,
+};
 
 /// Default byte budget for the adaptive MoE hot-expert cache.
 pub const DEFAULT_MOE_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -355,6 +358,11 @@ impl<'m, B: Backend> Engine<'m, B> {
 
     pub fn scratch_bytes(&self) -> usize {
         self.scratch.bytes()
+    }
+
+    /// Number of fused single-token MoE decode passes executed (diagnostic).
+    pub fn moe_fused_decode_steps(&self) -> u64 {
+        self.scratch.moe_fused_steps
     }
 
     /// MoE hot-expert cache statistics (None for dense models).
@@ -1147,8 +1155,121 @@ fn forward_moe_into_proj<B: Backend>(
     //    a private pre-allocated scratch lane, eliminating per-expert
     //    barriers). Batched prefill/verification groups tokens per unique
     //    expert and runs the 4-token SIMD GEMM tile inside matmul_multi.
+    // 5a. Fused single-token decode: every selected expert's gate/up/SwiGLU
+    //     and down rows are load-balanced across the pool in two dynamic
+    //     dispatches with one shared activation quantization. Fine-grained
+    //     row tasks use all threads even when few experts are selected.
+    const FUSED_MAX_EXPERTS: usize = 16;
+    let mut fused_done = false;
+    if n == 1
+        && unique > 0
+        && unique <= FUSED_MAX_EXPERTS
+        && backend.moe_decode_supported(
+            moe.experts.gate.ty,
+            moe.experts.up.ty,
+            moe.experts.down.ty,
+            ne,
+            width,
+        )
+    {
+        for ui in 0..unique {
+            let e = sc.moe_unique_experts[ui] as usize;
+            let status = match cache.access(layer, e as u32) {
+                CacheAccess::Hit(slot) => slot as i32,
+                CacheAccess::Miss { admit: false } => -1,
+                CacheAccess::Miss { admit: true } => -2,
+            };
+            sc.moe_expert_status[ui] = status;
+        }
+        let dummy = MatWeight::new(TensorType::F32, &[], 0, 0).map_err(CoreError::Kernel)?;
+        let mut fused_experts = [MoeFfnExpert {
+            gate: dummy,
+            up: dummy,
+            down: dummy,
+        }; FUSED_MAX_EXPERTS];
+        {
+            let ex = &moe.experts;
+            for ui in 0..unique {
+                let e = sc.moe_unique_experts[ui] as usize;
+                let status = sc.moe_expert_status[ui];
+                let (gate_bytes, up_bytes, down_bytes) = if status >= 0 {
+                    let slot = status as usize;
+                    let g = ex.gate_expert_bytes;
+                    let u = ex.up_expert_bytes;
+                    let d = ex.down_expert_bytes;
+                    (
+                        cache.slot_slice(slot, 0, g),
+                        cache.slot_slice(slot, g, u),
+                        cache.slot_slice(slot, g + u, d),
+                    )
+                } else {
+                    (
+                        ex.gate_expert_slice(e),
+                        ex.up_expert_slice(e),
+                        ex.down_expert_slice(e),
+                    )
+                };
+                let gate_mw =
+                    MatWeight::new(ex.gate.ty, gate_bytes, width, ne).map_err(CoreError::Kernel)?;
+                let up_mw =
+                    MatWeight::new(ex.up.ty, up_bytes, width, ne).map_err(CoreError::Kernel)?;
+                let down_mw =
+                    MatWeight::new(ex.down.ty, down_bytes, ne, width).map_err(CoreError::Kernel)?;
+                fused_experts[ui] = MoeFfnExpert {
+                    gate: gate_mw,
+                    up: up_mw,
+                    down: down_mw,
+                };
+            }
+        }
+        let ok = {
+            let mut fused_scratch = MoeDecodeScratch {
+                hidden: &mut sc.moe_fused_hidden,
+                down: &mut sc.moe_down,
+                worker_up: &mut sc.moe_worker_up,
+                q8_k_in: &mut sc.moe_q8k_in,
+                q8_0_in: &mut sc.moe_q8_0_in,
+                q8_k_hidden: &mut sc.moe_fused_hidden_q8k,
+                q8_0_hidden: &mut sc.moe_fused_hidden_q8_0,
+            };
+            backend.moe_decode(&fused_experts[..unique], &sc.xb[..ne], &mut fused_scratch)?
+        };
+        if !ok {
+            return Err(CoreError::Kernel(
+                "fused MoE decode unexpectedly declined eligible experts".into(),
+            ));
+        }
+        sc.moe_fused_steps += 1;
+        let ex = &moe.experts;
+        for ui in 0..unique {
+            let e = sc.moe_unique_experts[ui] as usize;
+            if sc.moe_expert_status[ui] == -2 {
+                cache.insert(
+                    layer,
+                    e as u32,
+                    ex.gate_expert_slice(e),
+                    ex.up_expert_slice(e),
+                    ex.down_expert_slice(e),
+                );
+            }
+            let mut w = 0.0f32;
+            for j in 0..k {
+                if sc.moe_selected[j] as usize == e {
+                    w = sc.moe_weights[j];
+                    break;
+                }
+            }
+            let cell = ui * ne;
+            let (_, src_after) = sc.moe_down.split_at(cell);
+            backend.axpy(&mut sc.proj[..ne], &src_after[..ne], w);
+        }
+        fused_done = true;
+    }
+
     let parallel_decode = n == 1 && unique > 1 && backend.threads() > 1;
-    if parallel_decode {
+    if fused_done {
+        // Routed experts already accumulated into sc.proj.
+    } else if parallel_decode {
         let max_workers = backend.threads().min(MOE_WORKERS).max(1);
         for ui in 0..unique {
             let e = sc.moe_unique_experts[ui] as usize;

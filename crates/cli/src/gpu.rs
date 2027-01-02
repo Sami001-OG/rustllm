@@ -211,6 +211,32 @@ impl Backend for ActiveBackend {
         }
     }
 
+    fn moe_decode_supported(
+        &self,
+        gate_ty: rustllm_kernels::TensorType,
+        up_ty: rustllm_kernels::TensorType,
+        down_ty: rustllm_kernels::TensorType,
+        ncols_in: usize,
+        width: usize,
+    ) -> bool {
+        match self {
+            Self::Cpu(b) => b.moe_decode_supported(gate_ty, up_ty, down_ty, ncols_in, width),
+            _ => false,
+        }
+    }
+
+    fn moe_decode(
+        &self,
+        experts: &[rustllm_kernels::MoeFfnExpert<'_>],
+        x: &[f32],
+        scratch: &mut rustllm_kernels::MoeDecodeScratch<'_>,
+    ) -> Result<bool, CoreError> {
+        match self {
+            Self::Cpu(b) => b.moe_decode(experts, x, scratch),
+            _ => Ok(false),
+        }
+    }
+
     fn rmsnorm(&self, x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
         match self {
             Self::Cpu(b) => b.rmsnorm(x, w, out, eps),

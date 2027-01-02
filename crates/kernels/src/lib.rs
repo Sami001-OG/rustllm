@@ -183,6 +183,11 @@ pub use packed::{
 };
 pub use pool::ThreadPool;
 pub use quant::*;
+
+mod moe_decode;
+pub use moe_decode::{
+    moe_ffn_decode, moe_ffn_supported, MoeDecodeScratch, MoeFfnExpert, MOE_DECODE_LANES,
+};
 #[cfg(target_arch = "x86_64")]
 pub use x86_amx::AmxPacked;
 #[cfg(target_arch = "x86_64")]

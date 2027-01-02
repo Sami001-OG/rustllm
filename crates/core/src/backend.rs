@@ -19,7 +19,8 @@ use crate::error::CoreError;
 use crate::kv_cache::{KvCache, KvCacheDtype};
 use crate::model::ModelWeights;
 use rustllm_kernels::{
-    self as kernels, ComputeContext, KernelBackend, MatWeight, QuantScratch, Resolved, RopeLayout,
+    self as kernels, ComputeContext, KernelBackend, MatWeight, MoeDecodeScratch, MoeFfnExpert,
+    QuantScratch, Resolved, RopeLayout, TensorType,
 };
 
 /// Static-dispatch execution backend used by [`crate::Engine`].
@@ -60,6 +61,33 @@ pub trait Backend: Sync {
         for task in 0..n_tasks {
             f(0, task);
         }
+    }
+
+    /// Whether [`Backend::moe_decode`] can run a single-token fused expert
+    /// FFN with these matrix types and dimensions. Default: false.
+    fn moe_decode_supported(
+        &self,
+        gate_ty: TensorType,
+        up_ty: TensorType,
+        down_ty: TensorType,
+        ncols_in: usize,
+        width: usize,
+    ) -> bool {
+        let _ = (gate_ty, up_ty, down_ty, ncols_in, width);
+        false
+    }
+
+    /// Fused single-token expert FFN decode (gate/up/SwiGLU/down for all
+    /// selected experts in one call using `scratch`). Returns `Ok(false)` when
+    /// unsupported; the default backend leaves `scratch` untouched.
+    fn moe_decode(
+        &self,
+        experts: &[MoeFfnExpert<'_>],
+        x: &[f32],
+        scratch: &mut MoeDecodeScratch<'_>,
+    ) -> Result<bool, CoreError> {
+        let _ = (experts, x, scratch);
+        Ok(false)
     }
 
     /// RMSNorm: `out = x / rms(x) * w`.
@@ -220,6 +248,33 @@ impl Backend for CpuBackend {
     ) {
         self.ctx
             .parallel_for_limited(n_tasks, max_threads, f);
+    }
+
+    fn moe_decode_supported(
+        &self,
+        gate_ty: TensorType,
+        up_ty: TensorType,
+        down_ty: TensorType,
+        ncols_in: usize,
+        width: usize,
+    ) -> bool {
+        kernels::moe_ffn_supported(
+            self.ctx.resolved(),
+            gate_ty,
+            up_ty,
+            down_ty,
+            ncols_in,
+            width,
+        )
+    }
+
+    fn moe_decode(
+        &self,
+        experts: &[MoeFfnExpert<'_>],
+        x: &[f32],
+        scratch: &mut MoeDecodeScratch<'_>,
+    ) -> Result<bool, CoreError> {
+        kernels::moe_ffn_decode(&self.ctx, experts, x, scratch).map_err(CoreError::Kernel)
     }
 
     #[inline]
