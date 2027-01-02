@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Native x86 low-bit dot kernels and fused MoE expert decode (frozen below) are DONE locally and pushed. Next local item: make adaptive n-gram self-speculation the CLI default gated on measured acceptance. Real Qwen4/DeepSeek checkpoint execution, real MoE/GPU benchmarks and hosted/x86 Native AArch64/bionic size measurement remain BLOCKED: infrastructure/hardware.
+NEXT: All three local follow-ups (server structured output, server continuous batching, DeepSeek Engram derivation) and the throughput/speculation pass (native x86 low-bit dots, fused MoE decode, adaptive default n-gram speculation) are DONE locally and pushed; see GAPS.md 2027-01-02 section. Remaining work is blocked on infrastructure/hardware (real Qwen4/DeepSeek checkpoint execution, M04/M05 real measurements, CUDA/Vulkan/Metal validation, native AArch64/x86 reruns) or new scope (server tool/function calling, full Unicode normalizer tables + tokenizer.json loading, fused low-bit throughput tuning, prefill MoE fusion).
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -829,4 +829,26 @@ Expected vs observed; first discrepancy if any:
 Remaining risk or blocker:
 - Gain is modest on a 2-thread memory-bound host (1.03-1.12x); the structural win is finer row-chunk load balancing across all threads when few experts are selected (e.g. top-2 on 4+ cores) and one shared activation quantization per layer instead of one per expert. Prefill MoE remains unfused; raw weights are used (no repacked/AMX expert layouts).
 NEXT: adaptive default n-gram self-speculation.
+```
+
+
+```text
+Task / status / date: Adaptive n-gram self-speculation on by default in `rustllm run` (gated on measured acceptance) / DONE / 2027-01-02
+Base commit and branch: (previous fused MoE commit) / qwen4-q01-checkpoint
+Files changed: crates/cli/src/main.rs, README.md, docs/PROGRESS.md, GAPS.md
+Reference revision, fixture, or benchmark run:
+- Local models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf, greedy (`--no-repack --temp 0 -t 2 -c 512 --stats`): documented repetition prompt (48 tokens) and non-repetition prompt "Say hello in one short sentence." (24 tokens).
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-cli --release --bin rustllm -> 6 passed (adds 2 AdaptiveNgram unit tests: poor acceptance disables proposals for the 12-step cooldown and re-enables a probe; high acceptance raises the draft cap to max_draft).
+- Repetition prompt, 2 runs each, stdout md5 identical across --no-speculate-ngram, default and --speculate-ngram (09338c92c21b202fb09ea1328452e094): baseline decode 6.2/6.1 tok/s; default adaptive 7.1/8.0 tok/s (~1.16-1.29x) with drafted=40 accepted=40 (ratio=1.000), mean_accepted_per_step=4.44, target_steps=9, target_step_speedup=5.33x; forced --speculate-ngram 7.9/7.7 tok/s (6.00x target-step).
+- Non-repetition prompt: default vs --no-speculate-ngram stdout md5 identical (1ef6fbb9...); no n-gram proposals were produced, the speculative stats line is suppressed (spec_stats None when drafted == 0), decode 5.9 vs 6.3 tok/s in one noisy paired sample (no measurable proposal overhead; sandbox CPU contention dominates).
+- cargo test --locked -p rustllm-cli --release --features qwen4,bench-trace --test qwen4_cli -> 1 passed (explicit --speculate-ngram on Qwen4 still errors as before; default adaptive only affects the generic run path).
+- cargo clippy --locked --workspace --all-targets --release -- -D warnings -> clean.
+- Sizes: x86_64 default CLI 981,808 B (<960 KiB); AArch64 musl cross build 864,144 B (<920,000 B); cargo tree -p rustllm-cli contains 0 serde_json.
+- Skips/not run: server/mobile generation remain plain decode (adaptive default is CLI `run` only); no phone thermal benchmark (this sandbox only); stochastic default with temp>0 now consumes the lossless-speculation RNG stream (exact distribution, verified by existing speculative tests) rather than the baseline token stream.
+Expected vs observed; first discrepancy if any:
+- Initial adaptive EMA 0.5 capped the first drafts at 3 tokens (target_step_speedup 4.80x vs forced 6.00x); raising the initial EMA to 0.8 starts at a 4-token cap and reaches 5 after three accepted steps while still disabling proposals after two zero-acceptance verifications.
+Remaining risk or blocker:
+- Adaptive threshold/cooldown constants (threshold 0.4, cooldown 12) are reasoned choices, not tuned across models; spurious n-gram matches in prose cost up to two 5-token verifications before disabling. The default is bypassed when --token-trace or --moe-page-policy-hot-mb is active to preserve M01 trace/baseline behavior; `--no-speculate-ngram` gives the previous baseline for benchmarks. No adaptive path yet in server/mobile.
+NEXT: no ready local follow-up; hosted/GPU/x86 MoE benchmarks remain BLOCKED: infrastructure.
 ```

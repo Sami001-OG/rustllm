@@ -206,7 +206,9 @@ cargo build --release
 # Low-memory KV cache: --kv-cache q8_0 (per-channel K groups + per-token V, >0.999 canonical cosine)
 # Lossless speculative decoding (greedy --temp 0 stays 100% token-identical):
 #   Mode B zero-RAM n-gram self-speculation (great for repeated/copied spans):
+./target/release/rustllm run -m MODEL -p "..." --temp 0 --stats   # adaptive n-gram self-speculation is on by default
 ./target/release/rustllm run -m MODEL -p "..." --temp 0 --speculate-ngram --ngram-size 3 --ngram-max-draft 5 --stats
+./target/release/rustllm run -m MODEL -p "..." --temp 0 --no-speculate-ngram --stats   # baseline, no speculation
 #   Mode A draft model (same tokenizer/vocab; --draft-k auto adapts 1..8 from acceptance EMA):
 ./target/release/rustllm run -m MODEL --draft-model DRAFT.gguf --draft-k auto --stats
 #   Plan target + draft RAM (weights, KV, scratch, runtime overhead) before running:
@@ -414,7 +416,7 @@ stripped CPU binary strictly <1,000,000 bytes on every platform.
   and `engine_kv_rollback_logits_exact_f16_and_q8` (exact logits after crossing
   a 32-token Q8_0 group boundary).
 - **Mode B — zero-RAM n-gram self-speculation** (`core::speculative::NgramIndex`,
-  CLI `--speculate-ngram`, `--ngram-size N` default 3, `--ngram-max-draft N`
+  CLI adaptive n-gram self-speculation by default (gated on measured acceptance; disable with `--no-speculate-ngram`, or force the always-propose mode with `--speculate-ngram`), `--ngram-size N` default 3, `--ngram-max-draft N`
   default 5, 1..8): pre-allocated token ring + open-addressed hash index
   (`NgramIndex::try_new`); no token hash-map allocations or KV-cache draft cost.
   Deterministic proposals are verified as point-mass delta proposals with exact
@@ -1354,7 +1356,7 @@ and open gaps with next steps). Highlights:
   specific attention variants beyond GQA + RoPE. RoPE scaling: none, linear,
   YaRN (factor/orig-ctx/beta/ext/attn factors), and Llama-3 smooth scaling via
   `rope_freqs.weight`.
-- Lossless speculative decoding: n-gram self-speculation (`--speculate-ngram`,
+- Lossless speculative decoding: adaptive n-gram self-speculation is on by default in `rustllm run` (gated on measured acceptance; disable with `--no-speculate-ngram`, force with `--speculate-ngram`); n-gram self-speculation (`--speculate-ngram`,
   zero extra model RAM, pre-allocated ring/index) and draft-model speculation
   (`--draft-model`, `--draft-k auto|1..8`, requires compatible tokenizer/vocab,
   plan accounts for draft RAM). Greedy `--temp 0` output is bit-identical to

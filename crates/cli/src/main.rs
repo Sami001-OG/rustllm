@@ -71,7 +71,10 @@ COMMON OPTIONS:
       --moe-cache-mb MB   MoE hot-expert cache budget (default 64 MiB; 0 = stream)
       --draft-model PATH  Draft model for lossless speculative decoding
       --draft-k MODE      Draft tokens per step: auto (default) or 1..8
-      --speculate-ngram   Zero-RAM n-gram self-speculation (prompt lookup)
+      --speculate-ngram   Force zero-RAM n-gram self-speculation (default:
+                          adaptive n-gram speculation gated on measured
+                          acceptance; use --no-speculate-ngram to disable)
+      --no-speculate-ngram Disable the default adaptive n-gram speculation
       --ngram-size N      N-gram length for self-speculation (default 3)
       --ngram-max-draft N Max n-gram draft tokens per step (default 5, 1..8)
       --chat              Wrap prompt in the model's chat template (ChatML/Llama-3)
@@ -190,6 +193,7 @@ struct Args {
     draft_model: Option<String>,
     draft_k: Option<usize>,
     speculate_ngram: bool,
+    no_speculate_ngram: bool,
     ngram_size: usize,
     ngram_max_draft: usize,
     #[cfg(feature = "bench-trace")]
@@ -245,6 +249,7 @@ impl Default for Args {
             draft_model: None,
             draft_k: None,
             speculate_ngram: false,
+            no_speculate_ngram: false,
             ngram_size: 3,
             ngram_max_draft: 5,
             #[cfg(feature = "bench-trace")]
@@ -498,6 +503,9 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--speculate-ngram" => {
                 a.speculate_ngram = true;
             }
+            "--no-speculate-ngram" => {
+                a.no_speculate_ngram = true;
+            }
             "--ngram-size" => {
                 let n: usize = parse_arg_val(&next_arg(&raw, &mut i, &cur)?, "invalid --ngram-size value")?;
                 if n == 0 {
@@ -542,6 +550,12 @@ fn parse_args() -> Result<Option<Args>, String> {
     }
     if a.draft_model.is_some() && a.speculate_ngram {
         return Err("--draft-model and --speculate-ngram are mutually exclusive".into());
+    }
+    if a.speculate_ngram && a.no_speculate_ngram {
+        return Err("--speculate-ngram and --no-speculate-ngram are mutually exclusive".into());
+    }
+    if a.no_speculate_ngram && a.cmd != Cmd::Run {
+        return Err("--no-speculate-ngram is only supported by the run subcommand".into());
     }
     if a.draft_model.is_some() && !matches!(a.cmd, Cmd::Run | Cmd::Plan) {
         return Err("--draft-model is only supported by the run/plan subcommands".into());
@@ -937,11 +951,68 @@ fn stream_spec_token<W: Write>(
     Ok((true, stop_hit || *generated >= n_predict))
 }
 
+/// Adaptive gating for default n-gram self-speculation.
+///
+/// The controller starts with a moderate draft cap, lowers the cap while
+/// acceptance is middling, and disables proposals for a cooldown window of
+/// plain decode steps when the measured acceptance EMA drops below the
+/// threshold. After the cooldown a probe proposal re-enables speculation.
+struct AdaptiveNgram {
+    ema: f32,
+    cooldown: usize,
+    max_draft: usize,
+}
+
+impl AdaptiveNgram {
+    const ACCEPT_THRESHOLD: f32 = 0.4;
+    const COOLDOWN_STEPS: usize = 12;
+    const INITIAL_EMA: f32 = 0.8;
+
+    fn new(max_draft: usize) -> Self {
+        Self {
+            ema: Self::INITIAL_EMA,
+            cooldown: 0,
+            max_draft: max_draft.max(1),
+        }
+    }
+
+    fn allowing(&self) -> bool {
+        self.cooldown == 0
+    }
+
+    /// Draft-token cap derived from the measured acceptance EMA.
+    fn draft_limit(&self) -> usize {
+        let lo = 2.min(self.max_draft);
+        ((self.ema * self.max_draft as f32).round() as usize).clamp(lo, self.max_draft)
+    }
+
+    fn on_plain_step(&mut self) {
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            if self.cooldown == 0 {
+                self.ema = Self::INITIAL_EMA;
+            }
+        }
+    }
+
+    fn on_verify(&mut self, drafted: usize, accepted: usize) {
+        if drafted == 0 {
+            return;
+        }
+        let ratio = accepted as f32 / drafted as f32;
+        self.ema = 0.7 * self.ema + 0.3 * ratio;
+        if self.ema < Self::ACCEPT_THRESHOLD {
+            self.cooldown = Self::COOLDOWN_STEPS;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_spec_ngram<W: Write>(
     a: &Args,
     tok: &Tokenizer,
     engine: &mut Engine<'_, gpu::CliBackend>,
+    adaptive: bool,
     prompt_ids: &[u32],
     logits: &mut [f32],
     params: &SampleParams,
@@ -967,6 +1038,7 @@ fn run_spec_ngram<W: Write>(
     let mut stats = SpeculativeStats::default();
     let mut generated = 0usize;
     let mut first_token_at: Option<Instant> = None;
+    let mut gate = AdaptiveNgram::new(max_draft);
 
     while generated < a.n_predict {
         let remaining_predict = a.n_predict - generated;
@@ -990,8 +1062,15 @@ fn run_spec_ngram<W: Write>(
             }
             break;
         }
-        let mut k = index.propose(&mut draft);
+        let mut k = if adaptive && !gate.allowing() {
+            0
+        } else {
+            index.propose(&mut draft)
+        };
         k = k.min(max_draft).min(remaining_predict);
+        if adaptive && k > 0 {
+            k = k.min(gate.draft_limit());
+        }
         if ctx_left >= 2 {
             k = k.min(ctx_left - 1);
         } else {
@@ -1001,6 +1080,9 @@ fn run_spec_ngram<W: Write>(
             // No usable proposal / no room for batched verification:
             // single-token baseline step.
             stats.steps += 1;
+            if adaptive {
+                gate.on_plain_step();
+            }
             let token = sample_token_with_history(logits, history, params, sample_scratch, rng);
             if first_token_at.is_none() {
                 first_token_at = Some(Instant::now());
@@ -1052,6 +1134,9 @@ fn run_spec_ngram<W: Write>(
             .map_err(err_string)?
         };
         stats.accepted += result.accepted as u64;
+        if adaptive {
+            gate.on_verify(k, result.accepted);
+        }
         let mut done_flag = false;
         for idx in 0..result.emitted {
             let token = emitted[idx];
@@ -2016,11 +2101,27 @@ fn cmd_run(a: &Args) -> Result<(), String> {
     let t_first: Instant;
     let mut spec_stats: Option<SpeculativeStats> = None;
     let mut spec_mode = "";
-    if a.speculate_ngram {
+    #[cfg(feature = "bench-trace")]
+    let trace_blocks_spec = a.token_trace.is_some();
+    #[cfg(not(feature = "bench-trace"))]
+    let trace_blocks_spec = false;
+    #[cfg(feature = "moe-page-policy")]
+    let page_policy_blocks_spec = a.moe_page_policy_hot_mb.is_some();
+    #[cfg(not(feature = "moe-page-policy"))]
+    let page_policy_blocks_spec = false;
+    // Default: adaptive n-gram self-speculation whenever it is compatible
+    // with the selected mode (explicit --speculate-ngram forces it on).
+    let adaptive_ngram = !a.speculate_ngram
+        && !a.no_speculate_ngram
+        && draft_engine.is_none()
+        && !trace_blocks_spec
+        && !page_policy_blocks_spec;
+    if a.speculate_ngram || adaptive_ngram {
         let res = run_spec_ngram(
             a,
             &tok,
             &mut engine,
+            adaptive_ngram,
             &prompt_ids,
             &mut logits,
             &params,
@@ -2032,8 +2133,12 @@ fn cmd_run(a: &Args) -> Result<(), String> {
             &mut out,
         )?;
         generated = res.generated;
-        spec_stats = Some(res.stats);
-        spec_mode = "ngram";
+        spec_stats = if adaptive_ngram && res.stats.drafted == 0 {
+            None
+        } else {
+            Some(res.stats)
+        };
+        spec_mode = if adaptive_ngram { "ngram-adaptive" } else { "ngram" };
         t_first = res.first_token_at;
     } else if draft_engine.is_some() {
         let mut draft_rng = Rng::new(a.seed ^ 0x9e37_79b9_7f4a_7c15);
@@ -2348,5 +2453,42 @@ fn main() {
     if let Err(e) = real_main() {
         eprintln!("error: {e}");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdaptiveNgram;
+
+    #[test]
+    fn adaptive_gate_disables_after_poor_acceptance_and_recovers_after_cooldown() {
+        let mut g = AdaptiveNgram::new(5);
+        assert!(g.allowing());
+        assert_eq!(g.draft_limit(), 4, "initial cap");
+        // Two zero-acceptance verifications drop the EMA from 0.8 to 0.56 and
+        // then 0.392, below the 0.4 threshold -> cooldown of plain steps.
+        g.on_verify(5, 0);
+        assert!(g.allowing());
+        g.on_verify(5, 0);
+        assert!(!g.allowing(), "poor acceptance must disable proposals");
+        for _ in 0..AdaptiveNgram::COOLDOWN_STEPS - 1 {
+            g.on_plain_step();
+            assert!(!g.allowing());
+        }
+        g.on_plain_step();
+        assert!(g.allowing(), "cooldown must re-enable a probe");
+        assert_eq!(g.draft_limit(), 4, "probe starts from the initial EMA");
+    }
+
+    #[test]
+    fn adaptive_gate_grows_draft_cap_with_measured_acceptance() {
+        let mut g = AdaptiveNgram::new(5);
+        for _ in 0..3 {
+            g.on_verify(5, 5);
+            assert!(g.allowing());
+        }
+        assert_eq!(g.draft_limit(), 5, "high acceptance raises the cap");
+        assert_eq!(AdaptiveNgram::new(4).draft_limit(), 3);
+        assert_eq!(AdaptiveNgram::new(1).draft_limit(), 1);
     }
 }
