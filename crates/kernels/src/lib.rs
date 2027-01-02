@@ -186,7 +186,8 @@ pub use quant::*;
 
 mod moe_decode;
 pub use moe_decode::{
-    moe_ffn_decode, moe_ffn_supported, MoeDecodeScratch, MoeFfnExpert, MOE_DECODE_LANES,
+    moe_ffn_decode, moe_ffn_decode_batch, moe_ffn_supported, MoeBatchScratch,
+    MoeDecodeScratch, MoeFfnExpert, MOE_DECODE_LANES,
 };
 #[cfg(target_arch = "x86_64")]
 pub use x86_amx::AmxPacked;

@@ -100,8 +100,32 @@ pub struct Scratch {
     pub moe_fused_hidden_q8k: Vec<rustllm_kernels::BlockQ8_K>,
     /// Fused MoE decode: per-expert Q8_0 hidden rows.
     pub moe_fused_hidden_q8_0: Vec<rustllm_kernels::BlockQ8_0>,
-    /// Diagnostic count of fused single-token MoE decode passes executed.
+    /// Diagnostic count of fused MoE decode passes (single-token + batched).
     pub moe_fused_steps: u64,
+    /// Fused batched MoE decode: per-pair SwiGLU hidden rows.
+    pub moe_batch_hidden: Vec<f32>,
+    /// Fused batched MoE decode: per-pair up-projection rows.
+    pub moe_batch_up: Vec<f32>,
+    /// Fused batched MoE decode: per-pair down outputs.
+    pub moe_batch_down: Vec<f32>,
+    /// Fused batched MoE decode: token index per routed pair.
+    pub moe_pair_tokens: Vec<u32>,
+    /// Fused batched MoE decode: routing weight per routed pair.
+    pub moe_pair_weights: Vec<f32>,
+    /// Fused batched MoE decode: pair ranges per unique expert.
+    pub moe_pair_offsets: Vec<u32>,
+    /// Fused batched MoE decode: Q8_K activation rows for all input tokens.
+    pub moe_batch_x_q8k: Vec<rustllm_kernels::BlockQ8_K>,
+    /// Fused batched MoE decode: Q8_0 activation rows for all input tokens.
+    pub moe_batch_x_q8_0: Vec<rustllm_kernels::BlockQ8_0>,
+    /// Fused batched MoE decode: gathered Q8_K rows per routed pair.
+    pub moe_batch_gather_q8k: Vec<rustllm_kernels::BlockQ8_K>,
+    /// Fused batched MoE decode: gathered Q8_0 rows per routed pair.
+    pub moe_batch_gather_q8_0: Vec<rustllm_kernels::BlockQ8_0>,
+    /// Fused batched MoE decode: Q8_K hidden rows per routed pair.
+    pub moe_batch_hidden_q8k: Vec<rustllm_kernels::BlockQ8_K>,
+    /// Fused batched MoE decode: Q8_0 hidden rows per routed pair.
+    pub moe_batch_hidden_q8_0: Vec<rustllm_kernels::BlockQ8_0>,
     /// M02 benchmark-only preallocated MoE expert-reuse trace (None for dense
     /// models or when the feature is disabled).
     #[cfg(feature = "moe-trace")]
@@ -324,6 +348,90 @@ impl Scratch {
                 "moe_fused_hidden_q8_0",
             )?,
             moe_fused_steps: 0,
+            moe_batch_hidden: alloc_f32(
+                if cfg.n_expert > 0 {
+                    max_batch * cfg.n_expert_used * moe_width
+                } else {
+                    0
+                },
+                "moe_batch_hidden",
+            )?,
+            moe_batch_up: alloc_f32(
+                if cfg.n_expert > 0 {
+                    max_batch * cfg.n_expert_used * moe_width
+                } else {
+                    0
+                },
+                "moe_batch_up",
+            )?,
+            moe_batch_down: alloc_f32(
+                if cfg.n_expert > 0 {
+                    max_batch * cfg.n_expert_used * n_embd
+                } else {
+                    0
+                },
+                "moe_batch_down",
+            )?,
+            moe_pair_tokens: crate::error::zeroed_vec(
+                if cfg.n_expert > 0 {
+                    max_batch * cfg.n_expert_used
+                } else {
+                    0
+                },
+                "moe_pair_tokens",
+            )?,
+            moe_pair_weights: alloc_f32(
+                if cfg.n_expert > 0 {
+                    max_batch * cfg.n_expert_used
+                } else {
+                    0
+                },
+                "moe_pair_weights",
+            )?,
+            moe_pair_offsets: crate::error::zeroed_vec(
+                if cfg.n_expert > 0 { cfg.n_expert + 1 } else { 0 },
+                "moe_pair_offsets",
+            )?,
+            moe_batch_x_q8k: crate::error::zeroed_vec(
+                if cfg.n_expert > 0 { max_batch * n_embd.div_ceil(256) } else { 0 },
+                "moe_batch_x_q8k",
+            )?,
+            moe_batch_x_q8_0: crate::error::zeroed_vec(
+                if cfg.n_expert > 0 { max_batch * n_embd.div_ceil(32) } else { 0 },
+                "moe_batch_x_q8_0",
+            )?,
+            moe_batch_gather_q8k: crate::error::zeroed_vec(
+                if cfg.n_expert > 0 {
+                    max_batch * cfg.n_expert_used * n_embd.div_ceil(256)
+                } else {
+                    0
+                },
+                "moe_batch_gather_q8k",
+            )?,
+            moe_batch_gather_q8_0: crate::error::zeroed_vec(
+                if cfg.n_expert > 0 {
+                    max_batch * cfg.n_expert_used * n_embd.div_ceil(32)
+                } else {
+                    0
+                },
+                "moe_batch_gather_q8_0",
+            )?,
+            moe_batch_hidden_q8k: crate::error::zeroed_vec(
+                if cfg.n_expert > 0 {
+                    max_batch * cfg.n_expert_used * moe_width.div_ceil(256)
+                } else {
+                    0
+                },
+                "moe_batch_hidden_q8k",
+            )?,
+            moe_batch_hidden_q8_0: crate::error::zeroed_vec(
+                if cfg.n_expert > 0 {
+                    max_batch * cfg.n_expert_used * moe_width.div_ceil(32)
+                } else {
+                    0
+                },
+                "moe_batch_hidden_q8_0",
+            )?,
             #[cfg(feature = "moe-trace")]
             moe_trace,
             #[cfg(feature = "moe-trace")]
@@ -376,6 +484,9 @@ impl Scratch {
             f32_count += 2 * MOE_WORKERS * moe_width;
             // fused decode hidden rows per selected expert
             f32_count += max_batch.max(cfg.n_expert_used) * moe_width;
+            // fused batched decode pair buffers + pair tokens/weights/offsets
+            let pair_cap = max_batch * cfg.n_expert_used;
+            f32_count += pair_cap * (2 * moe_width + n_embd + 2) + cfg.n_expert + 1;
         }
         let nb0 = quant_cols.div_ceil(32).max(1);
         let nbk = quant_cols.div_ceil(256).max(1);
@@ -394,6 +505,19 @@ impl Scratch {
                 + fused_slots * moe_width.div_ceil(256)
                     * core::mem::size_of::<rustllm_kernels::BlockQ8_K>()
                 + fused_slots * moe_width.div_ceil(32)
+                    * core::mem::size_of::<rustllm_kernels::BlockQ8_0>();
+            let pair_cap = max_batch * cfg.n_expert_used;
+            quant_bytes += (max_batch + pair_cap)
+                * n_embd.div_ceil(256)
+                * core::mem::size_of::<rustllm_kernels::BlockQ8_K>()
+                + (max_batch + pair_cap)
+                    * n_embd.div_ceil(32)
+                    * core::mem::size_of::<rustllm_kernels::BlockQ8_0>()
+                + pair_cap
+                    * moe_width.div_ceil(256)
+                    * core::mem::size_of::<rustllm_kernels::BlockQ8_K>()
+                + pair_cap
+                    * moe_width.div_ceil(32)
                     * core::mem::size_of::<rustllm_kernels::BlockQ8_0>();
         }
         f32_count * core::mem::size_of::<f32>() + quant_bytes
@@ -427,19 +551,33 @@ impl Scratch {
             + v(&self.moe_worker_hidden)
             + v(&self.moe_worker_up)
             + v(&self.moe_fused_hidden)
+            + v(&self.moe_batch_hidden)
+            + v(&self.moe_batch_up)
+            + v(&self.moe_batch_down)
+            + v(&self.moe_pair_weights)
             + self.moe_selected.len() * core::mem::size_of::<u32>()
             + self.moe_unique_experts.len() * core::mem::size_of::<u32>()
             + self.moe_gather_tokens.len() * core::mem::size_of::<u32>()
-            + self.moe_expert_status.len() * core::mem::size_of::<i32>())
+            + self.moe_expert_status.len() * core::mem::size_of::<i32>()
+            + self.moe_pair_tokens.len() * core::mem::size_of::<u32>()
+            + self.moe_pair_offsets.len() * core::mem::size_of::<u32>())
             + self.quant.bytes()
             + self
                 .moe_worker_quant
                 .iter()
                 .map(|q| q.bytes())
                 .sum::<usize>()
-            + (self.moe_q8k_in.len() + self.moe_fused_hidden_q8k.len())
+            + (self.moe_q8k_in.len()
+                + self.moe_fused_hidden_q8k.len()
+                + self.moe_batch_x_q8k.len()
+                + self.moe_batch_gather_q8k.len()
+                + self.moe_batch_hidden_q8k.len())
                 * core::mem::size_of::<rustllm_kernels::BlockQ8_K>()
-            + (self.moe_q8_0_in.len() + self.moe_fused_hidden_q8_0.len())
+            + (self.moe_q8_0_in.len()
+                + self.moe_fused_hidden_q8_0.len()
+                + self.moe_batch_x_q8_0.len()
+                + self.moe_batch_gather_q8_0.len()
+                + self.moe_batch_hidden_q8_0.len())
                 * core::mem::size_of::<rustllm_kernels::BlockQ8_0>()
     }
 }

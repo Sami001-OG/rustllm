@@ -237,6 +237,24 @@ impl Backend for ActiveBackend {
         }
     }
 
+    fn moe_decode_batch(
+        &self,
+        experts: &[rustllm_kernels::MoeFfnExpert<'_>],
+        x: &[f32],
+        n_tokens: usize,
+        selected: &[u32],
+        route_weights: &[f32],
+        unique_experts: &[u32],
+        scratch: &mut rustllm_kernels::MoeBatchScratch<'_>,
+    ) -> Result<bool, CoreError> {
+        match self {
+            Self::Cpu(b) => {
+                b.moe_decode_batch(experts, x, n_tokens, selected, route_weights, unique_experts, scratch)
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn rmsnorm(&self, x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
         match self {
             Self::Cpu(b) => b.rmsnorm(x, w, out, eps),

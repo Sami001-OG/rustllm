@@ -13,7 +13,7 @@ use crate::moe_page_policy::{MoeExpertPagePlan, MoeExpertPolicyStats};
 use crate::prefetch::MmapPrefetcher;
 use crate::scratch::{Scratch, MOE_WORKERS};
 use rustllm_kernels::{
-    self as kernels, KernelBackend, MatWeight, MoeDecodeScratch, MoeFfnExpert, QuantScratch,
+    self as kernels, KernelBackend, MatWeight, MoeBatchScratch, MoeDecodeScratch, MoeFfnExpert, QuantScratch,
     Resolved, TensorType,
 };
 
@@ -1266,9 +1266,140 @@ fn forward_moe_into_proj<B: Backend>(
         fused_done = true;
     }
 
+    // 5b. Fused batched prefill/verification decode: same pair-grouped expert
+    //     rows, one shared per-token activation quantization and two dynamic
+    //     row-chunk dispatches over all unique experts. Only used when cache
+    //     state cannot change during the chunk (streaming cache or all-hit
+    //     warm cache) so cache admission/eviction semantics stay identical.
+    const FUSED_BATCH_MAX_EXPERTS: usize = 64;
+    let mut fused_batch_done = false;
+    if !fused_done
+        && n > 1
+        && unique > 0
+        && unique <= FUSED_BATCH_MAX_EXPERTS
+        && backend.moe_decode_supported(
+            moe.experts.gate.ty,
+            moe.experts.up.ty,
+            moe.experts.down.ty,
+            ne,
+            width,
+        )
+        && (cache.stats().capacity == 0
+            || (0..unique).all(|ui| {
+                cache.contains(layer, sc.moe_unique_experts[ui])
+            }))
+    {
+        for ui in 0..unique {
+            let e = sc.moe_unique_experts[ui] as usize;
+            let status = match cache.access(layer, e as u32) {
+                CacheAccess::Hit(slot) => slot as i32,
+                CacheAccess::Miss { admit: false } => -1,
+                CacheAccess::Miss { admit: true } => -2,
+            };
+            sc.moe_expert_status[ui] = status;
+        }
+        let dummy = MatWeight::new(TensorType::F32, &[], 0, 0).map_err(CoreError::Kernel)?;
+        let mut fused_experts = [MoeFfnExpert {
+            gate: dummy,
+            up: dummy,
+            down: dummy,
+        }; FUSED_BATCH_MAX_EXPERTS];
+        {
+            let ex = &moe.experts;
+            for ui in 0..unique {
+                let e = sc.moe_unique_experts[ui] as usize;
+                let status = sc.moe_expert_status[ui];
+                let (gate_bytes, up_bytes, down_bytes) = if status >= 0 {
+                    let slot = status as usize;
+                    let g = ex.gate_expert_bytes;
+                    let u = ex.up_expert_bytes;
+                    let d = ex.down_expert_bytes;
+                    (
+                        cache.slot_slice(slot, 0, g),
+                        cache.slot_slice(slot, g, u),
+                        cache.slot_slice(slot, g + u, d),
+                    )
+                } else {
+                    (
+                        ex.gate_expert_slice(e),
+                        ex.up_expert_slice(e),
+                        ex.down_expert_slice(e),
+                    )
+                };
+                let gate_mw =
+                    MatWeight::new(ex.gate.ty, gate_bytes, width, ne).map_err(CoreError::Kernel)?;
+                let up_mw =
+                    MatWeight::new(ex.up.ty, up_bytes, width, ne).map_err(CoreError::Kernel)?;
+                let down_mw =
+                    MatWeight::new(ex.down.ty, down_bytes, ne, width).map_err(CoreError::Kernel)?;
+                fused_experts[ui] = MoeFfnExpert {
+                    gate: gate_mw,
+                    up: up_mw,
+                    down: down_mw,
+                };
+            }
+        }
+        let ok = {
+            let mut batch_scratch = MoeBatchScratch {
+                hidden: &mut sc.moe_batch_hidden,
+                up: &mut sc.moe_batch_up,
+                down: &mut sc.moe_batch_down,
+                pair_tokens: &mut sc.moe_pair_tokens,
+                pair_weights: &mut sc.moe_pair_weights,
+                pair_offsets: &mut sc.moe_pair_offsets,
+                x_q8_k: &mut sc.moe_batch_x_q8k,
+                x_q8_0: &mut sc.moe_batch_x_q8_0,
+                gathered_q8_k: &mut sc.moe_batch_gather_q8k,
+                gathered_q8_0: &mut sc.moe_batch_gather_q8_0,
+                hidden_q8_k: &mut sc.moe_batch_hidden_q8k,
+                hidden_q8_0: &mut sc.moe_batch_hidden_q8_0,
+            };
+            backend.moe_decode_batch(
+                &fused_experts[..unique],
+                &sc.xb[..n * ne],
+                n,
+                &sc.moe_selected[..n * k],
+                &sc.moe_weights[..n * k],
+                &sc.moe_unique_experts[..unique],
+                &mut batch_scratch,
+            )?
+        };
+        if !ok {
+            return Err(CoreError::Kernel(
+                "fused batched MoE decode unexpectedly declined eligible experts".into(),
+            ));
+        }
+        sc.moe_fused_steps += 1;
+        let ex = &moe.experts;
+        for ui in 0..unique {
+            let e = sc.moe_unique_experts[ui] as usize;
+            if sc.moe_expert_status[ui] == -2 {
+                cache.insert(
+                    layer,
+                    e as u32,
+                    ex.gate_expert_slice(e),
+                    ex.up_expert_slice(e),
+                    ex.down_expert_slice(e),
+                );
+            }
+        }
+        let total_pairs = sc.moe_pair_offsets[unique] as usize;
+        for s_idx in 0..total_pairs {
+            let t = sc.moe_pair_tokens[s_idx] as usize;
+            let w = sc.moe_pair_weights[s_idx];
+            let cell = t * ne;
+            let (_, out) = sc.proj.split_at_mut(cell);
+            let (_, src_after) = sc.moe_batch_down.split_at(s_idx * ne);
+            backend.axpy(&mut out[..ne], &src_after[..ne], w);
+        }
+        fused_batch_done = true;
+    }
+
     let parallel_decode = n == 1 && unique > 1 && backend.threads() > 1;
     if fused_done {
         // Routed experts already accumulated into sc.proj.
+    } else if fused_batch_done {
+        // Batched routed experts already accumulated into sc.proj.
     } else if parallel_decode {
         let max_workers = backend.threads().min(MOE_WORKERS).max(1);
         for ui in 0..unique {

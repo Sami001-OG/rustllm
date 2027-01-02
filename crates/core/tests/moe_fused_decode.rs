@@ -153,3 +153,101 @@ fn fused_decode_q8_0_family_tq2_0_matches_reference() {
 fn fused_decode_k_quant_q4_k_matches_reference() {
     check_model("q4_k", qwen2moe_q4k_bytes(false), Q4K_EXPERT_BYTES);
 }
+
+fn check_streaming_prefill(tag: &str, bytes: Vec<u8>) {
+    let path = tmp_path(&format!("stream_{tag}"));
+    fs::write(&path, &bytes).unwrap();
+    let model = Model::load(&path, AlignmentPolicy::Gguf).unwrap();
+    let prompt = [1u32, 2, 3, 4, 5, 6, 7, 8];
+    // Cache capacity 0 (streaming): prefill uses the fused batched expert
+    // path; compare against the scalar single-token path and F32 reference.
+    let auto = run(&model, KernelBackend::Auto, 2, 0, &prompt, 9);
+    let scalar = run(&model, KernelBackend::Scalar, 1, 0, &prompt, 9);
+    assert!(
+        auto.steps >= 2,
+        "{tag}: expected fused prefill + decode passes, got {}",
+        auto.steps
+    );
+    assert!(
+        scalar.steps >= 2,
+        "{tag}: scalar backend should also take the fused batched path, got {}",
+        scalar.steps
+    );
+    assert!(
+        max_abs(&auto.prefill, &scalar.prefill) < 1e-4,
+        "{tag} streaming prefill parity {}",
+        max_abs(&auto.prefill, &scalar.prefill)
+    );
+    assert!(max_abs(&auto.decode, &scalar.decode) < 1e-4);
+    let ref_p = reference_logits(model.gguf(), &prompt);
+    let ref_d = reference_logits(model.gguf(), &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert!(
+        cosine(&auto.prefill, &ref_p) >= 0.999,
+        "{tag} streaming prefill vs F32 reference cosine {}",
+        cosine(&auto.prefill, &ref_p)
+    );
+    assert!(
+        cosine(&auto.decode, &ref_d) >= 0.999,
+        "{tag} streaming decode vs F32 reference cosine {}",
+        cosine(&auto.decode, &ref_d)
+    );
+    assert_eq!(argmax(&auto.decode), argmax(&ref_d));
+    drop(model);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn fused_batch_prefill_streaming_matches_reference() {
+    check_streaming_prefill("tq2_0", qwen2moe_bytes(false));
+    check_streaming_prefill("q4_k", qwen2moe_q4k_bytes(false));
+}
+
+#[test]
+fn fused_batch_prefill_warm_cache_matches_cold_prefill() {
+    let path = tmp_path("warm_cache");
+    fs::write(&path, qwen2moe_q4k_bytes(false)).unwrap();
+    let model = Model::load(&path, AlignmentPolicy::Gguf).unwrap();
+    let prompt = [1u32, 2, 3, 4, 5, 6];
+    let cfg = EngineConfig {
+        max_seq: 32,
+        kv_dtype: KvCacheDtype::F16,
+        backend: KernelBackend::Auto,
+        threads: 2,
+        prefill_batch: 8,
+        rope_layout_override: None,
+        moe_cache_bytes: 4 * Q4K_EXPERT_BYTES,
+    };
+    let mut engine = Engine::new(&model, cfg).unwrap();
+    let vocab = model.config().n_vocab;
+    let mut logits = vec![0.0f32; vocab];
+    engine.prefill(&prompt, &mut logits).unwrap();
+    let cold = logits.clone();
+    let cold_steps = engine.moe_fused_decode_steps();
+    let cold_stats = engine.moe_cache_stats().unwrap();
+    assert!(cold_stats.hits == 0 && cold_stats.misses > 0, "{cold_stats:?}");
+
+    // Same prompt again with a warm, all-hit cache: the fused batched path
+    // runs and produces the same prefill logits.
+    engine.reset();
+    logits.fill(0.0);
+    engine.prefill(&prompt, &mut logits).unwrap();
+    let warm = logits.clone();
+    let warm_stats = engine.moe_cache_stats().unwrap();
+    assert!(
+        engine.moe_fused_decode_steps() > cold_steps,
+        "warm-cache prefill must use the fused batched path"
+    );
+    assert!(
+        warm_stats.hits > cold_stats.hits && warm_stats.evictions == 0,
+        "warm prefill should hit resident experts without evictions: {warm_stats:?}"
+    );
+    assert!(
+        max_abs(&warm, &cold) < 1e-4,
+        "warm-cache fused prefill vs cold prefill {}",
+        max_abs(&warm, &cold)
+    );
+    assert_eq!(argmax(&warm), argmax(&cold));
+    drop(engine);
+    drop(model);
+    let _ = fs::remove_file(&path);
+}

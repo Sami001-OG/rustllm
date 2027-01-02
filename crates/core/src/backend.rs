@@ -19,7 +19,7 @@ use crate::error::CoreError;
 use crate::kv_cache::{KvCache, KvCacheDtype};
 use crate::model::ModelWeights;
 use rustllm_kernels::{
-    self as kernels, ComputeContext, KernelBackend, MatWeight, MoeDecodeScratch, MoeFfnExpert,
+    self as kernels, ComputeContext, KernelBackend, MatWeight, MoeBatchScratch, MoeDecodeScratch, MoeFfnExpert,
     QuantScratch, Resolved, RopeLayout, TensorType,
 };
 
@@ -87,6 +87,23 @@ pub trait Backend: Sync {
         scratch: &mut MoeDecodeScratch<'_>,
     ) -> Result<bool, CoreError> {
         let _ = (experts, x, scratch);
+        Ok(false)
+    }
+
+    /// Fused batched (prefill/verification) expert FFN for `n_tokens` tokens.
+    /// Default: unsupported (`Ok(false)`).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_decode_batch(
+        &self,
+        experts: &[MoeFfnExpert<'_>],
+        x: &[f32],
+        n_tokens: usize,
+        selected: &[u32],
+        route_weights: &[f32],
+        unique_experts: &[u32],
+        scratch: &mut MoeBatchScratch<'_>,
+    ) -> Result<bool, CoreError> {
+        let _ = (experts, x, n_tokens, selected, route_weights, unique_experts, scratch);
         Ok(false)
     }
 
@@ -275,6 +292,29 @@ impl Backend for CpuBackend {
         scratch: &mut MoeDecodeScratch<'_>,
     ) -> Result<bool, CoreError> {
         kernels::moe_ffn_decode(&self.ctx, experts, x, scratch).map_err(CoreError::Kernel)
+    }
+
+    fn moe_decode_batch(
+        &self,
+        experts: &[MoeFfnExpert<'_>],
+        x: &[f32],
+        n_tokens: usize,
+        selected: &[u32],
+        route_weights: &[f32],
+        unique_experts: &[u32],
+        scratch: &mut MoeBatchScratch<'_>,
+    ) -> Result<bool, CoreError> {
+        kernels::moe_ffn_decode_batch(
+            &self.ctx,
+            experts,
+            x,
+            n_tokens,
+            selected,
+            route_weights,
+            unique_experts,
+            scratch,
+        )
+        .map_err(CoreError::Kernel)
     }
 
     #[inline]
