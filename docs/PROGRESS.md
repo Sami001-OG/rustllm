@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: The three local follow-ups from GAPS.md (server structured output, server continuous batching, DeepSeek Engram derivation) are DONE locally and pushed. Remaining work is either blocked on infrastructure/hardware (real Qwen4/DeepSeek checkpoint execution, M04/M05 real measurements, CUDA/Vulkan/Metal validation, native AArch64/x86 remeasure) or new scope: server tool/function calling, full Unicode normalizer tables + tokenizer.json loading for the DeepSeek Engram token map, fused DeepSeek quantized GEMM kernels. See GAPS.md 2027-01-02 section.
+NEXT: Native x86_64 low-bit dot kernels (Q2_K/Q3_K/IQ4_XS/IQ4_NL AVX2 + AVX-512 VNNI) are DONE locally and pushed. Next local items: fused MoE expert decode (shared Q8_K activation, row-chunk dispatches across experts) and adaptive default n-gram speculation. Real Qwen4/DeepSeek checkpoint execution and real MoE/GPU benchmarks remain BLOCKED: infrastructure/hardware.
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -786,4 +786,24 @@ Expected vs observed; first discrepancy if any:
 Remaining risk or blocker:
 - Token map normalizer is a documented std-only subset (no full NFKC/NFD tables; ligature/compatibility/Greek/Cyrillic/Hangul/CJK forms may differ; only U+0300..036F combining marks dropped). Real checkpoint needs tokenizer bytes from an equivalent 129,280-token tokenizer and `engram_compressed_vocab_size` from inference/config.json; compressed size assertion must hold. Other DeepSeek gaps unchanged (no fused FP8/FP4 GEMM, per-token allocation, no vision/MTP/DSpark/sharded checkpoints); real checkpoint execution BLOCKED: storage/infrastructure.
 NEXT: No ready local follow-up from the three-item list; next candidates are server tool/function calling, full Unicode normalizer tables + tokenizer.json loader, or DeepSeek fused quantized GEMM kernels; hosted/GPU/x86 items remain BLOCKED.
+```
+
+
+```text
+Task / status / date: Native x86_64 low-bit dot kernels (Q2_K/Q3_K/IQ4_XS/IQ4_NL, AVX2 + AVX-512 VNNI) / DONE / 2027-01-02
+Base commit and branch: d8406cd (DeepSeek Engram derivation) / qwen4-q01-checkpoint
+Files changed: crates/kernels/src/{x86_lowbit.rs (new),lib.rs,scalar.rs}, crates/core/tests/lowbit.rs, crates/kernels/examples/lowbit_bench.rs, docs/PROGRESS.md, GAPS.md
+Reference revision, fixture, or benchmark run:
+- Synthetic random-block fixtures (1-7 blocks; quantizer Q8_K/Q8_0 activations plus raw i8 bytes including -128); 1024x2048-row paired microbench (`cargo run --locked --release -p rustllm-kernels --example lowbit_bench`) on the x86_64 sandbox CPU (AVX-512F/BW/DQ/VL/VNNI, AMX flags).
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-kernels --release --lib x86_lowbit -> 5 passed: AVX2 and dispatched AVX2/VNNI kernels match scalar::dot_q2_k_q8_k/dot_q3_k_q8_k/dot_iq4_xs_q8_k/dot_iq4_nl_q8_0 bit-for-bit, including raw -128 activation bytes (explicit AVX2 test path runs even when VNNI is dispatched).
+- cargo test --locked -p rustllm-kernels --release -> 37 lib tests + attention_online_zero_alloc passed; the previously x86_64-failing `lowbit_native_simd_dot_matches_scalar_reference` now passes (Q3_K uses the AVX2 kernel, exact integer dot).
+- cargo test --locked -p rustllm-core --release --test lowbit -> 7 passed after updating `lowbit_matvec_matches_scalar_integer_dot_reference` (Auto/Scalar/NeonBase matvec == scalar integer-dot reference <1e-6; IQ4_NL fixture checks integer Q8_0 dot for Auto/Scalar and exact FP32 for F32Dequant; model parity/cosine checks unchanged).
+- lowbit_bench (Auto native vs F32Dequant fallback, 2 threads, repeated runs): Q2_K 8.7-16.6x, Q3_K 4.3-5.6x, IQ4_XS 7.7-9.7x, IQ4_NL 4.0-4.3x faster; sandbox throughput varied with contention (Q2_K 1.3-2.6, Q3_K ~0.9-1.0, IQ4_XS 3.1-5.7, IQ4_NL 1.7-2.9 GB/s).
+- Skips/not run: non-AVX2 x86 fallback not executed on this host; AMX tiles are batch-oriented and not used for these single-token dots; AArch64 paths unchanged (x86_lowbit is cfg x86_64).
+Expected vs observed; first discrepancy if any:
+- First IQ4_XS VNNI run mismatched scalar: the 256-bit broadcast of two sub-blocks repeated lanes instead of placing [ib0_lo, ib0_hi, ib1_lo, ib1_hi]; fixed with explicit 256-bit permutes per sub-block. Q3_K VNNI measured slower than AVX2 on this CPU, so dispatch keeps AVX2 for Q3_K while Q2_K/IQ4_XS/IQ4_NL use VNNI when available.
+Remaining risk or blocker:
+- Throughput (1-6 GB/s per call here) is below hand-tuned llama.cpp AVX-512 low-bit kernels; cross-row vectorization/AMX would be the next step. x86_64 default CLI size is 981,808 B (<960 KiB = 983,040 B; 1,760 B above the 960,000 decimal target); AArch64 musl cross build is 864,144 B (<920,000 B). Pre-existing packed_decode sidecar assertion still fails on x86_64.
+NEXT: fused MoE expert decode; then adaptive default n-gram speculation.
 ```

@@ -293,7 +293,7 @@ pub fn dot_q2_k_q8_k(x: &[BlockQ2_K], y: &[BlockQ8_K]) -> f32 {
     sumf
 }
 
-fn scalar_q3_k_scales(b: &BlockQ3_K) -> [i8; 16] {
+pub(crate) fn scalar_q3_k_scales(b: &BlockQ3_K) -> [i8; 16] {
     const KMASK1: u32 = 0x0303_0303;
     const KMASK2: u32 = 0x0f0f_0f0f;
     let mut aux = [

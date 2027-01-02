@@ -59,6 +59,8 @@ mod neon_prefill;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 #[cfg(target_arch = "x86_64")]
+mod x86_lowbit;
+#[cfg(target_arch = "x86_64")]
 mod x86_amx;
 #[cfg(target_arch = "x86_64")]
 mod x86_decode;
@@ -265,6 +267,12 @@ pub enum RopeLayout {
 pub struct Resolved {
     pub simd: Simd,
     pub f32_dequant: bool,
+    /// Integer dot kernels are used for the low-bit formats
+    /// Q2_K/Q3_K/IQ4_XS/IQ4_NL instead of the dequantize-row fallback. On
+    /// `Scalar`/`NeonBase` backends these are the exact scalar reference dots.
+    pub native_lowbit: bool,
+    /// SIMD low-bit dots are selected (AArch64 dotprod/i8mm or x86_64 AVX2).
+    pub lowbit_simd: bool,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -287,13 +295,33 @@ fn detect_simd() -> Simd {
     Simd::Scalar
 }
 
+#[cfg(target_arch = "aarch64")]
+fn lowbit_simd_available(simd: Simd) -> bool {
+    matches!(simd, Simd::NeonDot | Simd::NeonI8mm)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn lowbit_simd_available(_simd: Simd) -> bool {
+    x86::avx2_available()
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn lowbit_simd_available(_simd: Simd) -> bool {
+    false
+}
+
 impl KernelBackend {
     pub fn resolve(self) -> Resolved {
         match self {
-            KernelBackend::Auto | KernelBackend::Neon => Resolved {
-                simd: detect_simd(),
-                f32_dequant: false,
-            },
+            KernelBackend::Auto | KernelBackend::Neon => {
+                let simd = detect_simd();
+                Resolved {
+                    simd,
+                    f32_dequant: false,
+                    native_lowbit: true,
+                    lowbit_simd: lowbit_simd_available(simd),
+                }
+            }
             KernelBackend::NeonBase => Resolved {
                 simd: if cfg!(target_arch = "aarch64") {
                     Simd::Neon
@@ -301,14 +329,20 @@ impl KernelBackend {
                     Simd::Scalar
                 },
                 f32_dequant: false,
+                native_lowbit: true,
+                lowbit_simd: false,
             },
             KernelBackend::Scalar => Resolved {
                 simd: Simd::Scalar,
                 f32_dequant: false,
+                native_lowbit: true,
+                lowbit_simd: false,
             },
             KernelBackend::F32Dequant => Resolved {
                 simd: detect_simd(),
                 f32_dequant: true,
+                native_lowbit: false,
+                lowbit_simd: false,
             },
         }
     }
@@ -479,15 +513,7 @@ fn is_dequant_fallback_type(ty: TensorType) -> bool {
 /// formats keep the allocation-free dequantize-row fallback.
 #[inline]
 fn has_native_lowbit_dot(resolved: Resolved) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        matches!(resolved.simd, Simd::NeonDot | Simd::NeonI8mm)
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let _ = resolved;
-        false
-    }
+    resolved.native_lowbit
 }
 
 // ---------------------------------------------------------------------------
@@ -1261,6 +1287,12 @@ unsafe fn dot_q8_0_family(
             Simd::Scalar => {}
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if resolved.lowbit_simd && ty == TensorType::IQ4_NL {
+            return Ok(x86_lowbit::dot_iq4_nl_q8_0(cast_blocks(raw)?, q8));
+        }
+    }
     Ok(match ty {
         TensorType::Q4_0 => scalar::dot_q4_0_q8_0(cast_blocks(raw)?, q8),
         TensorType::Q5_0 => scalar::dot_q5_0_q8_0(cast_blocks(raw)?, q8),
@@ -1289,6 +1321,20 @@ unsafe fn dot_k_family(
                 TensorType::Q2_K => neon::dot_q2_k_q8_k(cast_blocks(raw)?, q8),
                 TensorType::Q3_K => neon::dot_q3_k_q8_k(cast_blocks(raw)?, q8),
                 TensorType::IQ4_XS => neon::dot_iq4_xs_q8_k(cast_blocks(raw)?, q8),
+                _ => unreachable!(),
+            });
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if resolved.lowbit_simd {
+            return Ok(match ty {
+                TensorType::Q2_K => x86_lowbit::dot_q2_k_q8_k(cast_blocks(raw)?, q8),
+                TensorType::Q3_K => x86_lowbit::dot_q3_k_q8_k(cast_blocks(raw)?, q8),
+                TensorType::IQ4_XS => x86_lowbit::dot_iq4_xs_q8_k(cast_blocks(raw)?, q8),
+                TensorType::Q4_K => scalar::dot_q4_k_q8_k(cast_blocks(raw)?, q8),
+                TensorType::Q5_K => scalar::dot_q5_k_q8_k(cast_blocks(raw)?, q8),
+                TensorType::Q6_K => scalar::dot_q6_k_q8_k(cast_blocks(raw)?, q8),
                 _ => unreachable!(),
             });
         }

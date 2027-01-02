@@ -388,38 +388,62 @@ fn ternary_sidecar_loads_and_runs() {
 }
 
 #[test]
-fn dequant_fallback_matvec_matches_dequantized_reference() {
+fn lowbit_matvec_matches_scalar_integer_dot_reference() {
     let mut state = 0xfeed_beef_1234_5678u64;
     let cols = 256usize;
     let rows = 3usize;
     let x: Vec<f32> = (0..cols)
         .map(|i| (i as f32 * 0.017).sin() * 0.5 + 0.1)
         .collect();
+    // Q2_K/Q3_K/IQ4_XS quantize the activation to Q8_K, IQ4_NL to Q8_0.
+    let mut q8_k = vec![rustllm_kernels::BlockQ8_K::default(); cols / 256];
+    scalar::quantize_row_q8_k(&x, &mut q8_k);
+    let mut q8_0 = vec![rustllm_kernels::BlockQ8_0::default(); cols / 32];
+    scalar::quantize_row_q8_0(&x, &mut q8_0);
     for ty in [TensorType::Q2_K, TensorType::Q3_K, TensorType::IQ4_NL, TensorType::IQ4_XS] {
         let data = make_weight_bytes(ty, rows, cols, &mut state);
-        let mut deq = vec![0.0f32; rows * cols];
-        dequantize_raw(ty, &data, &mut deq).unwrap();
         let mw = MatWeight::new(ty, &data, rows, cols).unwrap();
-        for backend in [KernelBackend::Auto, KernelBackend::Scalar] {
+        let row_bytes = ty.row_bytes(cols).unwrap();
+        let mut expected = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let row = &data[r * row_bytes..(r + 1) * row_bytes];
+            let v = match ty {
+                TensorType::Q2_K => {
+                    scalar::dot_q2_k_q8_k(bytemuck::cast_slice(row), &q8_k)
+                }
+                TensorType::Q3_K => {
+                    scalar::dot_q3_k_q8_k(bytemuck::cast_slice(row), &q8_k)
+                }
+                TensorType::IQ4_NL => {
+                    scalar::dot_iq4_nl_q8_0(bytemuck::cast_slice(row), &q8_0)
+                }
+                TensorType::IQ4_XS => {
+                    scalar::dot_iq4_xs_q8_k(bytemuck::cast_slice(row), &q8_k)
+                }
+                _ => unreachable!(),
+            };
+            expected.push(v);
+        }
+        for backend in [
+            KernelBackend::Auto,
+            KernelBackend::Scalar,
+            KernelBackend::NeonBase,
+        ] {
             let ctx = ComputeContext::new(backend, 1).unwrap();
             let mut scratch = QuantScratch::try_new(cols, 2).unwrap();
             let mut y = vec![0.0f32; rows];
             matmul_multi(&ctx, &[mw], &x, 1, &mut [&mut y], &mut scratch).unwrap();
             for r in 0..rows {
-                let mut s = 0.0f64;
-                for c in 0..cols {
-                    s += deq[r * cols + c] as f64 * x[c] as f64;
-                }
                 assert!(
-                    (y[r] - s as f32).abs() < 1e-4,
-                    "{} {:?} row {r}: {} vs {}",
+                    (y[r] - expected[r]).abs() < 1e-6,
+                    "{} {:?} row {r}: {} vs scalar integer dot {}",
                     ty.name(),
                     backend,
                     y[r],
-                    s
+                    expected[r]
                 );
             }
-            // Batched path must agree with the single-token fallback.
+            // Batched path must agree with the single-token path.
             let x2 = [x.clone(), x.clone()].concat();
             let mut y2 = vec![0.0f32; 2 * rows];
             matmul_multi(&ctx, &[mw], &x2, 2, &mut [&mut y2], &mut scratch).unwrap();
@@ -512,7 +536,18 @@ fn iq4_nl_fixture_dequant_and_row_matvec_match_ggml() {
         .take(64)
         .collect();
     let mw = MatWeight::new(TensorType::IQ4_NL, matrix, 2, 64).unwrap();
+    // Exact FP32 dequant dot (no activation quantization): the F32Dequant
+    // reference backend's expected values.
     let expected_y = [-216.1875f32, 203.46875f32];
+    // Integer Q8_0-activation dot reference used by Auto/Scalar backends.
+    let ctx_auto = ComputeContext::new(KernelBackend::Auto, 1).unwrap();
+    let mut q8_0 = vec![rustllm_kernels::BlockQ8_0::default(); 2];
+    rustllm_kernels::quantize_row_q8_0(&ctx_auto, &x, &mut q8_0);
+    let int_expected: Vec<f32> = (0..2)
+        .map(|r| {
+            scalar::dot_iq4_nl_q8_0(&matrix_blocks[r * 2..r * 2 + 2], &q8_0)
+        })
+        .collect();
     for backend in [
         KernelBackend::Auto,
         KernelBackend::Scalar,
@@ -522,12 +557,17 @@ fn iq4_nl_fixture_dequant_and_row_matvec_match_ggml() {
         let mut scratch = QuantScratch::try_new(64, 1).unwrap();
         let mut y = vec![0.0f32; 2];
         matvec(&ctx, &mw, &x, &mut y, &mut scratch).unwrap();
+        let want = if backend == KernelBackend::F32Dequant {
+            &expected_y
+        } else {
+            &int_expected[..]
+        };
         for r in 0..2 {
             assert!(
-                (y[r] - expected_y[r]).abs() < 1e-4,
+                (y[r] - want[r]).abs() < 1e-4,
                 "IQ4_NL row matvec {backend:?} row {r}: {} vs {}",
                 y[r],
-                expected_y[r]
+                want[r]
             );
         }
     }
