@@ -33,14 +33,26 @@ fn deepseek_tiny_fixture_matches_python_reference() {
     assert_eq!(cfg.hidden_size, 32);
     let ckpt = SafetensorsCheckpoint::open_dir(&dir).unwrap();
     assert_eq!(ckpt.shard_count(), 1);
-    let model = DeepSeekModel::from_checkpoint(&ckpt, cfg).unwrap();
 
-    // derived engram inputs round-trip
+    // derived engram inputs: the fixture no longer stores them as tensors
+    assert!(ckpt.tensor_info("engram_token_map.weight").is_err());
+    assert!(ckpt.tensor_info("engram_multipliers.weight").is_err());
     let want_map: Vec<i64> = expected["engram_token_map"]
         .as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
-    assert_eq!(model.engram_token_map(), want_map.as_slice());
     let want_mult: Vec<i64> = expected["engram_multipliers"]
         .as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+    // Without a token map the loader now asks the caller to derive one.
+    let cfg_no_map = DeepSeekConfig::from_json_str(&cfg_text).unwrap();
+    let err = match DeepSeekModel::from_checkpoint(&ckpt, cfg_no_map) {
+        Ok(_) => panic!("from_checkpoint must require a token map for engram layers"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("engram token map missing"), "unexpected error: {err}");
+    let model = DeepSeekModel::from_checkpoint_with_token_map(&ckpt, cfg, Some(&want_map)).unwrap();
+
+    // token map round-trips; multipliers are derived in Rust from config and
+    // must match the NumPy-generated expectation byte-for-byte.
+    assert_eq!(model.engram_token_map(), want_map.as_slice());
     assert_eq!(model.engram_multipliers(), want_mult.as_slice());
 
     let tokens: Vec<u32> = expected["tokens"].as_array().unwrap().iter()

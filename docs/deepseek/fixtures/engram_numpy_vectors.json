@@ -1,0 +1,200 @@
+{
+ "description": "NumPy PCG64 golden vectors for DeepSeek Engram hash multipliers (pinned engram.py compute_hash_multipliers)",
+ "engram_py_sha256": "11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897",
+ "numpy_version": "2.2.6",
+ "formula": "bound = max(1, (i64::MAX // compressed_vocab_size) // 2); np.random.default_rng(10007 * layer).integers(0, bound, (max_ngram_size,), dtype=np.int64) * 2 + 1",
+ "cases": [
+  {
+   "name": "tiny_fixture",
+   "layer_ids": [
+    1
+   ],
+   "max_ngram_size": 3,
+   "compressed_vocab_size": 40,
+   "bound": 115292150460684697,
+   "values": [
+    94920345767682915,
+    5994912522982790,
+    44541448118362046
+   ],
+   "multipliers": [
+    189840691535365831,
+    11989825045965581,
+    89082896236724093
+   ]
+  },
+  {
+   "name": "real_shape",
+   "layer_ids": [
+    1,
+    14
+   ],
+   "max_ngram_size": 4,
+   "compressed_vocab_size": 16000000,
+   "bound": 288230376151,
+   "values": [
+    237300864418,
+    14987281307,
+    111353620295,
+    229111038856,
+    209693569054,
+    159509652109,
+    95751816781,
+    255840762215
+   ],
+   "multipliers": [
+    474601728837,
+    29974562615,
+    222707240591,
+    458222077713,
+    419387138109,
+    319019304219,
+    191503633563,
+    511681524431
+   ]
+  },
+  {
+   "name": "vocab_1g_32bit_path",
+   "layer_ids": [
+    2
+   ],
+   "max_ngram_size": 4,
+   "compressed_vocab_size": 1073741824,
+   "bound": 4294967295,
+   "values": [
+    2755590489,
+    3530307760,
+    3887164988,
+    1711815463
+   ],
+   "multipliers": [
+    5511180979,
+    7060615521,
+    7774329977,
+    3423630927
+   ]
+  },
+  {
+   "name": "vocab_2g_32bit_path",
+   "layer_ids": [
+    0,
+    7,
+    33
+   ],
+   "max_ngram_size": 3,
+   "compressed_vocab_size": 2000000000,
+   "bound": 2305843009,
+   "values": [
+    1178600478,
+    622085807,
+    709806322,
+    799490266,
+    1728552983,
+    1991802599,
+    2247619577,
+    1580467261,
+    834900074
+   ],
+   "multipliers": [
+    2357200957,
+    1244171615,
+    1419612645,
+    1598980533,
+    3457105967,
+    3983605199,
+    4495239155,
+    3160934523,
+    1669800149
+   ]
+  },
+  {
+   "name": "vocab_123m_64bit_path",
+   "layer_ids": [
+    3,
+    40
+   ],
+   "max_ngram_size": 5,
+   "compressed_vocab_size": 123456789,
+   "bound": 37354657089,
+   "values": [
+    11047197698,
+    32771699304,
+    4365559668,
+    28211752519,
+    17504148266,
+    4687518731,
+    6169212964,
+    25211305772,
+    30598979309,
+    5269208050
+   ],
+   "multipliers": [
+    22094395397,
+    65543398609,
+    8731119337,
+    56423505039,
+    35008296533,
+    9375037463,
+    12338425929,
+    50422611545,
+    61197958619,
+    10538416101
+   ]
+  },
+  {
+   "name": "rng_zero_bound_one",
+   "layer_ids": [
+    5
+   ],
+   "max_ngram_size": 2,
+   "compressed_vocab_size": 4000000000000000000,
+   "bound": 1,
+   "values": [
+    0,
+    0
+   ],
+   "multipliers": [
+    1,
+    1
+   ]
+  },
+  {
+   "name": "vocab_one_max_bound",
+   "layer_ids": [
+    9
+   ],
+   "max_ngram_size": 4,
+   "compressed_vocab_size": 1,
+   "bound": 4611686018427387903,
+   "values": [
+    3921696387794911625,
+    2912337086761089369,
+    3962279703633071137,
+    34759508347351361
+   ],
+   "multipliers": [
+    7843392775589823251,
+    5824674173522178739,
+    7924559407266142275,
+    69519016694702723
+   ]
+  },
+  {
+   "name": "multiword_seed",
+   "layer_ids": [
+    1000000
+   ],
+   "max_ngram_size": 2,
+   "compressed_vocab_size": 16000000,
+   "bound": 288230376151,
+   "values": [
+    227705198707,
+    173641202704
+   ],
+   "multipliers": [
+    455410397415,
+    347282405409
+   ]
+  }
+ ]
+}

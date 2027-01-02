@@ -729,10 +729,12 @@ def build(out_dir):
             put_fp4(f"{p}.ffn.experts.{e}.w3", gen_matrix(rng, inter, dim))
             put_fp4(f"{p}.ffn.experts.{e}.w2", gen_matrix(rng, dim, inter))
 
-    # derived engram inputs (fixture-provided; see Rust module docs)
+    # Derived engram inputs are NOT stored as checkpoint tensors anymore:
+    # the Rust loader derives the hash multipliers exactly from config
+    # (NumPy PCG64 port) and takes the compressed-token map from the caller
+    # (from a tokenizer) or a legacy tensor. expected.json records both as
+    # reference expectations for the test.
     token_map = [(i*13+5) % CFG["engram_compressed_vocab_size"] for i in range(CFG["vocab_size"])]
-    put("engram_token_map.weight", "I64", [len(token_map)], struct.pack("<%dq" % len(token_map), *token_map))
-    ref_probe = Ref.__new__(Ref)
     import numpy as np
     bound = max(1, (2**63-1)//CFG["engram_compressed_vocab_size"]//2)
     mults = []
@@ -740,7 +742,6 @@ def build(out_dir):
         gen = np.random.default_rng(10007*lid)
         vals = gen.integers(low=0, high=bound, size=(CFG["engram_max_ngram_size"],), dtype=np.int64)
         mults.extend(int(v)*2+1 for v in vals)
-    put("engram_multipliers.weight", "I64", [len(mults)], struct.pack("<%dq" % len(mults), *mults))
 
     # config num_embeddings for Rust layout validation
     cfg_out = dict(CFG)

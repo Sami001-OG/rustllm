@@ -12,20 +12,25 @@
 //! is not loadable/executable under local constraints (see
 //! `docs/deepseek/FEASIBILITY.md`); nothing here downloads weights.
 //!
-//! Two reference derivations are *inputs* rather than reproduced here:
-//! the Engram compressed-token map and the per-layer hash multipliers
-//! (derived upstream from a tokenizer + NumPy PCG64). A checkpoint (or
-//! tiny fixture) must provide them as tensors
-//! `engram_token_map.weight` (I64) and `engram_multipliers.weight` (I64,
-//! `[num_engram_layers, max_ngram_size]`); absence is an explicit error
-//! when any layer uses Engram. Real-checkpoint support for deriving
-//! them remains future work.
+//! Engram derivations are implemented in [`engram`]: the per-layer hash
+//! multipliers are derived exactly from config (`engram_layer_ids`,
+//! `engram_max_ngram_size`, `engram_compressed_vocab_size`) with a port of
+//! NumPy's PCG64 `default_rng(10007 * layer)` stream (checked byte-for-byte
+//! against NumPy vectors), and the compressed-token map builder implements
+//! the pinned normalizer pipeline with a documented std-only subset (no full
+//! Unicode NFKC/NFD tables; `tokenizer.json` is not loadable by rustllm yet).
+//! A model with Engram layers therefore needs a compressed-token map from
+//! [`engram::build_compressed_token_map`] passed to
+//! [`DeepSeekModel::from_checkpoint_with_token_map`]; a legacy
+//! `engram_token_map.weight` (I64) tensor is still honoured when present.
 
 use crate::error::CoreError;
 use rustllm_kernels::deepseek as k;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+pub mod engram;
 
 type Res<T> = Result<T, CoreError>;
 
@@ -86,6 +91,7 @@ pub struct DeepSeekConfig {
     pub engram_n_heads: usize,
     pub engram_head_dim: usize,
     pub engram_pad_token_id: u32,
+    pub engram_compressed_vocab_size: u32,
 }
 
 impl DeepSeekConfig {
@@ -305,6 +311,11 @@ impl DeepSeekConfig {
                 "engram_pad_token_id",
                 opt_usize("engram_pad_id", 2)?,
             )? as u32,
+            engram_compressed_vocab_size: u32::try_from(opt_usize(
+                "engram_compressed_vocab_size",
+                0,
+            )?)
+            .map_err(|_| cfg_err("deepseek config `engram_compressed_vocab_size` is too large"))?,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -334,7 +345,8 @@ impl DeepSeekConfig {
             && (self.engram_num_embeddings.len() != self.engram_layer_ids.len()
                 || self.engram_max_ngram_size < 2
                 || self.engram_n_heads == 0
-                || self.engram_head_dim == 0)
+                || self.engram_head_dim == 0
+                || self.engram_compressed_vocab_size == 0)
         {
             return Err(bad("engram geometry incomplete"));
         }
@@ -353,6 +365,20 @@ impl DeepSeekConfig {
             self.engram_head_dim,
             self.engram_vocab_size,
         )
+    }
+
+    /// Engram hash multipliers derived exactly from config (NumPy PCG64
+    /// port) as `[num_engram_layers * engram_max_ngram_size]`, or empty.
+    pub fn engram_hash_multipliers(&self) -> Res<Vec<i64>> {
+        if self.engram_layer_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        engram::engram_hash_multipliers(
+            &self.engram_layer_ids,
+            self.engram_max_ngram_size,
+            self.engram_compressed_vocab_size as u64,
+        )
+        .map_err(cfg_err)
     }
 }
 
@@ -875,7 +901,23 @@ fn scale3(ckpt: &SafetensorsCheckpoint, name: &str) -> Res<[f32; 3]> {
 }
 
 impl<'a> DeepSeekModel<'a> {
+    /// Build from a checkpoint with Engram inputs derived from config. Models
+    /// with Engram layers need a compressed-token map: if the checkpoint has
+    /// no legacy `engram_token_map.weight` tensor, use
+    /// [`DeepSeekModel::from_checkpoint_with_token_map`].
     pub fn from_checkpoint(ckpt: &'a SafetensorsCheckpoint, cfg: DeepSeekConfig) -> Res<Self> {
+        Self::from_checkpoint_with_token_map(ckpt, cfg, None)
+    }
+
+    /// Build from a checkpoint, deriving the Engram hash multipliers from
+    /// config and using `token_map` (from
+    /// [`engram::build_compressed_token_map`], length = config `vocab_size`)
+    /// when supplied instead of a legacy `engram_token_map.weight` tensor.
+    pub fn from_checkpoint_with_token_map(
+        ckpt: &'a SafetensorsCheckpoint,
+        cfg: DeepSeekConfig,
+        token_map: Option<&[i64]>,
+    ) -> Res<Self> {
         cfg.validate()?;
         let dim = cfg.hidden_size;
         let vocab = cfg.vocab_size;
@@ -893,33 +935,52 @@ impl<'a> DeepSeekModel<'a> {
                 )));
             }
         }
-        // engram inputs
+        // engram inputs: multipliers are derived exactly from config; the
+        // compressed-token map comes from the caller or a legacy tensor.
         let (engram_token_map, engram_multipliers, engram_pad_id) = if cfg.engram_layer_ids.is_empty() {
             (Vec::new(), Vec::new(), 0i64)
         } else {
-            let tm_info = ckpt.tensor_info("engram_token_map.weight")?;
-            if tm_info.dtype != DType::I64 {
-                return Err(cfg_err("engram_token_map.weight must be I64 (derived input; see module docs)"));
+            let multipliers = cfg.engram_hash_multipliers()?;
+            let expected_mult = cfg.engram_layer_ids.len() * cfg.engram_max_ngram_size;
+            if multipliers.len() != expected_mult {
+                return Err(cfg_err(format!(
+                    "derived engram multipliers length {} != {expected_mult}",
+                    multipliers.len()
+                )));
             }
-            let tm_bytes = ckpt.tensor_bytes("engram_token_map.weight")?;
-            let token_map = i64_vec(tm_bytes, "engram_token_map.weight")?;
+            let token_map = match token_map {
+                Some(map) => map.to_vec(),
+                None => {
+                    let tm_info = ckpt.tensor_info("engram_token_map.weight").map_err(|_| {
+                        cfg_err(
+                            "engram token map missing: derive it with deepseek::engram::build_compressed_token_map and pass it to DeepSeekModel::from_checkpoint_with_token_map",
+                        )
+                    })?;
+                    if tm_info.dtype != DType::I64 {
+                        return Err(cfg_err("engram_token_map.weight must be I64"));
+                    }
+                    let tm_bytes = ckpt.tensor_bytes("engram_token_map.weight")?;
+                    i64_vec(tm_bytes, "engram_token_map.weight")?
+                }
+            };
             if token_map.len() != vocab {
                 return Err(cfg_err(format!(
                     "engram_token_map length {} != vocab {vocab}",
                     token_map.len()
                 )));
             }
-            let mult_info = ckpt.tensor_info("engram_multipliers.weight")?;
-            if mult_info.dtype != DType::I64 {
-                return Err(cfg_err("engram_multipliers.weight must be I64 (derived input; see module docs)"));
+            let compressed_vocab = cfg.engram_compressed_vocab_size as i64;
+            for (i, &v) in token_map.iter().enumerate() {
+                if v < 0 || v >= compressed_vocab {
+                    return Err(cfg_err(format!(
+                        "engram_token_map[{i}] = {v} outside 0..{compressed_vocab}"
+                    )));
+                }
             }
-            let mult_bytes = ckpt.tensor_bytes("engram_multipliers.weight")?;
-            let multipliers = i64_vec(mult_bytes, "engram_multipliers.weight")?;
-            let expect_mult = cfg.engram_layer_ids.len() * cfg.engram_max_ngram_size;
-            if multipliers.len() != expect_mult {
+            if cfg.engram_pad_token_id as usize >= token_map.len() {
                 return Err(cfg_err(format!(
-                    "engram_multipliers length {} != {expect_mult}",
-                    multipliers.len()
+                    "engram_pad_token_id {} outside vocab {}",
+                    cfg.engram_pad_token_id, vocab
                 )));
             }
             let pad = token_map[cfg.engram_pad_token_id as usize];
