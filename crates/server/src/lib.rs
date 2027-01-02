@@ -375,6 +375,71 @@ fn value_u64(
     }
 }
 
+/// Parse the OpenAI `response_format` field into an optional grammar spec.
+///
+/// Supported: `{"type":"text"}` (no constraint), `{"type":"json_object"}`,
+/// and `{"type":"json_schema","json_schema":{"schema":...}}` (the flat
+/// `{"type":"json_schema","schema":...}` form is also accepted). Any other
+/// type or an invalid/unsupported schema is a 400 `invalid_request`.
+fn parse_response_format(value: Option<&Value>) -> Result<Option<GrammarSpec>, HttpError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let obj = value.as_object().ok_or_else(|| {
+        HttpError::new(
+            400,
+            "invalid_request",
+            "`response_format` must be a JSON object",
+        )
+    })?;
+    let ty = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            HttpError::new(
+                400,
+                "invalid_request",
+                "`response_format.type` must be a string",
+            )
+        })?;
+    match ty {
+        "text" => Ok(None),
+        "json_object" => Ok(Some(GrammarSpec::json_object())),
+        "json_schema" => {
+            let schema = obj
+                .get("json_schema")
+                .and_then(Value::as_object)
+                .and_then(|js| js.get("schema"))
+                .or_else(|| obj.get("schema"))
+                .ok_or_else(|| {
+                    HttpError::new(
+                        400,
+                        "invalid_request",
+                        "`response_format.json_schema.schema` is required for type json_schema",
+                    )
+                })?;
+            let schema = schema_from_value(schema).map_err(|e| {
+                HttpError::new(
+                    400,
+                    "invalid_request",
+                    format!("unsupported response_format schema: {e}"),
+                )
+            })?;
+            Ok(Some(GrammarSpec::new(schema)))
+        }
+        other => Err(HttpError::new(
+            400,
+            "invalid_request",
+            format!(
+                "unsupported `response_format.type` `{other}` (expected text, json_object, or json_schema)"
+            ),
+        )),
+    }
+}
+
 fn parse_chat_request(
     req: &HttpRequest,
     config: &ServerConfig,
@@ -591,6 +656,7 @@ fn parse_chat_request(
             ));
         }
     }
+    let grammar = parse_response_format(obj.get("response_format"))?;
     let request = ChatRequest {
         request_id: request_id.clone().unwrap_or_default(),
         messages,
@@ -606,6 +672,7 @@ fn parse_chat_request(
         seed,
         stream,
         stop,
+        grammar,
     };
     Ok((request, request_id))
 }
@@ -1089,4 +1156,74 @@ pub fn bind_loopback(host: &str, port: u16) -> Result<(std::net::SocketAddr, Tcp
         .local_addr()
         .map_err(|e| format!("local_addr: {e}"))?;
     Ok((local, listener))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_response_format;
+    use crate::grammar::{GrammarSpec, Schema};
+    use serde_json::json;
+
+    fn parse(value: serde_json::Value) -> Result<Option<GrammarSpec>, super::HttpError> {
+        parse_response_format(Some(&value))
+    }
+
+    #[test]
+    fn response_format_parses_supported_forms() {
+        assert!(parse_response_format(None).unwrap().is_none());
+        assert!(parse_response_format(Some(&serde_json::Value::Null))
+            .unwrap()
+            .is_none());
+        assert!(parse(json!({"type": "text"})).unwrap().is_none());
+
+        let spec = parse(json!({"type": "json_object"})).unwrap().unwrap();
+        assert!(matches!(spec.schema, Schema::Object { .. }));
+
+        // Nested json_schema form.
+        let spec = parse(json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "thing",
+                "schema": {
+                    "type": "object",
+                    "properties": {"kind": {"type": "string", "enum": ["cat", "dog"]}},
+                    "required": ["kind"]
+                }
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(spec.schema, Schema::Object { .. }));
+
+        // Flat schema form.
+        let spec = parse(json!({
+            "type": "json_schema",
+            "schema": {"type": "array", "items": {"type": "integer"}}
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(spec.schema, Schema::Array { .. }));
+    }
+
+    #[test]
+    fn response_format_rejects_invalid_and_unsupported_forms() {
+        let bad = [
+            json!("json_object"),
+            json!({}),
+            json!({"type": 1}),
+            json!({"type": "xml"}),
+            json!({"type": "json_schema"}),
+            json!({"type": "json_schema", "json_schema": {}}),
+            json!({"type": "json_schema", "json_schema": {"schema": "not-an-object"}}),
+            json!({"type": "json_schema", "json_schema": {"schema": {"$ref": "#/x"}}}),
+            json!({"type": "json_schema", "schema": {"anyOf": []}}),
+            json!({"type": "json_schema", "schema": {"type": "widget"}}),
+            json!({"type": "json_schema", "schema": {"enum": [1, 2]}}),
+        ];
+        for value in bad {
+            let err = parse(value.clone()).expect_err(&format!("accepted bad {value}"));
+            assert_eq!(err.status, 400, "{value}");
+            assert_eq!(err.code, "invalid_request", "{value}");
+        }
+    }
 }

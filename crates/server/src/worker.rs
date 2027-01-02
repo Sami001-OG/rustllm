@@ -5,6 +5,7 @@
 //! time. The pool resets every worker before and after each request so KV and
 //! recurrent state cannot leak between sessions.
 
+use crate::grammar::{GrammarSpec, GrammarState};
 use rustllm_core::{sample_token_with_history, Engine, Rng, SampleParams, SamplingScratch};
 use rustllm_tokenizer::Tokenizer;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +35,8 @@ pub struct ChatRequest {
     pub stream: bool,
     /// Optional UTF-8 stop strings (already validated/capped by the server).
     pub stop: Vec<String>,
+    /// Optional JSON grammar constraint derived from `response_format`.
+    pub grammar: Option<GrammarSpec>,
 }
 
 /// Why generation stopped.
@@ -234,6 +237,14 @@ pub struct RealSessionWorker<'a> {
     sampling: SamplingScratch,
     history: Vec<u32>,
     generated_ids: Vec<u32>,
+    /// Active grammar automaton for the current request (`None` without
+    /// `response_format` or after a dead-end desynchronized the state).
+    grammar: Option<GrammarState>,
+    /// Per-token text cache used for grammar candidate testing. `None`
+    /// entries are special tokens (masked except EOS).
+    grammar_texts: Vec<Option<String>>,
+    /// Reusable list of rejected token indices for one masking pass.
+    grammar_rejected: Vec<u32>,
 }
 
 impl<'a> RealSessionWorker<'a> {
@@ -266,12 +277,138 @@ impl<'a> RealSessionWorker<'a> {
             sampling,
             history,
             generated_ids,
+            grammar: None,
+            grammar_texts: Vec::new(),
+            grammar_rejected: Vec::new(),
         })
     }
 
     pub fn engine(&self) -> &Engine<'a> {
         &self.engine
     }
+
+    /// Build the per-token grammar text cache once per worker. Special tokens
+    /// are cached as `None` so they are masked (EOS is handled separately).
+    fn ensure_grammar_cache(&mut self) -> Result<(), WorkerError> {
+        let vocab = self.logits.len();
+        if self.grammar_texts.len() == vocab {
+            return Ok(());
+        }
+        let tok_vocab = self.tokenizer.vocab_size();
+        if tok_vocab != vocab {
+            return Err(WorkerError::Runtime(format!(
+                "grammar decoding requires tokenizer vocab {tok_vocab} to match logits {vocab}"
+            )));
+        }
+        let mut texts = Vec::with_capacity(vocab);
+        for id in 0..vocab as u32 {
+            if self.tokenizer.is_special(id) {
+                texts.push(None);
+            } else {
+                texts.push(self.tokenizer.token_text(id));
+            }
+        }
+        self.grammar_texts = texts;
+        Ok(())
+    }
+
+    /// Mask `self.logits` for one grammar-constrained sample. No-op when no
+    /// grammar is active. On the all-masked dead-end fallback the logits are
+    /// left unmasked and the next fed token desynchronizes the state.
+    fn apply_grammar_mask(&mut self) {
+        let Some(state) = self.grammar.as_ref() else {
+            return;
+        };
+        let eos = self.tokenizer.eos_token_ids();
+        let _ = mask_logits_for_grammar(
+            &mut self.logits,
+            state,
+            &self.grammar_texts,
+            eos,
+            &mut self.grammar_rejected,
+        );
+    }
+
+    /// Feed committed, non-special token text into the grammar state. An
+    /// unexpected character (only possible after the all-masked fallback)
+    /// disables masking for the rest of the request.
+    fn feed_grammar_token(&mut self, token: u32) {
+        if self.grammar.is_none() {
+            return;
+        }
+        let Some(text) = self.tokenizer.token_text(token) else {
+            self.grammar = None;
+            return;
+        };
+        let ok = self
+            .grammar
+            .as_mut()
+            .is_some_and(|state| state.feed_str(&text));
+        if !ok {
+            self.grammar = None;
+        }
+    }
+
+    fn grammar_cache_bytes(&self) -> usize {
+        self.grammar_texts
+            .iter()
+            .map(|t| {
+                core::mem::size_of::<Option<String>>()
+                    + t.as_ref().map_or(0, |s| s.len())
+            })
+            .sum::<usize>()
+            + self.grammar_rejected.capacity() * core::mem::size_of::<u32>()
+    }
+}
+
+/// Mask `logits` for one grammar-constrained sampling step.
+///
+/// `token_texts[i]` is `Some(text)` for a regular token and `None` for a
+/// special token. EOS ids (all listed in `eos`) are allowed only when the
+/// automaton `state.is_complete()`; every other special token is masked.
+/// Regular tokens whose decoded text the automaton rejects are set to
+/// `-inf`. When the automaton is complete only whitespace tokens (which the
+/// automaton itself accepts in its done state) and EOS remain allowed.
+///
+/// Returns `true` when masking was applied. Returns `false` on the
+/// all-masked dead-end fallback: no token at all is accepted (for example the
+/// automaton expects a character that no token text can start), so `logits`
+/// are left untouched and the caller samples unconstrained; feeding the
+/// chosen token's text then fails and turns the grammar off for the rest of
+/// the request.
+pub(crate) fn mask_logits_for_grammar(
+    logits: &mut [f32],
+    state: &GrammarState,
+    token_texts: &[Option<String>],
+    eos: &[u32],
+    rejected: &mut Vec<u32>,
+) -> bool {
+    rejected.clear();
+    let complete = state.is_complete();
+    let mut allowed = 0usize;
+    for i in 0..logits.len() {
+        let id = i as u32;
+        let ok = if eos.contains(&id) {
+            complete
+        } else {
+            match token_texts.get(i).and_then(|t| t.as_deref()) {
+                Some(text) => state.can_accept(text),
+                None => false,
+            }
+        };
+        if ok {
+            allowed += 1;
+        } else {
+            rejected.push(id);
+        }
+    }
+    if allowed == 0 {
+        return false;
+    }
+    for &id in rejected.iter() {
+        logits[id as usize] = f32::NEG_INFINITY;
+    }
+    true
 }
 
 impl SessionWorker for RealSessionWorker<'_> {
@@ -325,10 +462,18 @@ impl SessionWorker for RealSessionWorker<'_> {
         self.history.clear();
         self.history.extend_from_slice(&prompt_ids);
         self.generated_ids.clear();
+        self.grammar = match &request.grammar {
+            Some(spec) => {
+                self.ensure_grammar_cache()?;
+                Some(spec.state())
+            }
+            None => None,
+        };
         self.engine
             .prefill(&prompt_ids, &mut self.logits)
             .map_err(|e| WorkerError::Runtime(format!("prefill: {e}")))?;
         let mut rng = Rng::new(request.seed);
+        self.apply_grammar_mask();
         let mut token = sample_token_with_history(
             &self.logits,
             &self.history,
@@ -355,6 +500,7 @@ impl SessionWorker for RealSessionWorker<'_> {
             completion_tokens += 1;
             if !self.tokenizer.is_special(token) {
                 self.generated_ids.push(token);
+                self.feed_grammar_token(token);
                 let (full, _) = self.tokenizer.decode_valid_prefix(&self.generated_ids);
                 full_text = full;
                 let (delta, hit) = process_text_update(&full_text, &mut emitted_len, &request.stop);
@@ -386,6 +532,7 @@ impl SessionWorker for RealSessionWorker<'_> {
             self.engine
                 .decode(token, &mut self.logits)
                 .map_err(|e| WorkerError::Runtime(format!("decode: {e}")))?;
+            self.apply_grammar_mask();
             token = sample_token_with_history(
                 &self.logits,
                 &self.history,
@@ -411,6 +558,7 @@ impl SessionWorker for RealSessionWorker<'_> {
         self.engine.reset();
         self.history.clear();
         self.generated_ids.clear();
+        self.grammar = None;
     }
 
     fn memory_bytes(&self) -> usize {
@@ -420,13 +568,16 @@ impl SessionWorker for RealSessionWorker<'_> {
             + self.sampling.bytes()
             + self.history.capacity() * core::mem::size_of::<u32>()
             + self.generated_ids.capacity() * core::mem::size_of::<u32>()
+            + self.grammar_cache_bytes()
     }
 }
 
 
 #[cfg(test)]
 mod tests {
-    use super::process_text_update;
+    use super::{mask_logits_for_grammar, process_text_update};
+    use crate::grammar::{schema_from_value, GrammarSpec};
+    use serde_json::json;
 
     #[test]
     fn process_text_update_holds_partial_stop_prefix_and_flushes_tail() {
@@ -466,5 +617,118 @@ mod tests {
         let (delta, hit) = process_text_update("café!", &mut emitted, &stops);
         assert_eq!(delta, "");
         assert!(hit);
+    }
+
+    fn text_vec(items: &[Option<&str>]) -> Vec<Option<String>> {
+        items
+            .iter()
+            .map(|t| t.map(|s| s.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn grammar_mask_rejects_invalid_and_gates_eos_on_completion() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"kind": {"type": "string", "enum": ["cat"]}},
+            "required": ["kind"],
+            "additionalProperties": false
+        });
+        let spec = GrammarSpec::new(schema_from_value(&schema).unwrap());
+        // tokens: 0 "{", 1 "\"kind\"", 2 ":", 3 "\"cat\"", 4 "}", 5 "x", 6 " ", 7 special, 8 EOS
+        let texts = text_vec(&[
+            Some("{"),
+            Some("\"kind\""),
+            Some(":"),
+            Some("\"cat\""),
+            Some("}"),
+            Some("x"),
+            Some(" "),
+            None,
+            None,
+        ]);
+        let eos = [8u32];
+        let mut rejected = Vec::new();
+        let mut state = spec.state();
+        let mut logits = vec![1.0f32; texts.len()];
+        assert!(mask_logits_for_grammar(
+            &mut logits,
+            &state,
+            &texts,
+            &eos,
+            &mut rejected
+        ));
+        let allowed: Vec<usize> = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .map(|(i, _)| i)
+            .collect();
+        // "{" and whitespace are valid starts; required key text and others are
+        // not yet valid here; EOS is masked because the grammar is incomplete.
+        assert!(allowed.contains(&0));
+        assert!(allowed.contains(&6));
+        assert!(!allowed.contains(&8), "EOS must be masked before completion");
+        assert!(!allowed.contains(&7), "special tokens are masked");
+        assert!(!allowed.contains(&5), "invalid token must be masked");
+        // Feed the whole document, then only whitespace and EOS are allowed.
+        assert!(state.feed_str("{\"kind\":\"cat\"}"));
+        assert!(state.is_complete());
+        let mut logits = vec![1.0f32; texts.len()];
+        assert!(mask_logits_for_grammar(
+            &mut logits,
+            &state,
+            &texts,
+            &eos,
+            &mut rejected
+        ));
+        let allowed: Vec<usize> = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(allowed, vec![6, 8], "complete grammar allows only whitespace and EOS");
+    }
+
+    #[test]
+    fn grammar_mask_dead_end_fallback_leaves_logits_untouched() {
+        // Const 42 starts with '4'; with only token "z" and a special token
+        // (EOS, not complete) nothing is accepted.
+        let spec = GrammarSpec::new(schema_from_value(&json!({"const": 42})).unwrap());
+        let state = spec.state();
+        let texts = text_vec(&[Some("z"), None]);
+        let eos = [1u32];
+        let mut rejected = Vec::new();
+        let mut logits = vec![1.0f32, 2.0];
+        let masked = mask_logits_for_grammar(&mut logits, &state, &texts, &eos, &mut rejected);
+        assert!(!masked, "all-masked dead end must report fallback");
+        assert_eq!(logits, vec![1.0, 2.0], "fallback must leave logits untouched");
+        assert_eq!(rejected.len(), 2);
+        // With a token that can start the literal, masking applies: only "4"
+        // is accepted, the other literal digits, garbage and EOS are masked.
+        let texts = text_vec(&[Some("4"), Some("2"), Some("x"), None]);
+        let eos = [3u32];
+        let mut logits = vec![1.0f32; 4];
+        let masked = mask_logits_for_grammar(&mut logits, &state, &texts, &eos, &mut rejected);
+        assert!(masked);
+        assert_eq!(
+            logits
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.is_finite())
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        // After feeding "4" only the continuation "2" is accepted.
+        let mut state = spec.state();
+        assert!(state.feed_str("4"));
+        let mut logits = vec![1.0f32; 4];
+        assert!(mask_logits_for_grammar(&mut logits, &state, &texts, &eos, &mut rejected));
+        assert!(logits[0].is_infinite());
+        assert!(logits[1].is_finite());
+        assert!(logits[2].is_infinite());
+        assert!(logits[3].is_infinite());
     }
 }

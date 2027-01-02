@@ -63,9 +63,20 @@ Required/known fields (unknown fields are ignored for OpenAI client compatibilit
 - `stream`: boolean, default `false`.
 - Optional sampling: `temperature` (>=0, default 0 greedy), `top_k` (default 40), `top_p` in `(0,1]` default 0.95, `min_p` in `[0,1]` default 0, `repeat_penalty` >0 default 1.0, `repeat_last_n` default 64, `presence_penalty` default 0, `frequency_penalty` default 0, `seed` default 42.
 - Optional `stop`: a string or up to 4 strings (each 1..=256 bytes). Stop strings are matched across token boundaries, withheld from emitted content, and terminate generation with `finish_reason:"stop"`. `completion_tokens` counts generated tokens up to and including the token that completed the stop match.
+- Optional `response_format`: `{"type":"text"}` (or null/absent, no constraint), `{"type":"json_object"}`, or `{"type":"json_schema","json_schema":{"schema":{...}}}` (the flat `{"type":"json_schema","schema":{...}}` form is also accepted). Any other type/non-object or an invalid/unsupported schema returns `400 invalid_request`. See **Structured output** below.
 - Optional `request_id` (1..=64 chars from ASCII alphanumerics plus `-_.:`) or `X-Request-Id` header for cancellation addressing. If both are present they must agree. Otherwise the server generates `chatcmpl-<created>-<n>`; duplicate in-flight ids return `409 duplicate_request_id`.
 
 Prompt formatting uses the existing ChatML (`<|im_start|>`) and Llama-3 (`<|start_header_id|>`) conventions, with the same default Qwen/SmolLM system prompt behavior as the CLI/mobile helper; other tokenizers fall back to a simple role/content transcript. Generation stops on tokenizer EOS ids or the requested `max_tokens`; special tokens are not emitted as content. Streaming text uses `Tokenizer::decode_valid_prefix` so multi-byte UTF-8 sequences are emitted only when complete. A trailing suffix that could be a prefix of a configured stop string is held back until the next token decides whether it is a stop match or normal text; a non-matching tail is flushed before the final event. Tool/function calling, vision/multi-part content, and logprobs are not implemented.
+
+### Structured output (`response_format`)
+
+`response_format` is parsed into a `GrammarSpec` on `ChatRequest.grammar` and enforced by the real worker from the first sampled token:
+
+- Supported JSON-Schema subset: `type` `object|array|string|integer|number|boolean|null`, string `enum`, string/number/bool/null `const`, `properties`, `required`, `additionalProperties: false` (duplicate object keys are rejected and a comma is only accepted when another property can still legally follow), `items`; object/array inferred from `properties`/`items` when `type` is absent. `$ref`, `allOf`, `anyOf`, `oneOf`, `not` are rejected at parse time (400); other keywords (`format`, `minLength`, ...) are parsed but **not enforced** (documented subset).
+- Before every sample, logits are masked to `-inf` for tokens whose cached decoded text the automaton rejects. Special tokens are masked; EOS ids stay masked until the automaton is complete, after which only whitespace tokens and EOS are allowed. Committed non-special token text is fed into the automaton state after each accepted token.
+- Per-token candidate text is a lossy single-token UTF-8 decode cached once per worker (vocab-sized `Vec<Option<String>>`, accounted in `memory_bytes`). A multi-byte UTF-8 character split across byte tokens is seen as U+FFFD and rejected, so constrained output is effectively restricted to tokens whose own text is valid UTF-8.
+- **All-masked dead-end fallback:** if no token at all is accepted in a state (e.g. the automaton expects a character no token text can start), the logits are left unmasked and one token is sampled unconstrained; feeding its text then fails, which turns grammar masking off for the rest of that request. The JSON guarantee therefore holds only when no dead-end occurs; the fallback is documented and unit tested (`grammar_mask_dead_end_fallback_leaves_logits_untouched`).
+- Grammar probing allocates (state clones per candidate token); the server makes no zero-allocation claim for constrained decoding.
 
 ### Success response shapes
 
@@ -125,11 +136,14 @@ cargo build --locked --release -p rustllm-server --bin rustllm-server
 cargo tree --locked -p rustllm-cli
 ```
 
-Server test suite: 2 worker unit tests in `crates/server/src/worker.rs` (`process_text_update` partial-stop-prefix holding/tail flush and UTF-8 boundary cases) plus 3 mock-server integration tests in `crates/server/tests/server.rs` (no model/network needed):
+Server test suite: 12 library unit tests (5 grammar automaton incl. duplicate-key/no-dead-end-comma, 2 `response_format` parsing, 2 `process_text_update` stop holding/UTF-8, 2 grammar mask/EOS/dead-end fallback, 1 grammar object prefix) plus 4 mock-server integration tests in `crates/server/tests/server.rs` (no model/network needed):
 
 1. `health_models_status_and_request_validation`: health/models/status fields and configured memory summary; valid non-stream completion; wrong model, empty messages, bad role, max_tokens out of range/zero, malformed JSON, body cap `413`, unknown route `404`, wrong method `405`, bad/mismatched request ids, worker `ContextLength` -> `400 context_length_exceeded`, worker runtime failure -> `500 inference_error`, pre-SSE streaming validation error -> `400` JSON, empty output usage, reset-count invariant (`resets == 2 * requests_total`), and deterministic repeated-request content confirming state reset.
 2. `queue_limits_concurrency_memory_and_queued_cancel`: two gated active workers + one queued request; `/v1/status` shows `active=2, queued=1, idle=0`; fourth request returns `429 server_busy`; duplicate in-flight id returns `409`; cancelling the queued request before release returns zero completion tokens/`finish_reason:"cancelled"`; two active requests finish with combined deltas; max observed concurrent workers is exactly 2; worker resets are exactly `2 * jobs` (6 for 3 accepted jobs); completed/cancelled counters and memory totals match; post-completion cancel returns `404`.
 3. `streaming_cancellation_and_sse_protocol`: normal SSE headers/chunks/final usage/`[DONE]`; explicit cancel of an active streaming request (`request_id` header echo, first delta forwarded, cancel endpoint `200`, final chunk `finish_reason:"cancelled"` with partial completion usage, `[DONE]`); counters/resets (`4` resets for 2 jobs) and idle session state.
+4. `response_format_validation_and_grammar_wiring`: invalid/unsupported `response_format` values return `400 invalid_request`; valid `json_object`, nested and flat `json_schema` forms reach the worker as `ChatRequest.grammar = Some(..)`, while `text`, null, and absent leave it unconstrained.
+
+Real-model end-to-end test (`crates/server/tests/grammar_generation.rs`, skipped with a message when the local 0.5B GGUF is absent): with `response_format` schema `{kind: enum["cat","dog"], required ["kind"], additionalProperties false}` the local Qwen2.5-0.5B-Instruct Q4_K_M model emitted `"{\n  \"kind\": \"cat\"\n}"` (`finish_reason=stop`, 9 completion tokens), which parses as JSON, has the required key, and stays inside the enum; an unconstrained request on the same worker still generates plain text.
 
 Live localhost smoke on Termux with the existing local `models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` (397,808,192 B, no download; `--model-id qwen2.5-0.5b --max-sessions 2 --max-queue 1 --ctx-size 512 --max-tokens 16 --threads 1`):
 
@@ -152,5 +166,5 @@ Outcomes: server unit tests 2 passed; integration tests 3 passed in debug and re
 ## Remaining limitations
 
 - Loopback-only, unauthenticated, plain HTTP; one request per TCP connection; no TLS/CORS/HTTP/2.
-- Streaming cancellation is explicit or detected on failed write; a disconnected non-streaming client is not cancelled mid-generation. Incomplete UTF-8 bytes at cancellation are not emitted. Tool calls/multi-part content/logprobs are not supported.
+- Streaming cancellation is explicit or detected on failed write; a disconnected non-streaming client is not cancelled mid-generation. Incomplete UTF-8 bytes at cancellation are not emitted. Tool calls/multi-part content/logprobs are not supported. Structured output enforces only the documented JSON-Schema subset, rejects tokens whose single-token text is incomplete UTF-8, and falls back to unconstrained sampling for the rest of a request after an all-masked dead end.
 - Engine uses `RepackMode::Off` and F16 KV; no Qwen4 integration yet (Qwen4 CLI generation remains disabled and hosted I02/I03 remain BLOCKED: infrastructure). No concurrency performance or real-model memory-cap claim beyond the local 0.5B smoke and configured-memory accounting.

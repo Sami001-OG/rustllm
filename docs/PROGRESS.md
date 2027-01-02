@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: DeepSeek tiny-random loader/kernels/forward and server JSON grammar automaton (standalone, unwired) are DONE locally and pushed; see GAPS.md (2027-01-02 section) for the full remaining-task list. Next local items: (1) wire grammar into server generation (`response_format` parsing + logit masking), (2) server continuous batching (`begin`/`step` scheduler), (3) DeepSeek Engram derivation (token map + PCG64 multipliers) in Rust. Real Qwen4/DeepSeek checkpoint execution, M04/M05 real measurements, CUDA/Vulkan/Metal validation and native x86 reruns remain BLOCKED: infrastructure/hardware (~10 GiB free disk, 5.5 GiB RAM measured 2027-01-02).
+NEXT: Server JSON grammar wiring (`response_format` parsing + logit masking + dead-end fallback + 0.5B e2e test) is DONE locally and pushed. Next local items: (1) server continuous batching (`begin`/`step` scheduler), (2) DeepSeek Engram derivation (token map + PCG64 multipliers) in Rust. Real Qwen4/DeepSeek checkpoint execution, M04/M05 real measurements, CUDA/Vulkan/Metal validation and native x86 reruns remain BLOCKED: infrastructure/hardware (~10 GiB free disk, 5.5 GiB RAM measured 2027-01-02).
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -718,4 +718,27 @@ Remaining risk or blocker:
 - DeepSeek: no fused quantized GEMM, per-token allocations remain, Engram token-map/multipliers are fixture-provided (derivation unported), vision/MTP/DSpark/sharded checkpoints unsupported; real validation BLOCKED: storage/infrastructure.
 - Server: response_format parsing, logit masking, begin/step continuous batching, tool calling all remain (see GAPS.md 2027-01-02 section).
 NEXT: (1) wire grammar into server generation, (2) continuous batching scheduler, (3) DeepSeek Engram derivation; hosted/GPU/x86 items blocked on infrastructure.
+```
+
+```text
+Task / status / date: Wire JSON grammar into server generation (`response_format` parsing + logit masking) / DONE / 2027-01-02
+Base commit and branch: 166ae99 / qwen4-q01-checkpoint
+Files changed: crates/server/src/{lib.rs,worker.rs,grammar.rs}, crates/server/tests/{server.rs,grammar_generation.rs}, crates/server/Cargo.toml, docs/API_SERVER.md, docs/PROGRESS.md, GAPS.md
+Reference revision, fixture, or benchmark run:
+- Local models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf (397,808,192 B, downloaded from bartowski/Qwen2.5-0.5B-Instruct-GGUF resolve/main for the end-to-end test; verified byte size).
+- Real worker `RealSessionWorker` via `create_real_workers`; no mocks in the end-to-end test.
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-server --release --lib -> 12 passed (adds 2 response_format unit tests, 2 masking/dead-end tests, 1 duplicate-key/no-dead-end-comma grammar test).
+- cargo test --locked -p rustllm-server --release --test server -> 4 passed (existing health/queue/SSE/cancel plus response_format 400s and grammar wiring).
+- cargo test --locked -p rustllm-server --release --test grammar_generation -- --nocapture -> 1 passed (~9.4 s incl. model load + two generations); schema-constrained output `"{\n  \"kind\": \"cat\"\n}"`, finish=Stop, completion_tokens=9; parse+required+enum+additionalProperties checks passed; unconstrained control output `"Hello! How can"`, finish=Length, 4 tokens.
+- cargo test --locked -p rustllm-server --release -> all 17 tests passed (12 lib + 1 e2e + 4 integration; doc-tests 0).
+- cargo clippy --locked -p rustllm-server --all-targets --release -- -D warnings -> clean after one single_match fix in the new test.
+- cargo build --locked --release -p rustllm-cli --bin rustllm -> native x86_64 stripped 956,536 B (x86_64 budget <960,000 B); cross `cargo build --locked --release --target aarch64-unknown-linux-musl -p rustllm-cli --bin rustllm` with rust-lld self-contained -> AArch64 musl 849,016 B (limit 920,000 B); `cargo tree --locked -p rustllm-cli | grep -c serde_json` -> 0. Server crate separate; CLI source/deps untouched. AArch64 Android/bionic size not remeasured here (sandbox is x86_64, no NDK).
+- Skips/not run: real-model streaming/stop-string server smoke via HTTP not rerun (mock SSE/cancel tests pass; worker stop buffering unit tests pass); no Qwen4 real model; no server binary size claim.
+Expected vs observed; first discrepancy if any:
+- First e2e run emitted `"{\n  \"kind\": \"cat\",\n  \"kind\": \"cat\", ...}"` (48 tokens, finish=Length, truncated/invalid JSON): the automaton allowed duplicate keys and accepted `,` after the only declared key, so the model looped on `"kind"`. Fixed in grammar.rs: duplicate object keys rejected, and `,` is rejected when additionalProperties is false and no unseen declared property remains (also removes the key-required dead end). Rerun produced the single-key closed object above.
+- Grammar masking per step tests all 151,936 candidate token texts by cloning the automaton state (~0.4 s total overhead over 9 generated tokens, included in the e2e time above); documented as allocating (no zero-alloc claim).
+Remaining risk or blocker:
+- JSON-Schema subset only (`$ref`/allOf/anyOf/oneOf/not rejected; format/minLength etc. parsed but not enforced). Per-token candidate text is a lossy single-token UTF-8 decode, so multi-byte characters split across byte tokens are rejected. All-masked dead-end falls back to unconstrained logits for one token and disables grammar for the rest of the request (unit tested, documented). Special tokens masked except EOS when complete; whitespace-only tokens allowed once complete. Grammar cache (vocab-sized `Vec<Option<String>>`) is built lazily per worker and accounted in `memory_bytes`. Tool/function calling remains unimplemented.
+NEXT: server continuous batching (`SessionWorker::begin`/`step`, single-threaded round-robin scheduler, `continuous_batching` config flag + `--continuous-batching` + /v1/status field).
 ```

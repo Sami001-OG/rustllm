@@ -128,6 +128,15 @@ impl SessionWorker for MockWorker {
             .last()
             .map(|m| m.content.clone())
             .unwrap_or_default();
+        let text = if text == "grammar" {
+            if request.grammar.is_some() {
+                "grammar:set".to_string()
+            } else {
+                "grammar:unset".to_string()
+            }
+        } else {
+            text
+        };
         if text == "context" {
             return Err(WorkerError::ContextLength("mock context exceeded".into()));
         }
@@ -795,5 +804,81 @@ fn streaming_cancellation_and_sse_protocol() {
     assert_eq!(server.control.resets.load(Ordering::SeqCst), 4);
     assert_eq!(status["sessions"]["active"], 0);
     assert_eq!(status["sessions"]["queued"], 0);
+    server.stop();
+}
+
+#[test]
+fn response_format_validation_and_grammar_wiring() {
+    let mut server = TestServer::start(1, 1, 8);
+    let addr = server.addr;
+
+    // Invalid or unsupported response_format values are HTTP 400.
+    let bad_formats = [
+        json!("json_object"),
+        json!({}),
+        json!({"type": 1}),
+        json!({"type": "xml"}),
+        json!({"type": "json_schema"}),
+        json!({"type": "json_schema", "json_schema": {}}),
+        json!({"type": "json_schema", "json_schema": {"schema": {"$ref": "#/x"}}}),
+        json!({"type": "json_schema", "schema": {"anyOf": []}}),
+    ];
+    for bad in bad_formats {
+        let mut body = chat_body("grammar", false, 4);
+        body["response_format"] = bad.clone();
+        let r = post_json(addr, "/v1/chat/completions", &body);
+        assert_eq!(r.status, 400, "bad response_format accepted: {bad}");
+        assert_eq!(r.json()["error"]["code"], "invalid_request");
+    }
+
+    // json_object attaches a GrammarSpec to the worker request.
+    let mut body = chat_body("grammar", false, 4);
+    body["response_format"] = json!({"type": "json_object"});
+    let r = post_json(addr, "/v1/chat/completions", &body);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["choices"][0]["message"]["content"], "echo:grammar:set");
+
+    // Nested and flat json_schema forms are accepted.
+    for format in [
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {
+                    "type": "object",
+                    "properties": {"kind": {"type": "string", "enum": ["cat", "dog"]}},
+                    "required": ["kind"]
+                }
+            }
+        }),
+        json!({
+            "type": "json_schema",
+            "schema": {
+                "type": "object",
+                "properties": {"kind": {"type": "string", "enum": ["cat", "dog"]}},
+                "required": ["kind"]
+            }
+        }),
+    ] {
+        let mut body = chat_body("grammar", false, 4);
+        body["response_format"] = format;
+        let r = post_json(addr, "/v1/chat/completions", &body);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.json()["choices"][0]["message"]["content"], "echo:grammar:set");
+    }
+
+    // type "text" (or an absent/null response_format) leaves generation unconstrained.
+    for format in [Some(json!({"type": "text"})), None, Some(Value::Null)] {
+        let mut body = chat_body("grammar", false, 4);
+        if let Some(v) = format {
+            body["response_format"] = v;
+        }
+        let r = post_json(addr, "/v1/chat/completions", &body);
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            r.json()["choices"][0]["message"]["content"],
+            "echo:grammar:unset"
+        );
+    }
     server.stop();
 }

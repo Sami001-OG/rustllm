@@ -8,6 +8,11 @@
 //! `properties`/`items` when `type` is absent. `$ref`, `allOf`, `anyOf`,
 //! `oneOf`, `not` are rejected; other keywords (e.g. `format`,
 //! `minLength`) are ignored and therefore NOT enforced (documented subset).
+//! Duplicate object keys are rejected (a second occurrence of a key already
+//! seen in the same object), and a comma after a value is only accepted when
+//! another property can still legally follow (`additionalProperties: true` or
+//! an unseen declared property remains), so a closed schema never dead-ends
+//! into a key-required state.
 //!
 //! The automaton consumes generated text character by character and can
 //! test whether a candidate token's text is a valid continuation prefix
@@ -513,8 +518,19 @@ impl GrammarState {
                     return true;
                 }
                 match self.stack.last_mut() {
-                    Some(Frame::Obj { phase, .. }) => match c {
+                    Some(Frame::Obj {
+                        phase,
+                        props,
+                        additional,
+                        seen,
+                        ..
+                    }) => match c {
                         ',' => {
+                            let can_continue = *additional
+                                || props.iter().any(|(k, _)| !seen.contains(k));
+                            if !can_continue {
+                                return false;
+                            }
                             *phase = ObjPhase::KeyRequired;
                             self.mode = Mode::Frame;
                             true
@@ -724,6 +740,9 @@ impl GrammarState {
                 if !*additional && !props.iter().any(|(k, _)| *k == key) {
                     return false;
                 }
+                if seen.contains(&key) {
+                    return false;
+                }
                 seen.push(key.clone());
                 *cur_key = key;
                 *phase = ObjPhase::Colon;
@@ -814,5 +833,38 @@ mod tests {
         assert!(accepts(&spec, "{\"a\\nb\": \"x\\u0041\"}"));
         assert!(!prefix_ok(&spec, "{\"a\\x\": 1}"));
         assert!(!prefix_ok(&spec, "{\"a\": \"bad\nraw\"}"));
+    }
+
+    #[test]
+    fn duplicate_keys_rejected_and_no_dead_end_comma() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"kind": {"type": "string", "enum": ["cat"]}},
+            "required": ["kind"],
+            "additionalProperties": false
+        });
+        let spec = GrammarSpec::new(schema_from_value(&schema).unwrap());
+        assert!(accepts(&spec, "{\"kind\":\"cat\"}"));
+        assert!(prefix_ok(&spec, "{\"kind\":\"cat\""));
+        // No unseen declared key remains, so a comma would dead-end: rejected.
+        assert!(!prefix_ok(&spec, "{\"kind\":\"cat\","));
+        assert!(!prefix_ok(&spec, "{\"kind\":\"cat\",\"kind\":\"cat\"}"));
+        // Duplicate keys are rejected even with additionalProperties true.
+        let obj = GrammarSpec::json_object();
+        assert!(!prefix_ok(&obj, "{\"a\":1,\"a\":2}"));
+        assert!(accepts(&obj, "{\"a\":1,\"b\":2}"));
+        // With an unseen declared key still available the comma is accepted.
+        let two = GrammarSpec::new(
+            schema_from_value(&json!({
+                "type": "object",
+                "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+                "required": ["a", "b"],
+                "additionalProperties": false
+            }))
+            .unwrap(),
+        );
+        assert!(prefix_ok(&two, "{\"a\":1,\"b\":2}"));
+        assert!(accepts(&two, "{\"a\":1,\"b\":2}"));
+        assert!(!prefix_ok(&two, "{\"a\":1,\"a\":2}"));
     }
 }
