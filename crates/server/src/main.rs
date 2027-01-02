@@ -30,6 +30,9 @@ OPTIONS:
     --prefill-batch <N>      Prefill batch per session, 1..=128 (default: 32)
     --moe-cache-mb <N>       Per-session MoE hot-cache budget in MiB (default: 0)
     --max-body-bytes <N>     Maximum HTTP request body (default: 1048576)
+    --continuous-batching    Step active sessions round-robin in one scheduler
+                             thread (begin/step) instead of one thread per
+                             session; queued jobs are admitted between steps
     -h, --help               Show this help
 
 ENDPOINTS:
@@ -57,6 +60,7 @@ struct Args {
     prefill_batch: usize,
     moe_cache_mb: usize,
     max_body_bytes: usize,
+    continuous_batching: bool,
 }
 
 fn positive(text: &str, what: &str) -> Result<usize, String> {
@@ -82,6 +86,7 @@ fn parse_args(raw: &[String]) -> Result<Option<Args>, String> {
     let mut prefill_batch = 32usize;
     let mut moe_cache_mb = 0usize;
     let mut max_body_bytes = 1024 * 1024usize;
+    let mut continuous_batching = false;
     let mut i = 0usize;
     while i < raw.len() {
         let flag = raw[i].as_str();
@@ -125,6 +130,7 @@ fn parse_args(raw: &[String]) -> Result<Option<Args>, String> {
                     .map_err(|_| "bad --moe-cache-mb (expected non-negative integer)".to_string())?
             }
             "--max-body-bytes" => max_body_bytes = positive(&next()?, "--max-body-bytes")?,
+            "--continuous-batching" => continuous_batching = true,
             other => return Err(format!("unknown option `{other}` (try --help)")),
         }
         i += 1;
@@ -143,6 +149,7 @@ fn parse_args(raw: &[String]) -> Result<Option<Args>, String> {
         prefill_batch,
         moe_cache_mb,
         max_body_bytes,
+        continuous_batching,
     }))
 }
 
@@ -211,9 +218,10 @@ fn run(args: Args) -> Result<(), String> {
     config.max_tokens_limit = args.max_tokens;
     config.max_body_bytes = args.max_body_bytes;
     config.model_bytes = model_bytes;
+    config.continuous_batching = args.continuous_batching;
     eprintln!(
-        "rustllm-server listening on http://{addr} | model_id={model_id} | sessions={} queue={} ctx={ctx_size} max_tokens={} threads/session={} model_bytes={model_bytes} session_memory_total_bytes={session_bytes}",
-        args.max_sessions, args.max_queue, args.max_tokens, args.threads
+        "rustllm-server listening on http://{addr} | model_id={model_id} | sessions={} queue={} ctx={ctx_size} max_tokens={} threads/session={} continuous_batching={} model_bytes={model_bytes} session_memory_total_bytes={session_bytes}",
+        args.max_sessions, args.max_queue, args.max_tokens, args.threads, args.continuous_batching
     );
     let shutdown = Arc::new(AtomicBool::new(false));
     serve_workers(listener, config, workers, shutdown).map_err(|e| format!("server error: {e}"))

@@ -23,7 +23,7 @@ mod worker;
 pub use grammar::{GrammarSpec, GrammarState, Schema as JsonSchema, schema_from_value};
 pub use worker::{
     ChatMessage, ChatOutcome, ChatRequest, FinishReason, RealSessionWorker, SessionWorker,
-    WorkerError,
+    StepResult, WorkerError,
 };
 
 use crate::http::{
@@ -58,6 +58,9 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     pub model_bytes: u64,
     pub created: u64,
+    /// Use the single-threaded round-robin step scheduler (`begin`/`step`)
+    /// instead of one blocking thread per worker (`run_chat`). Default false.
+    pub continuous_batching: bool,
 }
 
 impl ServerConfig {
@@ -70,6 +73,7 @@ impl ServerConfig {
             max_tokens_limit: DEFAULT_MAX_TOKENS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             model_bytes: 0,
+            continuous_batching: false,
             created: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -241,6 +245,41 @@ impl ServerState {
         }
     }
 
+    /// Scheduler admission: pop up to `free_slots` queued jobs and publish the
+    /// remaining free slots as idle so `enqueue` capacity stays
+    /// `max_queue + free_slots` (identical to the thread-per-worker pool).
+    fn scheduler_admit(&self, free_slots: usize) -> Vec<Job> {
+        let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        let mut admitted = Vec::new();
+        while admitted.len() < free_slots {
+            match queue.jobs.pop_front() {
+                Some(job) => admitted.push(job),
+                None => break,
+            }
+        }
+        queue.idle_workers = free_slots.saturating_sub(admitted.len());
+        admitted
+    }
+
+    /// Block the scheduler while no job is active. Returns false when it
+    /// should exit (shutdown requested and the queue is drained).
+    fn scheduler_wait(&self, idle_workers: usize) -> bool {
+        let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if !queue.jobs.is_empty() {
+                return true;
+            }
+            if queue.shutdown {
+                return false;
+            }
+            queue.idle_workers = idle_workers;
+            queue = self
+                .queue_cv
+                .wait(queue)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
     fn shutdown_workers(&self) {
         let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
         queue.shutdown = true;
@@ -250,6 +289,42 @@ impl ServerState {
     fn queue_status(&self) -> (usize, usize) {
         let queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
         (queue.jobs.len(), queue.idle_workers)
+    }
+}
+
+/// Shared job completion bookkeeping: active counter, in-flight cleanup,
+/// token/completion counters, and the final worker event.
+fn complete_job(state: &ServerState, job: Job, result: Result<ChatOutcome, WorkerError>) {
+    state
+        .counters
+        .active_requests
+        .fetch_sub(1, Ordering::Relaxed);
+    state
+        .in_flight
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&job.request.request_id);
+    match result {
+        Ok(outcome) => {
+            state
+                .counters
+                .prompt_tokens
+                .fetch_add(outcome.prompt_tokens as u64, Ordering::Relaxed);
+            state
+                .counters
+                .completion_tokens
+                .fetch_add(outcome.completion_tokens as u64, Ordering::Relaxed);
+            if outcome.finish_reason == FinishReason::Cancelled {
+                state.counters.cancelled.fetch_add(1, Ordering::Relaxed);
+            } else {
+                state.counters.completed.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = job.tx.send(WorkerEvent::Done(outcome));
+        }
+        Err(err) => {
+            state.counters.errors.fetch_add(1, Ordering::Relaxed);
+            let _ = job.tx.send(WorkerEvent::Error(err));
+        }
     }
 }
 
@@ -264,35 +339,76 @@ fn worker_loop(mut worker: Box<dyn SessionWorker + '_>, state: Arc<ServerState>)
             job.tx.send(WorkerEvent::Delta(delta)).is_ok()
         });
         worker.reset();
-        state
-            .counters
-            .active_requests
-            .fetch_sub(1, Ordering::Relaxed);
-        state
-            .in_flight
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&job.request.request_id);
-        match result {
-            Ok(outcome) => {
-                state
-                    .counters
-                    .prompt_tokens
-                    .fetch_add(outcome.prompt_tokens as u64, Ordering::Relaxed);
-                state
-                    .counters
-                    .completion_tokens
-                    .fetch_add(outcome.completion_tokens as u64, Ordering::Relaxed);
-                if outcome.finish_reason == FinishReason::Cancelled {
-                    state.counters.cancelled.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    state.counters.completed.fetch_add(1, Ordering::Relaxed);
-                }
-                let _ = job.tx.send(WorkerEvent::Done(outcome));
+        complete_job(&state, job, result);
+    }
+}
+
+/// Single-threaded continuous-batching scheduler: owns every worker, admits
+/// queued jobs into free slots between steps, and steps each active job once
+/// per round-robin pass (one token per pass). Workers are reset before and
+/// after every job and share the pool's counters/cancel/in-flight bookkeeping.
+fn scheduler_loop<'a>(
+    mut workers: Vec<Box<dyn SessionWorker + 'a>>,
+    state: Arc<ServerState>,
+) {
+    let n = workers.len();
+    let mut active: Vec<Option<Job>> = (0..n).map(|_| None).collect();
+    loop {
+        let free = active.iter().filter(|slot| slot.is_none()).count();
+        let admitted = state.scheduler_admit(free);
+        let mut admitted = admitted.into_iter();
+        for i in 0..n {
+            if active[i].is_some() {
+                continue;
             }
-            Err(err) => {
-                state.counters.errors.fetch_add(1, Ordering::Relaxed);
-                let _ = job.tx.send(WorkerEvent::Error(err));
+            let Some(job) = admitted.next() else { break };
+            state
+                .counters
+                .active_requests
+                .fetch_add(1, Ordering::Relaxed);
+            workers[i].reset();
+            match workers[i].begin(&job.request, &job.cancel) {
+                Ok(None) => active[i] = Some(job),
+                Ok(Some(outcome)) => {
+                    workers[i].reset();
+                    complete_job(&state, job, Ok(outcome));
+                }
+                Err(WorkerError::Unsupported(_)) => {
+                    // Legacy worker without begin/step: run it synchronously.
+                    let result = workers[i].run_chat(&job.request, &job.cancel, &mut |delta| {
+                        job.tx.send(WorkerEvent::Delta(delta)).is_ok()
+                    });
+                    workers[i].reset();
+                    complete_job(&state, job, result);
+                }
+                Err(err) => {
+                    workers[i].reset();
+                    complete_job(&state, job, Err(err));
+                }
+            }
+        }
+        if active.iter().all(|slot| slot.is_none()) {
+            if !state.scheduler_wait(n) {
+                break;
+            }
+            continue;
+        }
+        // Round-robin pass: one token step per active job.
+        for i in 0..n {
+            let Some(job) = active[i].take() else { continue };
+            let result = workers[i].step(&job.cancel, &mut |delta| {
+                job.tx.send(WorkerEvent::Delta(delta)).is_ok()
+            });
+            match result {
+                Ok(StepResult::Pending) => active[i] = Some(job),
+                Ok(StepResult::Finished(outcome)) => {
+                    workers[i].reset();
+                    complete_job(&state, job, Ok(outcome));
+                }
+                Err(err) => {
+                    workers[i].reset();
+                    complete_job(&state, job, Err(err));
+                }
             }
         }
     }
@@ -307,6 +423,7 @@ fn map_worker_error(err: &WorkerError) -> HttpError {
             HttpError::new(400, "invalid_request", message.clone())
         }
         WorkerError::Runtime(message) => HttpError::new(500, "inference_error", message.clone()),
+        WorkerError::Unsupported(message) => HttpError::new(501, "unsupported", message.clone()),
     }
 }
 
@@ -978,6 +1095,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
             let body = json!({
                 "status": "ok",
                 "model": state.config.model_id,
+                "continuous_batching": state.config.continuous_batching,
                 "limits": {
                     "max_sessions": state.config.max_sessions,
                     "max_queue": state.config.max_queue,
@@ -1070,9 +1188,14 @@ pub fn serve_workers<'a>(
     listener.set_nonblocking(true)?;
     let mut accept_error = None;
     thread::scope(|scope| {
-        for worker in workers {
+        if state.config.continuous_batching {
             let state = Arc::clone(&state);
-            scope.spawn(move || worker_loop(worker, state));
+            scope.spawn(move || scheduler_loop(workers, state));
+        } else {
+            for worker in workers {
+                let state = Arc::clone(&state);
+                scope.spawn(move || worker_loop(worker, state));
+            }
         }
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {

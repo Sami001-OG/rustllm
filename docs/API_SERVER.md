@@ -40,6 +40,7 @@ Options:
 | `--prefill-batch <N>` | prefill batch per session, 1..=128 (default 32) |
 | `--moe-cache-mb <N>` | per-session MoE hot-cache budget in MiB (default 0) |
 | `--max-body-bytes <N>` | HTTP request body cap (default 1 MiB; max 16 MiB) |
+| `--continuous-batching` | enable the single-threaded round-robin step scheduler (`begin`/`step`) instead of one blocking thread per session; off by default |
 
 ## HTTP API
 
@@ -47,7 +48,7 @@ Options:
 |---|---|
 | `GET /health` | `200 {"status":"ok","model":"<id>"}` |
 | `GET /v1/models` | OpenAI-style list with `id`, `object`, `created`, `owned_by`, `context_length`, `max_output_tokens`, `max_sessions`, `max_queue` |
-| `GET /v1/status` | configured limits, `sessions {total,idle,active,queued}`, configured memory summary, and request/token/cancel counters |
+| `GET /v1/status` | `continuous_batching` (bool), configured limits, `sessions {total,idle,active,queued}`, configured memory summary, and request/token/cancel counters |
 | `POST /v1/chat/completions` | OpenAI-style chat completion; `stream:false` returns `chat.completion` JSON, `stream:true` returns SSE `chat.completion.chunk` events ending in `data: [DONE]` |
 | `POST /v1/requests/{request_id}/cancel` | marks an in-flight (active or queued) request cancelled; `200 {"id":..., "cancelled":true}` or `404 request_not_found` |
 
@@ -110,6 +111,15 @@ If a worker rejects a streaming request before the first event (for example `Con
 
 Errors use `{"error":{"message":..., "type":..., "code":...}}` with statuses `400` (validation/JSON/context), `404` (model/route/request), `405` (method), `409` (duplicate id), `413` (body cap), `429` (`server_busy`), `500` (`inference_error`), `501` (chunked request bodies).
 
+### Continuous batching (`continuous_batching` / `--continuous-batching`)
+
+`ServerConfig.continuous_batching` (default `false`, CLI `--continuous-batching`, reported in `/v1/status`) switches the pool from one blocking thread per worker (`run_chat`) to a single-threaded scheduler that owns all workers:
+
+- `SessionWorker` gained default `begin(request, cancel)` and `step(cancel, emit)` methods that return `WorkerError::Unsupported` (mapped to `501 unsupported`). `RealSessionWorker` implements them by splitting `run_chat` into `begin` (validation, prompt, prefill, first sample) and `step` (process the current token, then decode+sample the next one); `run_chat` now loops over them, preserving the exact previous stop-string, grammar, cancellation and usage behavior. A legacy worker without `begin`/`step` falls back to a synchronous `run_chat` call inside the scheduler.
+- The scheduler admits queued jobs into free slots between steps, then runs one round-robin pass stepping each active job exactly once (one token per job per pass). Worker `reset()` is called before `begin` and after the final step/error, and the existing `active_requests`/`prompt_tokens`/`completion_tokens`/`completed`/`cancelled`/`errors` counters plus `in_flight` removal and cancel flags are shared with the thread-per-worker path (`complete_job`).
+- Queue capacity is unchanged: `max_queue + free_slots`, i.e. at most `max_sessions + max_queue` accepted in-flight/queued jobs; `sessions.idle` reports free slots, `sessions.active` running jobs, `sessions.queued` waiting jobs. Cancellation of an active job is observed by the next `step`; a queued cancelled job finishes immediately when admitted (`finish_reason:"cancelled"`, zero completion tokens).
+- Streaming/SSE, non-streaming responses, errors, and shutdown draining behave as in the thread-per-worker mode. Performance is not claimed: the scheduler serializes engine work on one thread (one token per job per pass) and is intended for fair interleaving, not throughput.
+
 ## Sessions, limits, cancellation, and reset
 
 - **Bounded pool**: exactly `max_sessions` workers are constructed at startup over one shared immutable model mapping and tokenizer. Each worker owns one `Engine` (KV cache + scratch) and reusable logits/sampling/history buffers.
@@ -136,14 +146,22 @@ cargo build --locked --release -p rustllm-server --bin rustllm-server
 cargo tree --locked -p rustllm-cli
 ```
 
-Server test suite: 12 library unit tests (5 grammar automaton incl. duplicate-key/no-dead-end-comma, 2 `response_format` parsing, 2 `process_text_update` stop holding/UTF-8, 2 grammar mask/EOS/dead-end fallback, 1 grammar object prefix) plus 4 mock-server integration tests in `crates/server/tests/server.rs` (no model/network needed):
+Server test suite: 12 library unit tests (6 grammar automaton incl. duplicate-key/no-dead-end-comma, 2 `response_format` parsing, 2 `process_text_update` stop holding/UTF-8, 2 grammar mask/EOS/dead-end fallback) plus 8 mock-server integration tests in `crates/server/tests/server.rs` (no model/network needed):
 
 1. `health_models_status_and_request_validation`: health/models/status fields and configured memory summary; valid non-stream completion; wrong model, empty messages, bad role, max_tokens out of range/zero, malformed JSON, body cap `413`, unknown route `404`, wrong method `405`, bad/mismatched request ids, worker `ContextLength` -> `400 context_length_exceeded`, worker runtime failure -> `500 inference_error`, pre-SSE streaming validation error -> `400` JSON, empty output usage, reset-count invariant (`resets == 2 * requests_total`), and deterministic repeated-request content confirming state reset.
 2. `queue_limits_concurrency_memory_and_queued_cancel`: two gated active workers + one queued request; `/v1/status` shows `active=2, queued=1, idle=0`; fourth request returns `429 server_busy`; duplicate in-flight id returns `409`; cancelling the queued request before release returns zero completion tokens/`finish_reason:"cancelled"`; two active requests finish with combined deltas; max observed concurrent workers is exactly 2; worker resets are exactly `2 * jobs` (6 for 3 accepted jobs); completed/cancelled counters and memory totals match; post-completion cancel returns `404`.
 3. `streaming_cancellation_and_sse_protocol`: normal SSE headers/chunks/final usage/`[DONE]`; explicit cancel of an active streaming request (`request_id` header echo, first delta forwarded, cancel endpoint `200`, final chunk `finish_reason:"cancelled"` with partial completion usage, `[DONE]`); counters/resets (`4` resets for 2 jobs) and idle session state.
 4. `response_format_validation_and_grammar_wiring`: invalid/unsupported `response_format` values return `400 invalid_request`; valid `json_object`, nested and flat `json_schema` forms reach the worker as `ChatRequest.grammar = Some(..)`, while `text`, null, and absent leave it unconstrained.
+5. `continuous_batching_falls_back_to_run_chat_for_legacy_workers`: `continuous_batching:true` with a worker that only implements `run_chat` (default `begin`/`step` return `Unsupported`) still serves the request with before/after resets and normal counters.
+6. `continuous_batching_round_robin_interleaves_active_jobs`: two gated-delay stepping workers; a slow job A starts, job B is posted mid-generation and is admitted into the free slot; step log shows B stepping before A's last step (interleaved, one token per job per pass), both contents/usage exact, `resets == 4`, `status.continuous_batching == true`, idle/active/queued return to 0/0/2.
+7. `continuous_batching_admits_queued_job_into_freed_slot_between_steps`: 2 sessions, `max_queue=1`, job A active, B and C posted: one runs in the free slot, the other waits queued and is admitted between steps while A is still generating (its first step precedes A's last); all three contents and `resets == 6` checked.
+8. `continuous_batching_cancel_queued_admission_and_inflight_cleanup`: 1 session, job A active, B queued, `429 server_busy` for a third, `409 duplicate_request_id` for an in-flight id, cancel A mid-generation (partial content, `finish_reason:"cancelled"`), B admitted into the freed slot and completes, counters/rejects/resets exact, in-flight id removed (post-completion cancel `404`).
 
-Real-model end-to-end test (`crates/server/tests/grammar_generation.rs`, skipped with a message when the local 0.5B GGUF is absent): with `response_format` schema `{kind: enum["cat","dog"], required ["kind"], additionalProperties false}` the local Qwen2.5-0.5B-Instruct Q4_K_M model emitted `"{\n  \"kind\": \"cat\"\n}"` (`finish_reason=stop`, 9 completion tokens), which parses as JSON, has the required key, and stays inside the enum; an unconstrained request on the same worker still generates plain text.
+Real-model end-to-end tests (`crates/server/tests/grammar_generation.rs`, skipped with a message when the local 0.5B GGUF is absent):
+
+- `local_model_generates_schema_conforming_json`: with `response_format` schema `{kind: enum["cat","dog"], required ["kind"], additionalProperties false}` the local Qwen2.5-0.5B-Instruct Q4_K_M model emitted `"{\n  \"kind\": \"cat\"\n}"` (`finish_reason=stop`, 9 completion tokens), which parses as JSON, has the required key, and stays inside the enum; an unconstrained request on the same worker still generates plain text.
+- `local_model_stop_strings_and_stepping_match_documented_behavior`: reproduces the documented stop-sequence smoke byte-for-byte (`Say hello in one short sentence.` -> `"Hello! It's a pleasure to meet you!"` stop 10 tokens; `stop:["pleasure"]` -> `"Hello! It's a "` stop 6 tokens) and drives `begin()`/`step()` manually with the same result.
+- `continuous_batching_serves_real_model_requests_concurrently`: full HTTP server with `continuous_batching:true`, two real workers and two concurrent requests (plain + grammar-constrained JSON) both return `200` with the expected outputs.
 
 Live localhost smoke on Termux with the existing local `models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` (397,808,192 B, no download; `--model-id qwen2.5-0.5b --max-sessions 2 --max-queue 1 --ctx-size 512 --max-tokens 16 --threads 1`):
 
@@ -167,4 +185,4 @@ Outcomes: server unit tests 2 passed; integration tests 3 passed in debug and re
 
 - Loopback-only, unauthenticated, plain HTTP; one request per TCP connection; no TLS/CORS/HTTP/2.
 - Streaming cancellation is explicit or detected on failed write; a disconnected non-streaming client is not cancelled mid-generation. Incomplete UTF-8 bytes at cancellation are not emitted. Tool calls/multi-part content/logprobs are not supported. Structured output enforces only the documented JSON-Schema subset, rejects tokens whose single-token text is incomplete UTF-8, and falls back to unconstrained sampling for the rest of a request after an all-masked dead end.
-- Engine uses `RepackMode::Off` and F16 KV; no Qwen4 integration yet (Qwen4 CLI generation remains disabled and hosted I02/I03 remain BLOCKED: infrastructure). No concurrency performance or real-model memory-cap claim beyond the local 0.5B smoke and configured-memory accounting.
+- Engine uses `RepackMode::Off` and F16 KV; no Qwen4 integration yet (Qwen4 CLI generation remains disabled and hosted I02/I03 remain BLOCKED: infrastructure). No concurrency performance or real-model memory-cap claim beyond the local 0.5B smoke and configured-memory accounting. Continuous batching is a fairness mechanism on one scheduler thread and makes no throughput claim.

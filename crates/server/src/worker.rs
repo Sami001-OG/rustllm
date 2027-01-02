@@ -65,6 +65,15 @@ pub struct ChatOutcome {
     pub completion_tokens: usize,
 }
 
+/// Result of one [`SessionWorker::step`] call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepResult {
+    /// The step processed one token and the request continues.
+    Pending,
+    /// The request finished (or was cancelled/failed to stop).
+    Finished(ChatOutcome),
+}
+
 /// Worker-side failures mapped to HTTP errors by the server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkerError {
@@ -74,6 +83,8 @@ pub enum WorkerError {
     InvalidRequest(String),
     /// Model/runtime error.
     Runtime(String),
+    /// The worker does not implement stepped execution (`begin`/`step`).
+    Unsupported(String),
 }
 
 /// One inference session. Implementations must not share mutable engine/KV
@@ -88,6 +99,36 @@ pub trait SessionWorker: Send {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(String) -> bool,
     ) -> Result<ChatOutcome, WorkerError>;
+
+    /// Begin a stepped request: validate the request, prefill the prompt and
+    /// sample the first token. Returns `Ok(None)` when the request is ready
+    /// for [`Self::step`] calls, or `Ok(Some(outcome))` when it already
+    /// finished during begin (for example, cancelled before prefill). The
+    /// default implementation reports [`WorkerError::Unsupported`].
+    fn begin(
+        &mut self,
+        request: &ChatRequest,
+        cancel: &AtomicBool,
+    ) -> Result<Option<ChatOutcome>, WorkerError> {
+        let _ = (request, cancel);
+        Err(WorkerError::Unsupported(
+            "worker does not implement stepped execution (begin/step)".into(),
+        ))
+    }
+
+    /// Advance a stepped request by one token, with the same `emit` contract
+    /// as [`Self::run_chat`]. The default implementation reports
+    /// [`WorkerError::Unsupported`].
+    fn step(
+        &mut self,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(String) -> bool,
+    ) -> Result<StepResult, WorkerError> {
+        let _ = (cancel, emit);
+        Err(WorkerError::Unsupported(
+            "worker does not implement stepped execution (begin/step)".into(),
+        ))
+    }
 
     /// Reset all sequence/KV/conversation state in place. Called before and
     /// after every request by the pool, including cancelled/failed requests.
@@ -245,6 +286,24 @@ pub struct RealSessionWorker<'a> {
     grammar_texts: Vec<Option<String>>,
     /// Reusable list of rejected token indices for one masking pass.
     grammar_rejected: Vec<u32>,
+    /// Stepping state for the request between `begin` and the final `step`.
+    active: Option<ActiveRequest>,
+}
+
+/// Per-request state carried between stepped decode calls.
+struct ActiveRequest {
+    params: SampleParams,
+    rng: Rng,
+    max_tokens: usize,
+    stop: Vec<String>,
+    /// Index of the token currently sampled/being processed (0-based).
+    step_index: usize,
+    /// The token sampled for this step (not processed/emitted yet).
+    token: u32,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    emitted_len: usize,
+    full_text: String,
 }
 
 impl<'a> RealSessionWorker<'a> {
@@ -280,6 +339,7 @@ impl<'a> RealSessionWorker<'a> {
             grammar: None,
             grammar_texts: Vec::new(),
             grammar_rejected: Vec::new(),
+            active: None,
         })
     }
 
@@ -359,6 +419,32 @@ impl<'a> RealSessionWorker<'a> {
             .sum::<usize>()
             + self.grammar_rejected.capacity() * core::mem::size_of::<u32>()
     }
+
+    /// Flush any withheld tail and build the final outcome for a finishing
+    /// step. `flush_tail` is false for cancel/emit-failure/stop-hit paths and
+    /// true for EOS/length endings, matching the original `run_chat` loop.
+    fn finish_request(
+        st: ActiveRequest,
+        finish_reason: FinishReason,
+        flush_tail: bool,
+        emit: &mut dyn FnMut(String) -> bool,
+    ) -> StepResult {
+        let mut finish_reason = finish_reason;
+        if flush_tail
+            && finish_reason != FinishReason::Cancelled
+            && st.emitted_len < st.full_text.len()
+        {
+            let tail = st.full_text[st.emitted_len..].to_string();
+            if !tail.is_empty() && !emit(tail) {
+                finish_reason = FinishReason::Cancelled;
+            }
+        }
+        StepResult::Finished(ChatOutcome {
+            finish_reason,
+            prompt_tokens: st.prompt_tokens,
+            completion_tokens: st.completion_tokens,
+        })
+    }
 }
 
 /// Mask `logits` for one grammar-constrained sampling step.
@@ -418,6 +504,27 @@ impl SessionWorker for RealSessionWorker<'_> {
         cancel: &AtomicBool,
         emit: &mut dyn FnMut(String) -> bool,
     ) -> Result<ChatOutcome, WorkerError> {
+        if let Some(outcome) = self.begin(request, cancel)? {
+            return Ok(outcome);
+        }
+        loop {
+            match self.step(cancel, emit)? {
+                StepResult::Pending => {}
+                StepResult::Finished(outcome) => return Ok(outcome),
+            }
+        }
+    }
+
+    fn begin(
+        &mut self,
+        request: &ChatRequest,
+        cancel: &AtomicBool,
+    ) -> Result<Option<ChatOutcome>, WorkerError> {
+        if self.active.is_some() {
+            return Err(WorkerError::Runtime(
+                "worker already has an active request".into(),
+            ));
+        }
         if request.max_tokens == 0 {
             return Err(WorkerError::InvalidRequest(
                 "max_tokens must be greater than zero".into(),
@@ -442,11 +549,11 @@ impl SessionWorker for RealSessionWorker<'_> {
             )));
         }
         if cancel.load(Ordering::Relaxed) {
-            return Ok(ChatOutcome {
+            return Ok(Some(ChatOutcome {
                 finish_reason: FinishReason::Cancelled,
                 prompt_tokens,
                 completion_tokens: 0,
-            });
+            }));
         }
         let params = SampleParams {
             temperature: request.temperature,
@@ -474,84 +581,82 @@ impl SessionWorker for RealSessionWorker<'_> {
             .map_err(|e| WorkerError::Runtime(format!("prefill: {e}")))?;
         let mut rng = Rng::new(request.seed);
         self.apply_grammar_mask();
-        let mut token = sample_token_with_history(
+        let token = sample_token_with_history(
             &self.logits,
             &self.history,
             &params,
             &mut self.sampling,
             &mut rng,
         );
-        let eos = self.tokenizer.eos_token_ids();
-        let mut completion_tokens = 0usize;
-        let mut emitted_len = 0usize;
-        let mut full_text = String::new();
-        let mut finish_reason = FinishReason::Length;
-        let mut flush_tail = true;
-        for step in 0..request.max_tokens {
-            if cancel.load(Ordering::Relaxed) {
-                finish_reason = FinishReason::Cancelled;
-                flush_tail = false;
-                break;
-            }
-            if eos.contains(&token) {
-                finish_reason = FinishReason::Stop;
-                break;
-            }
-            completion_tokens += 1;
-            if !self.tokenizer.is_special(token) {
-                self.generated_ids.push(token);
-                self.feed_grammar_token(token);
-                let (full, _) = self.tokenizer.decode_valid_prefix(&self.generated_ids);
-                full_text = full;
-                let (delta, hit) = process_text_update(&full_text, &mut emitted_len, &request.stop);
-                if !delta.is_empty() && !emit(delta) {
-                    finish_reason = FinishReason::Cancelled;
-                    flush_tail = false;
-                    break;
-                }
-                if hit {
-                    finish_reason = FinishReason::Stop;
-                    flush_tail = false;
-                    break;
-                }
-            }
-            if step + 1 >= request.max_tokens {
-                finish_reason = FinishReason::Length;
-                break;
-            }
-            if cancel.load(Ordering::Relaxed) {
-                finish_reason = FinishReason::Cancelled;
-                flush_tail = false;
-                break;
-            }
-            if self.engine.pos() >= self.engine.max_seq() {
-                finish_reason = FinishReason::Length;
-                break;
-            }
-            self.history.push(token);
-            self.engine
-                .decode(token, &mut self.logits)
-                .map_err(|e| WorkerError::Runtime(format!("decode: {e}")))?;
-            self.apply_grammar_mask();
-            token = sample_token_with_history(
-                &self.logits,
-                &self.history,
-                &params,
-                &mut self.sampling,
-                &mut rng,
-            );
-        }
-        if flush_tail && finish_reason != FinishReason::Cancelled && emitted_len < full_text.len() {
-            let tail = full_text[emitted_len..].to_string();
-            if !tail.is_empty() && !emit(tail) {
-                finish_reason = FinishReason::Cancelled;
-            }
-        }
-        Ok(ChatOutcome {
-            finish_reason,
+        self.active = Some(ActiveRequest {
+            params,
+            rng,
+            max_tokens: request.max_tokens,
+            stop: request.stop.clone(),
+            step_index: 0,
+            token,
             prompt_tokens,
-            completion_tokens,
-        })
+            completion_tokens: 0,
+            emitted_len: 0,
+            full_text: String::new(),
+        });
+        Ok(None)
+    }
+
+    fn step(
+        &mut self,
+        cancel: &AtomicBool,
+        emit: &mut dyn FnMut(String) -> bool,
+    ) -> Result<StepResult, WorkerError> {
+        let Some(mut st) = self.active.take() else {
+            return Err(WorkerError::Runtime(
+                "step called without an active begin()".into(),
+            ));
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(Self::finish_request(st, FinishReason::Cancelled, false, emit));
+        }
+        if self.tokenizer.is_eos(st.token) {
+            return Ok(Self::finish_request(st, FinishReason::Stop, true, emit));
+        }
+        st.completion_tokens += 1;
+        if !self.tokenizer.is_special(st.token) {
+            self.generated_ids.push(st.token);
+            self.feed_grammar_token(st.token);
+            let (full, _) = self.tokenizer.decode_valid_prefix(&self.generated_ids);
+            st.full_text = full;
+            let (delta, hit) = process_text_update(&st.full_text, &mut st.emitted_len, &st.stop);
+            if !delta.is_empty() && !emit(delta) {
+                return Ok(Self::finish_request(st, FinishReason::Cancelled, false, emit));
+            }
+            if hit {
+                return Ok(Self::finish_request(st, FinishReason::Stop, false, emit));
+            }
+        }
+        if st.step_index + 1 >= st.max_tokens {
+            return Ok(Self::finish_request(st, FinishReason::Length, true, emit));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(Self::finish_request(st, FinishReason::Cancelled, false, emit));
+        }
+        if self.engine.pos() >= self.engine.max_seq() {
+            return Ok(Self::finish_request(st, FinishReason::Length, true, emit));
+        }
+        self.history.push(st.token);
+        self.engine
+            .decode(st.token, &mut self.logits)
+            .map_err(|e| WorkerError::Runtime(format!("decode: {e}")))?;
+        self.apply_grammar_mask();
+        st.token = sample_token_with_history(
+            &self.logits,
+            &self.history,
+            &st.params,
+            &mut self.sampling,
+            &mut st.rng,
+        );
+        st.step_index += 1;
+        self.active = Some(st);
+        Ok(StepResult::Pending)
     }
 
     fn reset(&mut self) {
@@ -559,6 +664,7 @@ impl SessionWorker for RealSessionWorker<'_> {
         self.history.clear();
         self.generated_ids.clear();
         self.grammar = None;
+        self.active = None;
     }
 
     fn memory_bytes(&self) -> usize {

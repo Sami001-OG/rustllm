@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Server JSON grammar wiring (`response_format` parsing + logit masking + dead-end fallback + 0.5B e2e test) is DONE locally and pushed. Next local items: (1) server continuous batching (`begin`/`step` scheduler), (2) DeepSeek Engram derivation (token map + PCG64 multipliers) in Rust. Real Qwen4/DeepSeek checkpoint execution, M04/M05 real measurements, CUDA/Vulkan/Metal validation and native x86 reruns remain BLOCKED: infrastructure/hardware (~10 GiB free disk, 5.5 GiB RAM measured 2027-01-02).
+NEXT: Server structured output (`response_format` + grammar masking) and server continuous batching (`begin`/`step` round-robin scheduler) are DONE locally and pushed. Next local item: DeepSeek Engram derivation in Rust (PCG64 hash multipliers verified against NumPy vectors; compressed-token map implemented as far as feasible without the `tokenizers` crate, remaining gap documented). Real Qwen4/DeepSeek checkpoint execution, M04/M05 real measurements, CUDA/Vulkan/Metal validation and native x86 reruns remain BLOCKED: infrastructure/hardware (~10 GiB free disk, 5.5 GiB RAM measured 2027-01-02).
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -741,4 +741,23 @@ Expected vs observed; first discrepancy if any:
 Remaining risk or blocker:
 - JSON-Schema subset only (`$ref`/allOf/anyOf/oneOf/not rejected; format/minLength etc. parsed but not enforced). Per-token candidate text is a lossy single-token UTF-8 decode, so multi-byte characters split across byte tokens are rejected. All-masked dead-end falls back to unconstrained logits for one token and disables grammar for the rest of the request (unit tested, documented). Special tokens masked except EOS when complete; whitespace-only tokens allowed once complete. Grammar cache (vocab-sized `Vec<Option<String>>`) is built lazily per worker and accounted in `memory_bytes`. Tool/function calling remains unimplemented.
 NEXT: server continuous batching (`SessionWorker::begin`/`step`, single-threaded round-robin scheduler, `continuous_batching` config flag + `--continuous-batching` + /v1/status field).
+```
+
+```text
+Task / status / date: Server continuous batching (`SessionWorker::begin`/`step` + single-threaded round-robin scheduler) / DONE / 2027-01-02
+Base commit and branch: bd75ec7 (grammar wiring) / qwen4-q01-checkpoint
+Files changed: crates/server/src/{worker.rs,lib.rs,main.rs}, crates/server/tests/{server.rs,grammar_generation.rs}, docs/API_SERVER.md, docs/PROGRESS.md, GAPS.md
+Reference revision, fixture, or benchmark run:
+- Local models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf (397,808,192 B) for the real-model HTTP e2e; mock stepping workers (40 ms/30 ms step delays) for deterministic scheduler tests.
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-server --release -> 12 lib + 8 integration mock + 3 real-model e2e passed (e2e binary 45.73 s incl. three model loads, grammar output `"{\n  \"kind\": \"cat\"\n}"`, stop smoke `"Hello! It's a pleasure to meet you!"` stop 10 and `"Hello! It's a "` stop 6, concurrent plain+JSON HTTP requests both 200).
+- Step log assertions proved round-robin interleaving (B steps before A's last step), mid-generation admission of a queued job into a freed slot while A was still active, queued/active cancellation, 429/409 behavior, exact reset counts (2 per job), counters, and in-flight cleanup; legacy run_chat fallback exercised with continuous_batching:true.
+- cargo clippy --locked -p rustllm-server --all-targets --release -- -D warnings -> clean.
+- cargo build --locked --release -p rustllm-cli --bin rustllm -> native x86_64 956,536 B unchanged; AArch64 musl cross build (rust-lld self-contained) 849,016 B (limit 920,000 B); `cargo tree --locked -p rustllm-cli | grep -c serde_json` -> 0. Server changes do not touch the CLI dependency graph.
+- Skips/not run: no throughput/concurrency performance measurement (scheduler is single-threaded by design; no speed claim); no AArch64 Android/bionic size remeasure (sandbox x86_64, no NDK); no Qwen4 real model.
+Expected vs observed; first discrepancy if any:
+- begin/step split reproduced the previously documented 0.5B stop-sequence outputs byte-for-byte (baseline 10 tokens, stop `"pleasure"` -> 6 tokens) and manual begin/step stepping matched run_chat exactly. Scheduler tests passed on first run; no behavior discrepancy found. Queue capacity semantics kept `max_queue + free_slots` so total accepted jobs stay <= max_sessions + max_queue.
+Remaining risk or blocker:
+- Scheduler serializes all engine steps on one thread; per-job fairness is one token per pass but throughput on multi-core hosts is expected to be below the thread-per-worker pool (not measured). Legacy workers fall back to blocking run_chat inside the scheduler, so mixed pools lose interleaving for those jobs. Preemption granularity is one token (a slow prefill in `begin` is not interleaved). Real-model e2e depends on the local 0.5B GGUF and skips cleanly when absent.
+NEXT: DeepSeek Engram derivation in Rust (PCG64 `default_rng(10007*layer)` hash multipliers verified byte-for-byte against NumPy vectors; compressed-token map as feasible without `tokenizers`, documenting the gap).
 ```
