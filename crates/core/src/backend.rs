@@ -169,6 +169,41 @@ pub trait Backend: Sync {
         n_tokens: usize,
     ) -> Result<(), CoreError>;
 
+    /// Device-resident forward for the leading GPU-pinned dense layers.
+    ///
+    /// The caller has already dequantized the chunk's token embeddings into
+    /// `hidden` (`n_tokens * n_embd`) and computed RoPE tables (`n_tokens *
+    /// rope_half`). Implementations keep every activation, KV mirror update,
+    /// norm, RoPE, attention and projection on the device for layers
+    /// `0..gpu_layers`, downloading only the boundary hidden state (partial
+    /// hybrid) or the final logits (all layers + LM head resident).
+    ///
+    /// Returns the number of leading layers executed (`0` when the backend
+    /// cannot take the resident path for this model/chunk, in which case the
+    /// engine runs its per-op path). `want_logits && all_logits == false` asks
+    /// for only the last token's logits; `all_logits` asks for every token.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_forward_resident(
+        &self,
+        cfg: &ModelConfig,
+        weights: &ModelWeights<'_>,
+        kv_dtype: KvCacheDtype,
+        start_pos: usize,
+        n_tokens: usize,
+        hidden: &mut [f32],
+        rope_cos: &[f32],
+        rope_sin: &[f32],
+        want_logits: bool,
+        all_logits: bool,
+        logits_out: &mut [f32],
+    ) -> Result<usize, CoreError> {
+        let _ = (
+            cfg, weights, kv_dtype, start_pos, n_tokens, hidden, rope_cos, rope_sin,
+            want_logits, all_logits, logits_out,
+        );
+        Ok(0)
+    }
+
     /// Model setup hook called once by `Engine::new_with_backend` before any
     /// prefill/decode. GPU backends use it to allocate pinned staging buffers,
     /// KV mirror storage and preload pinned-layer weights; CPU backends keep

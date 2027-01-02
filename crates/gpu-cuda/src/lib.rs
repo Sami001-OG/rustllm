@@ -17,21 +17,28 @@
 pub mod kernels {
     pub const CUDA_SOURCE: &str = include_str!("../cuda/kernels.cu");
     pub const PTX: &str = include_str!("../cuda/kernels.ptx");
-    pub const REQUIRED_ENTRIES: [&str; 15] = [
+    pub const REQUIRED_ENTRIES: [&str; 22] = [
+        "quantize_q8_0",
+        "quantize_q8_k",
         "matmul_f32",
+        "matmul_f16",
         "matmul_q4_k",
         "matmul_q6_k",
+        "matmul_q5_0",
         "matmul_q8_0",
         "matmul_tq1_0",
         "matmul_tq2_0",
         "matmul_q8_0_dp4a",
         "rmsnorm_kernel",
+        "rmsnorm_rows_kernel",
+        "bias_add_kernel",
         "rope_kernel",
         "swiglu_kernel",
         "softmax_kernel",
         "add_residual_kernel",
         "axpy_kernel",
         "dot_kernel",
+        "copy_kv_kernel",
         "flash_attn_kernel",
     ];
 }
@@ -71,7 +78,7 @@ pub fn compile_ptx_source() -> Result<Option<String>, String> {
         let status = std::process::Command::new(&clang)
             .args([
                 "-x", "cuda", "--cuda-device-only", "--cuda-gpu-arch=sm_70",
-                "-nocudainc", "-nocudalib", "-O3", "-S", "-o",
+                "-nocudainc", "-nocudalib", "-O3", "-ffp-contract=off", "-S", "-o",
             ])
             .arg(&out)
             .arg(&tmp)

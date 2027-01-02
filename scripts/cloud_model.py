@@ -10,6 +10,12 @@ import urllib.request
 
 # Hugging Face revision-pinned URL, byte count, Git LFS SHA-256.
 MODELS = {
+    "0.5B": (
+        "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/"
+        "41ba88dbac95fed2528c92514c131d73eb5a174b/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+        397808192,
+        "6eb923e7d26e9cea28811e1a8e852009b21242fb157b26149d3b188f3a8c8653",
+    ),
     "1.5B": (
         "https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF/resolve/"
         "9eadc66189c7641e1ddd226b8267a9119b2ce2d4/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",

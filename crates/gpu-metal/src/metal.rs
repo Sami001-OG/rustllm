@@ -11,7 +11,7 @@ use objc2_metal::{
     MTLDevice, MTLFunction, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 use rustllm_core::budget::GpuMemoryInfo;
-use rustllm_core::{CoreError, GpuBackend, GpuDevice, ModelConfig};
+use rustllm_core::{CoreError, GpuBackend, GpuDevice, GpuResident, ModelConfig};
 use rustllm_kernels::quant::{f16_to_f32, f32_to_f16, TensorType};
 use rustllm_kernels::{KernelBackend, RopeLayout};
 use std::collections::HashMap;
@@ -27,21 +27,33 @@ fn err(msg: impl Into<String>) -> CoreError {
     CoreError::Kernel(format!("metal: {}", msg.into()))
 }
 
-const ENTRY_NAMES: [(&str, &str); 14] = [
+const ENTRY_NAMES: [(&str, &str); 26] = [
     ("matmul_f32", "matmul_f32_"),
+    ("matmul_f16", "matmul_f16_"),
     ("matmul_q4_k", "matmul_q4_k"),
     ("matmul_q6_k", "matmul_q6_k"),
     ("matmul_q8_0", "matmul_q8_0_"),
     ("matmul_tq1_0", "matmul_tq1_0_"),
     ("matmul_tq2_0", "matmul_tq2_0_"),
     ("rmsnorm", "rmsnorm"),
+    ("rmsnorm_rows", "rmsnorm_rows"),
     ("rope", "rope"),
     ("swiglu", "swiglu"),
     ("softmax", "softmax"),
     ("add_residual", "add_residual"),
     ("axpy", "axpy"),
     ("dot", "dot"),
+    ("bias_add", "bias_add"),
     ("flash_attn", "flash_attn"),
+    ("matmul_q4_k_q8", "matmul_q4_k_q8_"),
+    ("matmul_q6_k_q8", "matmul_q6_k_q8_"),
+    ("matmul_q5_0_q8", "matmul_q5_0_q8_"),
+    ("matmul_q8_0_q8", "matmul_q8_0_q8_"),
+    ("matmul_tq1_0_q8", "matmul_tq1_0_q8_"),
+    ("matmul_tq2_0_q8", "matmul_tq2_0_q8_"),
+    ("quantize_q8_0", "quantize_q8_0_"),
+    ("quantize_q8_k", "quantize_q8_k"),
+    ("copy_kv", "copy_kv"),
 ];
 
 struct MetalCore {
@@ -158,6 +170,8 @@ struct MetalState {
     aux1: MetalBuf,
     aux2: MetalBuf,
     params: MetalBuf,
+    q8_0: MetalBuf,
+    q8_k: MetalBuf,
     k_buf: MetalBuf,
     v_buf: MetalBuf,
     kv_layers: usize,
@@ -187,6 +201,8 @@ impl MetalState {
         let aux1 = MetalBuf::new_shared(&core.device, 64)?;
         let aux2 = MetalBuf::new_shared(&core.device, 64)?;
         let params = MetalBuf::new_shared(&core.device, 256)?;
+        let q8_0 = MetalBuf::new_shared(&core.device, 64)?;
+        let q8_k = MetalBuf::new_shared(&core.device, 64)?;
         let k_buf = MetalBuf::new_shared(&core.device, 16)?;
         let v_buf = MetalBuf::new_shared(&core.device, 16)?;
         Ok(Self {
@@ -198,6 +214,8 @@ impl MetalState {
             aux1,
             aux2,
             params,
+            q8_0,
+            q8_k,
             k_buf,
             v_buf,
             kv_layers: 0,
@@ -232,7 +250,7 @@ impl MetalState {
         // entry-point parameters (without attributes), which Metal requires
         // the host to allocate via setThreadgroupMemoryLength:atIndex:.
         let tg_sizes: &[usize] = match entry {
-            "rmsnorm" | "softmax" => &[256, 16],
+            "rmsnorm" | "rmsnorm_rows" | "softmax" => &[256, 16],
             "dot" => &[256],
             "flash_attn" => &[1024, 256, 16],
             _ => &[],
@@ -281,11 +299,12 @@ impl MetalDevice {
         let unified_memory = device.hasUnifiedMemory();
         let mut pipelines = HashMap::new();
         let mut libraries = Vec::new();
-        let sources: [(&str, &[&str]); 3] = [
+        let sources: [(&str, &[&str]); 6] = [
             (
                 shaders::MATMUL,
                 &[
                     "matmul_f32_",
+                    "matmul_f16_",
                     "matmul_q4_k",
                     "matmul_q6_k",
                     "matmul_q8_0_",
@@ -297,15 +316,30 @@ impl MetalDevice {
                 shaders::OPS,
                 &[
                     "rmsnorm",
+                    "rmsnorm_rows",
                     "rope",
                     "swiglu",
                     "softmax",
                     "add_residual",
                     "axpy",
                     "dot",
+                    "bias_add",
                 ],
             ),
             (shaders::ATTENTION, &["flash_attn"]),
+            (
+                shaders::QUANT,
+                &[
+                    "matmul_q4_k_q8_",
+                    "matmul_q6_k_q8_",
+                    "matmul_q5_0_q8_",
+                    "matmul_q8_0_q8_",
+                    "matmul_tq1_0_q8_",
+                    "matmul_tq2_0_q8_",
+                ],
+            ),
+            (shaders::QUANTIZE, &["quantize_q8_0_", "quantize_q8_k"]),
+            (shaders::KV, &["copy_kv"]),
         ];
         for (src, _) in sources.iter() {
             let ns_src = NSString::from_str(src);
@@ -356,15 +390,100 @@ impl MetalDevice {
         self.state.lock().map_err(|_| err("device mutex poisoned"))
     }
 
-    fn entry_for(ty: TensorType) -> Option<&'static str> {
+    fn gemm_path(ty: TensorType) -> Option<(Option<&'static str>, &'static str, bool)> {
         match ty {
-            TensorType::F32 => Some("matmul_f32"),
-            TensorType::Q4_K => Some("matmul_q4_k"),
-            TensorType::Q6_K => Some("matmul_q6_k"),
-            TensorType::Q8_0 => Some("matmul_q8_0"),
-            TensorType::TQ1_0 => Some("matmul_tq1_0"),
-            TensorType::TQ2_0 => Some("matmul_tq2_0"),
+            TensorType::F32 => Some((None, "matmul_f32", false)),
+            TensorType::F16 => Some((None, "matmul_f16", false)),
+            TensorType::Q4_K => Some((Some("quantize_q8_k"), "matmul_q4_k_q8", true)),
+            TensorType::Q6_K => Some((Some("quantize_q8_k"), "matmul_q6_k_q8", true)),
+            TensorType::Q5_0 => Some((Some("quantize_q8_0"), "matmul_q5_0_q8", true)),
+            TensorType::Q8_0 => Some((Some("quantize_q8_0"), "matmul_q8_0_q8", true)),
+            TensorType::TQ1_0 => Some((Some("quantize_q8_0"), "matmul_tq1_0_q8", true)),
+            TensorType::TQ2_0 => Some((Some("quantize_q8_0"), "matmul_tq2_0_q8", true)),
             _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_gemm_handles(
+        &self,
+        st: &mut MetalState,
+        ty: TensorType,
+        weight: &MetalBuf,
+        xs: &MetalBuf,
+        batch: usize,
+        ncols: usize,
+        nrows: usize,
+        out: &MetalBuf,
+    ) -> Result<(), CoreError> {
+        let (quant_entry, matmul_entry, is_k) = Self::gemm_path(ty)
+            .ok_or_else(|| err(format!("unsupported Metal GEMM type {}", ty.name())))?;
+        if let Some(qentry) = quant_entry {
+            let block = if is_k { 256usize } else { 32usize };
+            let bytes = if is_k {
+                batch * (ncols / 256) * 292
+            } else {
+                batch * (ncols / 32) * 34
+            };
+            let qbuf = if is_k {
+                ensure(&mut st.q8_k, &self.core, bytes.max(16))?.clone()
+            } else {
+                ensure(&mut st.q8_0, &self.core, bytes.max(16))?.clone()
+            };
+            let qparams = [u32_of(batch, "batch")?, u32_of(ncols, "ncols")?];
+            let qgroups = u32_of(
+                (batch * (ncols / block)).div_ceil(64),
+                "quantize groups",
+            )?;
+            let h_params = st.params.clone();
+            let bufs = [
+                Some(xs),
+                Some(&qbuf),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&h_params),
+            ];
+            st.dispatch(&self.core, qentry, bufs, &qparams, qgroups)?;
+            let params = [
+                u32_of(batch, "batch")?,
+                u32_of(nrows, "nrows")?,
+                u32_of(ncols, "ncols")?,
+            ];
+            let groups = u32_of((batch * nrows).div_ceil(64), "gemm groups")?;
+            let h_params = st.params.clone();
+            let bufs = [
+                Some(weight),
+                Some(&qbuf),
+                Some(out),
+                None,
+                None,
+                None,
+                None,
+                Some(&h_params),
+            ];
+            st.dispatch(&self.core, matmul_entry, bufs, &params, groups)
+        } else {
+            let params = [
+                u32_of(batch, "batch")?,
+                u32_of(nrows, "nrows")?,
+                u32_of(ncols, "ncols")?,
+            ];
+            let groups = u32_of((batch * nrows).div_ceil(64), "gemm groups")?;
+            let h_params = st.params.clone();
+            let bufs = [
+                Some(weight),
+                Some(xs),
+                Some(out),
+                None,
+                None,
+                None,
+                None,
+                Some(&h_params),
+            ];
+            st.dispatch(&self.core, matmul_entry, bufs, &params, groups)
         }
     }
 }
@@ -427,6 +546,16 @@ impl GpuDevice for MetalDevice {
         ensure(&mut st.aux1, &self.core, aux_bytes)?;
         ensure(&mut st.aux2, &self.core, aux_bytes)?;
         ensure(&mut st.params, &self.core, 256)?;
+        let q0_bytes = mb
+            .saturating_mul(max_cols.div_ceil(32))
+            .saturating_mul(34)
+            .max(16);
+        let qk_bytes = mb
+            .saturating_mul(max_cols.div_ceil(256))
+            .saturating_mul(292)
+            .max(16);
+        st.q8_0 = MetalBuf::new_shared(&self.core.device, q0_bytes)?;
+        st.q8_k = MetalBuf::new_shared(&self.core.device, qk_bytes)?;
         Ok(())
     }
 
@@ -446,6 +575,10 @@ impl GpuDevice for MetalDevice {
         }
     }
 
+    fn can_release_host_weight_pages(&self) -> bool {
+        false
+    }
+
     fn gemm(
         &self,
         ty: TensorType,
@@ -456,32 +589,17 @@ impl GpuDevice for MetalDevice {
         nrows: usize,
         out: &mut [f32],
     ) -> Result<(), CoreError> {
-        let entry = Self::entry_for(ty)
-            .ok_or_else(|| err(format!("unsupported Metal GEMM type {}", ty.name())))?;
         let total = batch.checked_mul(nrows).ok_or_else(|| err("gemm overflow"))?;
         if out.len() < total || xs.len() < batch.saturating_mul(ncols) {
             return Err(err("gemm buffer size mismatch"));
         }
         let mut st = self.lock()?;
-        ensure(&mut st.xs, &self.core, xs.len() * 4)?;
-        st.xs.write_f32(xs);
+        ensure(&mut st.xs, &self.core, batch * ncols * 4)?;
+        st.xs.write_f32(&xs[..batch * ncols]);
         ensure(&mut st.out, &self.core, total * 4)?;
-        let params = [u32_of(batch, "batch")?, u32_of(nrows, "nrows")?, u32_of(ncols, "ncols")?];
-        let groups = u32_of(total.div_ceil(64), "gemm groups")?;
         let h_xs = st.xs.clone();
         let h_out = st.out.clone();
-        let h_params = st.params.clone();
-        let bufs = [
-            Some(weight),
-            Some(&h_xs),
-            Some(&h_out),
-            None,
-            None,
-            None,
-            None,
-            Some(&h_params),
-        ];
-        st.dispatch(&self.core, entry, bufs, &params, groups)?;
+        self.dispatch_gemm_handles(&mut st, ty, weight, &h_xs, batch, ncols, nrows, &h_out)?;
         st.out.read_f32(&mut out[..total]);
         Ok(())
     }
@@ -543,6 +661,7 @@ let bufs = [
             RopeLayout::NeoX => 1u32,
         };
         let params = [
+            1u32,
             u32_of(n_heads, "n_heads")?,
             u32_of(head_dim, "head_dim")?,
             u32_of(rope_dim, "rope_dim")?,
@@ -829,6 +948,385 @@ let bufs = [
 
     fn reset_kv(&self) {}
     fn truncate_kv(&self, _new_len: usize) {}
+}
+
+impl GpuResident for MetalDevice {
+    type F32Tensor = MetalBuf;
+
+    fn f32_alloc(&self, len: usize) -> Result<Self::F32Tensor, CoreError> {
+        MetalBuf::new_shared(&self.core.device, len.max(1) * 4)
+    }
+
+    fn f32_upload(&self, data: &[f32]) -> Result<Self::F32Tensor, CoreError> {
+        let buf = MetalBuf::new_shared(&self.core.device, data.len().max(1) * 4)?;
+        buf.write_f32(data);
+        Ok(buf)
+    }
+
+    fn f32_write(
+        &self,
+        dst: &Self::F32Tensor,
+        offset: usize,
+        data: &[f32],
+    ) -> Result<(), CoreError> {
+        if (offset + data.len()) * 4 > dst.len {
+            return Err(err("f32_write out of bounds"));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr() as *const u8,
+                dst.contents_ptr().add(offset * 4),
+                data.len() * 4,
+            );
+        }
+        Ok(())
+    }
+
+    fn f32_read(
+        &self,
+        src: &Self::F32Tensor,
+        offset: usize,
+        out: &mut [f32],
+    ) -> Result<(), CoreError> {
+        if (offset + out.len()) * 4 > src.len {
+            return Err(err("f32_read out of bounds"));
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.contents_ptr().add(offset * 4),
+                out.as_mut_ptr() as *mut u8,
+                out.len() * 4,
+            );
+        }
+        Ok(())
+    }
+
+    fn rmsnorm_rows_dev(
+        &self,
+        x: &Self::F32Tensor,
+        x_off: usize,
+        w: &Self::F32Tensor,
+        out: &Self::F32Tensor,
+        out_off: usize,
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<(), CoreError> {
+        if x_off != 0 || out_off != 0 {
+            return Err(err("rmsnorm_rows_dev non-zero offset unsupported"));
+        }
+        if rows * cols * 4 > x.len || cols * 4 > w.len || rows * cols * 4 > out.len {
+            return Err(err("rmsnorm_rows_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        let params = [u32_of(rows, "rows")?, u32_of(cols, "cols")?, eps.to_bits()];
+        let h_params = st.params.clone();
+        let bufs = [
+            Some(x),
+            Some(w),
+            Some(out),
+            None,
+            None,
+            None,
+            None,
+            Some(&h_params),
+        ];
+        st.dispatch(&self.core, "rmsnorm_rows", bufs, &params, u32_of(rows, "rows")?)
+    }
+
+    fn gemm_dev(
+        &self,
+        ty: TensorType,
+        weight: &Self::Buffer,
+        xs: &Self::F32Tensor,
+        xs_off: usize,
+        batch: usize,
+        ncols: usize,
+        nrows: usize,
+        out: &Self::F32Tensor,
+        out_off: usize,
+    ) -> Result<(), CoreError> {
+        if xs_off != 0 || out_off != 0 {
+            return Err(err("gemm_dev non-zero offset unsupported"));
+        }
+        if batch * ncols * 4 > xs.len || batch * nrows * 4 > out.len {
+            return Err(err("gemm_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        self.dispatch_gemm_handles(&mut st, ty, weight, xs, batch, ncols, nrows, out)
+    }
+
+    fn rope_dev(
+        &self,
+        layout: RopeLayout,
+        x: &Self::F32Tensor,
+        n_tokens: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        cos: &Self::F32Tensor,
+        sin: &Self::F32Tensor,
+    ) -> Result<(), CoreError> {
+        let half = rope_dim / 2;
+        let need = n_tokens * n_heads * head_dim;
+        let rneed = n_tokens * half;
+        if need * 4 > x.len || rneed * 4 > cos.len || rneed * 4 > sin.len {
+            return Err(err("rope_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        let layout_u32 = match layout {
+            RopeLayout::Adjacent => 0u32,
+            RopeLayout::NeoX => 1u32,
+        };
+        let params = [
+            u32_of(n_tokens, "n_tokens")?,
+            u32_of(n_heads, "n_heads")?,
+            u32_of(head_dim, "head_dim")?,
+            u32_of(rope_dim, "rope_dim")?,
+            layout_u32,
+        ];
+        let groups = u32_of(
+            (n_tokens * n_heads * half).div_ceil(64),
+            "rope groups",
+        )?;
+        let h_params = st.params.clone();
+        let bufs = [
+            Some(x),
+            Some(cos),
+            Some(sin),
+            None,
+            None,
+            None,
+            None,
+            Some(&h_params),
+        ];
+        st.dispatch(&self.core, "rope", bufs, &params, groups)
+    }
+
+    fn copy_kv_dev(
+        &self,
+        cfg: &ModelConfig,
+        layer: usize,
+        start_pos: usize,
+        k: &Self::F32Tensor,
+        v: &Self::F32Tensor,
+        n_tokens: usize,
+    ) -> Result<(), CoreError> {
+        let kvd = cfg.kv_dim;
+        let need = n_tokens * kvd;
+        if need * 4 > k.len || need * 4 > v.len {
+            return Err(err("copy_kv_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        if layer >= st.kv_layers {
+            return Err(err("copy_kv_dev layer not pinned on GPU"));
+        }
+        if start_pos + n_tokens > st.kv_max_seq {
+            return Err(err("copy_kv_dev exceeds planned GPU KV capacity"));
+        }
+        let layer_off = layer * st.kv_n_kv * st.kv_max_seq * st.kv_hd;
+        let params = [
+            u32_of(n_tokens, "n_tokens")?,
+            u32_of(start_pos, "start_pos")?,
+            u32_of(cfg.n_head_kv, "n_kv")?,
+            u32_of(cfg.head_dim, "hd")?,
+            u32_of(st.kv_max_seq, "max_seq")?,
+            u32_of(layer_off, "layer_off")?,
+        ];
+        let groups = u32_of(need.div_ceil(64), "copy_kv groups")?;
+        let kbuf = st.k_buf.clone();
+        let vbuf = st.v_buf.clone();
+        let h_params = st.params.clone();
+        let bufs = [
+            Some(k),
+            Some(v),
+            Some(&kbuf),
+            Some(&vbuf),
+            None,
+            None,
+            None,
+            Some(&h_params),
+        ];
+        st.dispatch(&self.core, "copy_kv", bufs, &params, groups)
+    }
+
+    fn attention_dev(
+        &self,
+        cfg: &ModelConfig,
+        layer: usize,
+        q: &Self::F32Tensor,
+        n_tokens: usize,
+        start_pos: usize,
+        out: &Self::F32Tensor,
+    ) -> Result<(), CoreError> {
+        let hd = cfg.head_dim;
+        if hd > 256 {
+            return Err(err("head_dim > 256 unsupported by FlashAttention shader"));
+        }
+        let need = n_tokens * cfg.q_dim;
+        if need * 4 > q.len || need * 4 > out.len {
+            return Err(err("attention_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        if layer >= st.kv_layers {
+            return Err(err("attention_dev layer not pinned on GPU"));
+        }
+        if start_pos + n_tokens > st.kv_max_seq {
+            return Err(err("attention_dev exceeds planned GPU KV capacity"));
+        }
+        let total_len = start_pos + n_tokens;
+        let layer_off = layer * st.kv_n_kv * st.kv_max_seq * hd;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let params = [
+            u32_of(cfg.n_head, "n_head")?,
+            u32_of(cfg.n_head_kv, "n_kv")?,
+            u32_of(hd, "hd")?,
+            u32_of(total_len, "total_len")?,
+            u32_of(start_pos, "start_pos")?,
+            u32_of(n_tokens, "n_tokens")?,
+            u32_of(cfg.q_dim, "qd")?,
+            u32_of(layer_off, "layer_off")?,
+            u32_of(st.kv_max_seq, "max_seq")?,
+            scale.to_bits(),
+        ];
+        let groups = u32_of(n_tokens.saturating_mul(cfg.n_head), "attention groups")?;
+        let kbuf = st.k_buf.clone();
+        let vbuf = st.v_buf.clone();
+        let h_params = st.params.clone();
+        let bufs = [
+            Some(q),
+            Some(&kbuf),
+            Some(&vbuf),
+            Some(out),
+            None,
+            None,
+            None,
+            Some(&h_params),
+        ];
+        st.dispatch(&self.core, "flash_attn", bufs, &params, groups)
+    }
+
+    fn swiglu_dev(
+        &self,
+        gate: &Self::F32Tensor,
+        up: &Self::F32Tensor,
+        n: usize,
+    ) -> Result<(), CoreError> {
+        if n * 4 > gate.len || n * 4 > up.len {
+            return Err(err("swiglu_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        let params = [u32_of(n, "n")?];
+        let groups = u32_of(n.div_ceil(64), "swiglu groups")?;
+        let h_params = st.params.clone();
+        let bufs = [
+            Some(gate),
+            Some(up),
+            Some(gate),
+            None,
+            None,
+            None,
+            None,
+            Some(&h_params),
+        ];
+        st.dispatch(&self.core, "swiglu", bufs, &params, groups)
+    }
+
+    fn add_residual_dev(
+        &self,
+        dst: &Self::F32Tensor,
+        dst_off: usize,
+        src: &Self::F32Tensor,
+        src_off: usize,
+        n: usize,
+    ) -> Result<(), CoreError> {
+        if dst_off != 0 || src_off != 0 {
+            return Err(err("add_residual_dev non-zero offset unsupported"));
+        }
+        if n * 4 > dst.len || n * 4 > src.len {
+            return Err(err("add_residual_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        let params = [u32_of(n, "n")?];
+        let groups = u32_of(n.div_ceil(64), "add groups")?;
+        let h_params = st.params.clone();
+        let bufs = [
+            Some(dst),
+            Some(src),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&h_params),
+        ];
+        st.dispatch(&self.core, "add_residual", bufs, &params, groups)
+    }
+
+    fn bias_add_dev(
+        &self,
+        out: &Self::F32Tensor,
+        out_off: usize,
+        bias: &Self::F32Tensor,
+        batch: usize,
+        nrows: usize,
+    ) -> Result<(), CoreError> {
+        if out_off != 0 {
+            return Err(err("bias_add_dev non-zero offset unsupported"));
+        }
+        if batch * nrows * 4 > out.len || nrows * 4 > bias.len {
+            return Err(err("bias_add_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        let params = [u32_of(batch, "batch")?, u32_of(nrows, "nrows")?];
+        let groups = u32_of((batch * nrows).div_ceil(64), "bias groups")?;
+        let h_params = st.params.clone();
+        let bufs = [
+            Some(out),
+            Some(bias),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&h_params),
+        ];
+        st.dispatch(&self.core, "bias_add", bufs, &params, groups)
+    }
+
+    fn copy_f32_dev(
+        &self,
+        dst: &Self::F32Tensor,
+        dst_off: usize,
+        src: &Self::F32Tensor,
+        src_off: usize,
+        n: usize,
+    ) -> Result<(), CoreError> {
+        if (dst_off + n) * 4 > dst.len || (src_off + n) * 4 > src.len {
+            return Err(err("copy_f32_dev bounds"));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.contents_ptr().add(src_off * 4),
+                dst.contents_ptr().add(dst_off * 4),
+                n * 4,
+            );
+        }
+        Ok(())
+    }
+
+    fn sync_dev(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 /// Probe the default Metal device or return a typed error for graceful CPU

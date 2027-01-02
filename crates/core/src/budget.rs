@@ -132,6 +132,9 @@ pub struct BudgetConfig {
     /// Free VRAM reported by a GPU backend; if None, `query_gpu_vram()` or
     /// `max_vram_bytes` is used.
     pub gpu_free_vram_bytes: Option<u64>,
+    /// Explicitly requested KV cache dtype (`--kv-cache`). When set, the
+    /// planner keeps this dtype if it fits instead of preferring F16.
+    pub requested_kv_dtype: Option<KvCacheDtype>,
     /// Fraction of live available RAM reserved as safety headroom.
     pub safety_fraction: f64,
     /// Minimum safety headroom in bytes.
@@ -148,6 +151,7 @@ impl Default for BudgetConfig {
             gpu_layers: GpuLayersMode::Auto,
             repack_allowed: true,
             stream_weights: false,
+            requested_kv_dtype: None,
             gpu_backend_active: false,
             gpu_free_vram_bytes: None,
             safety_fraction: DEFAULT_SAFETY_FRACTION,
@@ -740,7 +744,18 @@ fn eval_repack(
     ctx_cap: usize,
     prefill_batch: usize,
     usable: u64,
+    requested: Option<KvCacheDtype>,
 ) -> MemFit {
+    if let Some(dtype) = requested {
+        if let Some(fit) = mem_fit_at(cfg, weights_peak, dtype, ctx_cap, prefill_batch, usable) {
+            if fit.fits {
+                return fit;
+            }
+        }
+        if let Some(fit) = max_fit_ctx(cfg, weights_peak, dtype, ctx_cap, prefill_batch, usable) {
+            return fit;
+        }
+    }
     if let Some(f16) = mem_fit_at(cfg, weights_peak, KvCacheDtype::F16, ctx_cap, prefill_batch, usable) {
         if f16.fits {
             return f16;
@@ -857,7 +872,14 @@ fn plan_inventory(
         .iter()
         .map(|&repack| {
             let weights = cpu_weights_peak(inv, repack, 0);
-            let fit = eval_repack(cfg, weights, ctx_cap, budget.prefill_batch, usable_cpu);
+            let fit = eval_repack(
+                cfg,
+                weights,
+                ctx_cap,
+                budget.prefill_batch,
+                usable_cpu,
+                budget.requested_kv_dtype,
+            );
             (repack, fit)
         })
         .collect();

@@ -325,6 +325,20 @@ impl Model {
         policy: AlignmentPolicy,
         repack: RepackMode,
     ) -> Result<Self, CoreError> {
+        Self::load_with_repack_skip(path, policy, repack, 0, false)
+    }
+
+    /// Like [`Model::load_with_repack`] but skips CPU repacking for the first
+    /// `skip_layers` transformer layers (and `token_embd`/`output` when
+    /// `skip_output` is true). Used when those weights are uploaded to a GPU
+    /// backend so the CPU does not allocate unused packed copies.
+    pub fn load_with_repack_skip(
+        path: impl AsRef<Path>,
+        policy: AlignmentPolicy,
+        repack: RepackMode,
+        skip_layers: usize,
+        skip_output: bool,
+    ) -> Result<Self, CoreError> {
         if repack == RepackMode::Stream
             && !cfg!(any(target_os = "linux", target_os = "android"))
         {
@@ -359,7 +373,13 @@ impl Model {
                 // read-only, avoiding resident duplicate packed buffers and load
                 // time. Fall back to in-memory repacking when absent/stale.
                 let sidecar = crate::packfile::default_pack_path(path);
-                match try_map_pack_file(&sidecar, path, &gguf) {
+                let skip_any = skip_layers > 0 || skip_output;
+                let mapped_sidecar = if skip_any {
+                    Ok(None)
+                } else {
+                    try_map_pack_file(&sidecar, path, &gguf)
+                };
+                match mapped_sidecar {
                     Ok(Some(mapped)) => {
                         repacked_bytes = mapped.packed_bytes;
                         packed = PackedStore::Mapped(mapped);
@@ -393,6 +413,18 @@ impl Model {
                             amx_ok = false;
                         }
                         for (name, ty, rows, cols) in jobs {
+                            // Layers pinned to a GPU backend read raw weights
+                            // uploaded to VRAM; skip their CPU packed copies.
+                            if stream_layer_index(&name, config.n_layers)
+                                .is_some_and(|l| l < skip_layers)
+                            {
+                                continue;
+                            }
+                            if skip_output
+                                && (name == "output.weight" || name == "token_embd.weight")
+                            {
+                                continue;
+                            }
                             // With an explicit output head, token_embd is only read
                             // as raw rows by the embedding lookup; its packed copy
                             // is never consumed by inference.

@@ -88,6 +88,24 @@ fn matmul_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
+fn matmul_f16(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let batch = params[0u];
+    let nrows = params[1u];
+    let ncols = params[2u];
+    let idx = gid.x;
+    if (idx >= batch * nrows) { return; }
+    let t = idx / nrows;
+    let row = idx % nrows;
+    let w_base = row * ncols * 2u;
+    let x_base = t * ncols;
+    var acc = 0.0;
+    for (var c = 0u; c < ncols; c = c + 1u) {
+        acc = acc + f16_at(w_base + c * 2u) * xs[x_base + c];
+    }
+    out[idx] = acc;
+}
+
+@compute @workgroup_size(64)
 fn matmul_q4_k(@builtin(global_invocation_id) gid: vec3<u32>) {
     let batch = params[0u];
     let nrows = params[1u];

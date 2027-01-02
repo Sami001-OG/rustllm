@@ -155,6 +155,43 @@ impl Backend for ActiveBackend {
         }
     }
 
+    fn gpu_forward_resident(
+        &self,
+        cfg: &ModelConfig,
+        weights: &ModelWeights<'_>,
+        kv_dtype: rustllm_core::KvCacheDtype,
+        start_pos: usize,
+        n_tokens: usize,
+        hidden: &mut [f32],
+        rope_cos: &[f32],
+        rope_sin: &[f32],
+        want_logits: bool,
+        all_logits: bool,
+        logits_out: &mut [f32],
+    ) -> Result<usize, CoreError> {
+        match self {
+            Self::Cpu(b) => b.gpu_forward_resident(
+                cfg, weights, kv_dtype, start_pos, n_tokens, hidden, rope_cos, rope_sin,
+                want_logits, all_logits, logits_out,
+            ),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.gpu_forward_resident(
+                cfg, weights, kv_dtype, start_pos, n_tokens, hidden, rope_cos, rope_sin,
+                want_logits, all_logits, logits_out,
+            ),
+            #[cfg(feature = "metal")]
+            Self::Metal(b) => b.gpu_forward_resident(
+                cfg, weights, kv_dtype, start_pos, n_tokens, hidden, rope_cos, rope_sin,
+                want_logits, all_logits, logits_out,
+            ),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(b) => b.gpu_forward_resident(
+                cfg, weights, kv_dtype, start_pos, n_tokens, hidden, rope_cos, rope_sin,
+                want_logits, all_logits, logits_out,
+            ),
+        }
+    }
+
     fn matmul_quant(
         &self,
         weights: &[MatWeight<'_>],

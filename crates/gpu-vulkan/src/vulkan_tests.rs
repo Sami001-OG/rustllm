@@ -119,6 +119,12 @@ fn vulkan_device_parity_against_cpu_scalar_reference() {
             let v: Vec<f32> = (0..nrows * ncols).map(|_| rand_f32(&mut state, 0.4)).collect();
             bytes_of(&v)
         }),
+        (TensorType::F16, {
+            let v: Vec<u16> = (0..nrows * ncols)
+                .map(|_| f32_to_f16(rand_f32(&mut state, 0.35)))
+                .collect();
+            bytes_of(&v)
+        }),
         (TensorType::Q8_0, {
             let mut blocks = Vec::new();
             for _ in 0..nrows * (ncols / 32) {
@@ -127,6 +133,17 @@ fn vulkan_device_parity_against_cpu_scalar_reference() {
                     *q = ((lcg(&mut state) % 255) as i32 - 127) as i8;
                 }
                 blocks.push(BlockQ8_0 { d: f32_to_f16(0.01 + (lcg(&mut state) % 100) as f32 * 1e-4), qs });
+            }
+            bytes_of(&blocks)
+        }),
+        (TensorType::Q5_0, {
+            let mut blocks = Vec::new();
+            for _ in 0..nrows * (ncols / 32) {
+                let mut qh = [0u8; 4];
+                let mut qs = [0u8; 16];
+                for b in qh.iter_mut() { *b = lcg(&mut state) as u8; }
+                for b in qs.iter_mut() { *b = lcg(&mut state) as u8; }
+                blocks.push(BlockQ5_0 { d: f32_to_f16(0.02), qh, qs });
             }
             bytes_of(&blocks)
         }),
@@ -198,7 +215,6 @@ fn vulkan_device_parity_against_cpu_scalar_reference() {
                 want[t * nrows + r] = s;
             }
         }
-        assert_close(&format!("gemm {}", ty.name()), &got, &want, 2e-3);
         // Backend parity gate against the actual CPU scalar Backend path
         // (quantized activation dot kernels used by the engine).
         let ctx = rustllm_kernels::ComputeContext::new(KernelBackend::Scalar, 1).unwrap();
@@ -211,8 +227,19 @@ fn vulkan_device_parity_against_cpu_scalar_reference() {
         }
         let c_cpu = cosine(&got, &ref_out);
         let m_cpu = max_abs(&got, &ref_out);
-        eprintln!("gemm {} vs CPU scalar: cosine {c_cpu:.7} max_abs {m_cpu:.5}", ty.name());
+        let c_deq = cosine(&got, &want);
+        let m_deq = max_abs(&got, &want);
+        eprintln!(
+            "gemm {} vs CPU scalar: cosine {c_cpu:.7} max_abs {m_cpu:.6} (vs f32-dequant cosine {c_deq:.7} max_abs {m_deq:.5})",
+            ty.name()
+        );
+        if matches!(ty, TensorType::F32 | TensorType::F16) {
+            assert_close(&format!("gemm {}", ty.name()), &got, &want, 2e-3);
+        } else {
+            assert!(c_deq >= 0.999, "gemm {} dequant-ref cosine {c_deq}", ty.name());
+        }
         assert!(c_cpu >= 0.9999, "gemm {} CPU-scalar cosine {c_cpu} max_abs {m_cpu}", ty.name());
+        assert!(m_cpu < 1e-3, "gemm {} CPU-scalar max_abs {m_cpu}", ty.name());
     }
 
     // ---- Vector ops parity ----
@@ -342,9 +369,10 @@ fn vulkan_device_parity_against_cpu_scalar_reference() {
 #[test]
 fn wgsl_entry_points_and_bindings_match_host_layout() {
     use crate::vulkan::{
-        ATTENTION_ENTRY_POINTS, DESCRIPTOR_BINDINGS, MATMUL_ENTRY_POINTS, OPS_ENTRY_POINTS,
+        ATTENTION_ENTRY_POINTS, DESCRIPTOR_BINDINGS, KV_ENTRY_POINTS, MATMUL_ENTRY_POINTS,
+        OPS_ENTRY_POINTS, QUANTIZE_ENTRY_POINTS, QUANT_ENTRY_POINTS,
     };
-    let cases: [(&str, &str, &[&str], &[u32]); 3] = [
+    let cases: [(&str, &str, &[&str], &[u32]); 6] = [
         (
             "matmul.wgsl",
             shaders::MATMUL,
@@ -361,6 +389,24 @@ fn wgsl_entry_points_and_bindings_match_host_layout() {
             "attention.wgsl",
             shaders::ATTENTION,
             &ATTENTION_ENTRY_POINTS,
+            &[0, 1, 2, 3, 7],
+        ),
+        (
+            "quant.wgsl",
+            shaders::QUANT,
+            &QUANT_ENTRY_POINTS,
+            &[0, 1, 2, 7],
+        ),
+        (
+            "quantize.wgsl",
+            shaders::QUANTIZE,
+            &QUANTIZE_ENTRY_POINTS,
+            &[0, 1, 7],
+        ),
+        (
+            "kv.wgsl",
+            shaders::KV,
+            &KV_ENTRY_POINTS,
             &[0, 1, 2, 3, 7],
         ),
     ];
@@ -400,7 +446,15 @@ fn wgsl_entry_points_and_bindings_match_host_layout() {
             assert!(words.len() > 20);
         }
     }
-    assert_eq!(MATMUL_ENTRY_POINTS.len() + OPS_ENTRY_POINTS.len() + ATTENTION_ENTRY_POINTS.len(), 14);
+    assert_eq!(
+        MATMUL_ENTRY_POINTS.len()
+            + OPS_ENTRY_POINTS.len()
+            + ATTENTION_ENTRY_POINTS.len()
+            + QUANT_ENTRY_POINTS.len()
+            + QUANTIZE_ENTRY_POINTS.len()
+            + KV_ENTRY_POINTS.len(),
+        26
+    );
     // Unknown entry points must fail compilation cleanly rather than silently.
     assert!(compile_wgsl(shaders::MATMUL, "not_a_kernel").is_err());
 }

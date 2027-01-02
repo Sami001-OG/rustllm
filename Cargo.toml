@@ -26,7 +26,7 @@ libc = "0.2"
 # Size-optimized codegen keeps default CPU binaries comfortably <1 MB on
 # every platform (native x86_64 glibc prebuilt std adds unwind/section
 # overhead that opt-level=3 previously pushed past 1,000,000 bytes).
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true

@@ -657,6 +657,7 @@ impl Args {
     fn memory_budget(&self) -> BudgetConfig {
         BudgetConfig {
             requested_ctx: self.ctx_size,
+            requested_kv_dtype: Some(self.kv_cache),
             prefill_batch: self.prefill_batch,
             max_ram_bytes: self.max_ram_mb.map(|m| m.saturating_mul(1024 * 1024)),
             max_vram_bytes: self.max_vram_mb.map(|m| m.saturating_mul(1024 * 1024)),
@@ -830,14 +831,22 @@ fn cmd_logits(a: &Args) -> Result<(), String> {
     if a.reasoning_effort.is_some() {
         return Err("--reasoning-effort is only supported by the experimental Qwen4 chat path".into());
     }
-    let repack = if a.stream_weights {
-        RepackMode::Stream
-    } else if a.no_repack {
-        RepackMode::Off
-    } else {
-        RepackMode::Auto
-    };
-    let model = Model::load_with_repack(a.model()?, a.alignment(), repack).map_err(err_string)?;
+    let gpu_state = resolve_cli_gpu(a)?;
+    let repack = repack_mode_for(a, gpu_state.plan.as_ref());
+    let (skip_layers, skip_output) = gpu_repack_skip(
+        repack,
+        gpu_state.plan.as_ref(),
+        gpu_state.active_gpu,
+        gpu_state.pinned_layers,
+    );
+    let model = Model::load_with_repack_skip(
+        a.model()?,
+        a.alignment(),
+        repack,
+        skip_layers,
+        skip_output,
+    )
+    .map_err(err_string)?;
     let tok = Tokenizer::from_gguf(model.gguf()).map_err(err_string)?;
     let model_name = model.gguf().get_str_opt("general.name").unwrap_or("");
     let ids: Vec<u32> = if let Some(list) = &a.tokens {
@@ -860,7 +869,46 @@ fn cmd_logits(a: &Args) -> Result<(), String> {
     if ids.is_empty() {
         return Err("empty token sequence".into());
     }
-    let mut engine = Engine::new(&model, a.engine_config()).map_err(err_string)?;
+    if let Some(p) = &gpu_state.plan {
+        if !p.fits_cpu {
+            return Err(format!(
+                "model does not fit the CPU memory budget (planned {:.1} MiB > usable {:.1} MiB); run `rustllm plan` for details",
+                p.planned_cpu_bytes as f64 / (1024.0 * 1024.0),
+                p.usable_cpu_budget_bytes as f64 / (1024.0 * 1024.0)
+            ));
+        }
+    }
+    let mut engine_cfg = a.engine_config();
+    if let Some(p) = &gpu_state.plan {
+        engine_cfg.max_seq = p.planned_ctx.max(1);
+        engine_cfg.kv_dtype = p.kv_dtype;
+    }
+    warn_q8_gpu(engine_cfg.kv_dtype, gpu_state.active_gpu);
+    let threads = engine_cfg.threads;
+    let mut engine = gpu::build_engine(
+        &model,
+        engine_cfg.clone(),
+        gpu_state.active_gpu,
+        gpu_state.pinned_layers,
+        threads,
+        a.gpu_strict,
+    )?;
+    if let (Some(kind), Some(probe)) = (gpu_state.active_gpu, gpu_state.probe) {
+        eprintln!(
+            "GPU: {:?} device {:.1} MiB, pinned {} layers (hybrid GPU/CPU)",
+            kind,
+            probe.memory.total_bytes as f64 / (1024.0 * 1024.0),
+            gpu_state.pinned_layers
+        );
+    }
+    if model.repacked_bytes() > 0 {
+        eprintln!(
+            "packed weights: {:.1} MiB in memory",
+            model.repacked_bytes() as f64 / (1024.0 * 1024.0)
+        );
+    } else if gpu_state.active_gpu.is_some() {
+        eprintln!("packed weights: 0.0 MiB in memory (GPU-pinned layers use VRAM weights)");
+    }
     #[cfg(feature = "moe-page-policy")]
     if let Some(hot) = a.moe_page_policy_hot_bytes() {
         engine
@@ -1440,6 +1488,91 @@ fn build_memory_plan(
     }
 }
 
+struct CliGpuPlan {
+    probe: Option<gpu::GpuProbe>,
+    plan: Option<MemoryPlan>,
+    active_gpu: Option<gpu::GpuKind>,
+    pinned_layers: usize,
+}
+
+#[inline(never)]
+fn resolve_cli_gpu(a: &Args) -> Result<CliGpuPlan, String> {
+    let gpu_probe = probe_cli_gpu(a)?;
+    let want_gpu = gpu_probe.is_some();
+    let plan = if a.auto_memory || want_gpu {
+        Some(build_memory_plan(a, a.model()?, gpu_probe.as_ref())?)
+    } else {
+        None
+    };
+    let pinned_layers = if want_gpu {
+        plan.as_ref()
+            .filter(|p| p.gpu_backend_active)
+            .map(|p| p.gpu_layers_pinned)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let active_gpu = if pinned_layers > 0 {
+        gpu_probe.map(|p| p.kind)
+    } else {
+        None
+    };
+    if a.gpu_strict && active_gpu.is_none() {
+        return Err(
+            "--gpu-strict: planner could not pin any GPU layer (insufficient VRAM or 0 layers requested)"
+                .into(),
+        );
+    }
+    if gpu_probe.is_some() && want_gpu && active_gpu.is_none() {
+        eprintln!(
+            "GPU backend detected but no layers fit the planned VRAM budget; falling back to CPU backend"
+        );
+    }
+    Ok(CliGpuPlan {
+        probe: gpu_probe,
+        plan,
+        active_gpu,
+        pinned_layers,
+    })
+}
+
+fn repack_mode_for(a: &Args, plan: Option<&MemoryPlan>) -> RepackMode {
+    if a.stream_weights {
+        RepackMode::Stream
+    } else if a.no_repack {
+        RepackMode::Off
+    } else if let Some(p) = plan {
+        match p.repack {
+            PlannedRepack::Off => RepackMode::Off,
+            PlannedRepack::Sidecar | PlannedRepack::InMemory => RepackMode::Auto,
+            PlannedRepack::Stream => RepackMode::Stream,
+        }
+    } else {
+        RepackMode::Auto
+    }
+}
+
+fn gpu_repack_skip(
+    repack: RepackMode,
+    plan: Option<&MemoryPlan>,
+    active_gpu: Option<gpu::GpuKind>,
+    pinned_layers: usize,
+) -> (usize, bool) {
+    if repack != RepackMode::Auto || active_gpu.is_none() || pinned_layers == 0 {
+        return (0, false);
+    }
+    let total = plan.map(|p| p.gpu_layers_total).unwrap_or(0);
+    (pinned_layers, total > 0 && pinned_layers >= total)
+}
+
+fn warn_q8_gpu(kv_dtype: KvCacheDtype, active_gpu: Option<gpu::GpuKind>) {
+    if kv_dtype == KvCacheDtype::Q8_0 && active_gpu.is_some() {
+        eprintln!(
+            "warning: --kv-cache q8_0 with GPU-pinned layers executes Q8_0 KV attention on the CPU (GPU matmuls remain on device; F16 KV is fully GPU-resident)"
+        );
+    }
+}
+
 #[cfg(feature = "bench-trace")]
 struct BenchmarkTokenTrace {
     prompt_ids: Vec<u32>,
@@ -1870,10 +2003,12 @@ fn cmd_run(a: &Args) -> Result<(), String> {
         return Err("--reasoning-effort is only supported by the experimental Qwen4 chat path".into());
     }
     let command_start = Instant::now();
-    let gpu_probe = probe_cli_gpu(a)?;
-    let want_gpu = gpu_probe.is_some();
-    let plan = if a.auto_memory || want_gpu {
-        let p = build_memory_plan(a, a.model()?, gpu_probe.as_ref())?;
+    let gpu_state = resolve_cli_gpu(a)?;
+    let gpu_probe = gpu_state.probe;
+    let plan = gpu_state.plan;
+    let pinned_layers = gpu_state.pinned_layers;
+    let active_gpu = gpu_state.active_gpu;
+    if let Some(p) = &plan {
         if !p.fits_cpu {
             return Err(format!(
                 "model does not fit the CPU memory budget (planned {:.1} MiB > usable {:.1} MiB); run `rustllm plan` for details",
@@ -1881,49 +2016,23 @@ fn cmd_run(a: &Args) -> Result<(), String> {
                 p.usable_cpu_budget_bytes as f64 / (1024.0 * 1024.0)
             ));
         }
-        Some(p)
-    } else {
-        None
-    };
-    let pinned_layers = if want_gpu {
-        plan.as_ref()
-            .filter(|p| p.gpu_backend_active)
-            .map(|p| p.gpu_layers_pinned)
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let active_gpu = if pinned_layers > 0 {
-        gpu_probe.map(|p| p.kind)
-    } else {
-        None
-    };
-    if a.gpu_strict && active_gpu.is_none() {
-        return Err(
-            "--gpu-strict: planner could not pin any GPU layer (insufficient VRAM or 0 layers requested)"
-                .into(),
-        );
     }
-    if gpu_probe.is_some() && want_gpu && active_gpu.is_none() {
-        eprintln!(
-            "GPU backend detected but no layers fit the planned VRAM budget; falling back to CPU backend"
-        );
-    }
-    let repack = if a.stream_weights {
-        RepackMode::Stream
-    } else if a.no_repack {
-        RepackMode::Off
-    } else if let Some(p) = &plan {
-        match p.repack {
-            PlannedRepack::Off => RepackMode::Off,
-            PlannedRepack::Sidecar | PlannedRepack::InMemory => RepackMode::Auto,
-            PlannedRepack::Stream => RepackMode::Stream,
-        }
-    } else {
-        RepackMode::Auto
-    };
+    let repack = repack_mode_for(a, plan.as_ref());
+    let (skip_layers, skip_output) = gpu_repack_skip(
+        repack,
+        plan.as_ref(),
+        active_gpu,
+        pinned_layers,
+    );
     let load_start = Instant::now();
-    let model = Model::load_with_repack(a.model()?, a.alignment(), repack).map_err(err_string)?;
+    let model = Model::load_with_repack_skip(
+        a.model()?,
+        a.alignment(),
+        repack,
+        skip_layers,
+        skip_output,
+    )
+    .map_err(err_string)?;
     let tok = Tokenizer::from_gguf(model.gguf()).map_err(err_string)?;
     let model_name = model.gguf().get_str_opt("general.name").unwrap_or("");
     let mut prompt = a.prompt_text()?;
@@ -1968,6 +2077,7 @@ fn cmd_run(a: &Args) -> Result<(), String> {
             }
         }
     }
+    warn_q8_gpu(engine_cfg.kv_dtype, active_gpu);
     let threads = engine_cfg.threads;
     let mut engine = gpu::build_engine(
         &model,
@@ -2072,6 +2182,8 @@ fn cmd_run(a: &Args) -> Result<(), String> {
                     model.repacked_bytes() as f64 / (1024.0 * 1024.0)
                 );
             }
+        } else if active_gpu.is_some() && pinned_layers > 0 {
+            eprintln!("packed weights: 0.0 MiB in memory (GPU-pinned layers use VRAM weights)");
         }
     }
 

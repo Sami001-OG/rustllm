@@ -89,10 +89,19 @@ pub fn default_threads() -> usize {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    match cores {
-        0 | 1 => 1,
-        2..=4 => cores - 1,
-        _ => 6.min(cores - 1),
+    #[cfg(target_arch = "aarch64")]
+    {
+        match cores {
+            0 | 1 => 1,
+            2..=4 => cores - 1,
+            _ => 6.min(cores - 1),
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // x86_64 cloud VMs and desktops have homogeneous cores; without
+        // big.LITTLE capacity data there is no reason to idle usable CPUs.
+        cores.clamp(1, 8)
     }
 }
 
@@ -777,7 +786,34 @@ fn forward_chunk<B: Backend>(
         );
     }
 
-    for l in 0..cfg.n_layers {
+    // Device-resident GPU prefix: when the backend can run the leading
+    // GPU-pinned dense layers without host round-trips it uploads the chunk's
+    // hidden state once, executes those layers (and the LM head when every
+    // layer is on the GPU) on device, and downloads either the boundary hidden
+    // state or the final logits once.
+    let mut gpu_done = 0usize;
+    if rope_half > 0 || cfg.n_layers > 0 {
+        let cos_slice = &sc.rope_cos[..n * rope_half];
+        let sin_slice = &sc.rope_sin[..n * rope_half];
+        let hidden_slice = &mut sc.x[..n * ne];
+        let logits_slice: &mut [f32] = if want_logits { logits_out } else { &mut [] };
+        gpu_done = backend.gpu_forward_resident(
+            cfg,
+            w,
+            kv.dtype(),
+            start_pos,
+            n,
+            hidden_slice,
+            cos_slice,
+            sin_slice,
+            want_logits,
+            all_logits,
+            logits_slice,
+        )?;
+    }
+    let gpu_logits_done = want_logits && gpu_done == cfg.n_layers;
+
+    for l in gpu_done..cfg.n_layers {
         backend.begin_layer(l);
         let lw = &w.layers[l];
 
@@ -996,7 +1032,7 @@ fn forward_chunk<B: Backend>(
     }
 
     // ---- Final norm + LM head for the last token (or all tokens) ----
-    if want_logits {
+    if want_logits && !gpu_logits_done {
         if all_logits {
             debug_assert_eq!(logits_out.len(), n * cfg.n_vocab);
             for t in 0..n {

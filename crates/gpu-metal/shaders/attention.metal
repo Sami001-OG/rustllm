@@ -13,7 +13,6 @@ struct _mslBufferSizes {
 };
 
 typedef float type_1[1];
-typedef uint type_3[1];
 // Fixed-size params binding avoids Apple clang -Warray-bounds on naga's runtime-sized array[1] lowering.
 typedef uint params_t[16];
 struct type_4 {

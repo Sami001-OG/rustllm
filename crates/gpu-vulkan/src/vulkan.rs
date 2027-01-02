@@ -3,7 +3,7 @@
 
 use ash::{vk, Device, Entry, Instance};
 use rustllm_core::budget::GpuMemoryInfo;
-use rustllm_core::{CoreError, GpuBackend, GpuDevice, ModelConfig};
+use rustllm_core::{CoreError, GpuBackend, GpuDevice, GpuResident, ModelConfig};
 use rustllm_kernels::quant::{f16_to_f32, f32_to_f16, TensorType};
 use rustllm_kernels::{KernelBackend, RopeLayout};
 use std::collections::HashMap;
@@ -15,6 +15,7 @@ use crate::shaders;
 pub type VulkanBackend = GpuBackend<VulkanDevice>;
 
 const ENTRY_MATMUL_F32: &str = "matmul_f32";
+const ENTRY_MATMUL_F16: &str = "matmul_f16";
 const ENTRY_MATMUL_Q4_K: &str = "matmul_q4_k";
 const ENTRY_MATMUL_Q6_K: &str = "matmul_q6_k";
 const ENTRY_MATMUL_Q8_0: &str = "matmul_q8_0";
@@ -24,8 +25,9 @@ const ENTRY_MATMUL_TQ2_0: &str = "matmul_tq2_0";
 /// Host descriptor-set layout has 8 storage-buffer bindings (0..=7).
 pub(crate) const DESCRIPTOR_BINDINGS: usize = 8;
 
-pub(crate) const MATMUL_ENTRY_POINTS: [&str; 6] = [
+pub(crate) const MATMUL_ENTRY_POINTS: [&str; 7] = [
     ENTRY_MATMUL_F32,
+    ENTRY_MATMUL_F16,
     ENTRY_MATMUL_Q4_K,
     ENTRY_MATMUL_Q6_K,
     ENTRY_MATMUL_Q8_0,
@@ -33,10 +35,32 @@ pub(crate) const MATMUL_ENTRY_POINTS: [&str; 6] = [
     ENTRY_MATMUL_TQ2_0,
 ];
 
-pub(crate) const OPS_ENTRY_POINTS: [&str; 7] =
-    ["rmsnorm", "rope", "swiglu", "softmax", "add_residual", "axpy", "dot"];
+pub(crate) const OPS_ENTRY_POINTS: [&str; 9] = [
+    "rmsnorm",
+    "rmsnorm_rows",
+    "rope",
+    "swiglu",
+    "softmax",
+    "add_residual",
+    "axpy",
+    "dot",
+    "bias_add",
+];
 
 pub(crate) const ATTENTION_ENTRY_POINTS: [&str; 1] = ["flash_attn"];
+
+pub(crate) const QUANT_ENTRY_POINTS: [&str; 6] = [
+    "matmul_q4_k_q8",
+    "matmul_q6_k_q8",
+    "matmul_q5_0_q8",
+    "matmul_q8_0_q8",
+    "matmul_tq1_0_q8",
+    "matmul_tq2_0_q8",
+];
+
+pub(crate) const QUANTIZE_ENTRY_POINTS: [&str; 2] = ["quantize_q8_0", "quantize_q8_k"];
+
+pub(crate) const KV_ENTRY_POINTS: [&str; 1] = ["copy_kv"];
 
 const WORKGROUP: u32 = 64;
 
@@ -265,6 +289,8 @@ struct VkState {
     aux1: VkBuf,
     aux2: VkBuf,
     params: VkBuf,
+    q8_0: VkBuf,
+    q8_k: VkBuf,
     k_buf: VkBuf,
     v_buf: VkBuf,
     kv_layers: usize,
@@ -316,6 +342,8 @@ impl VkState {
         let aux1 = VkBuf::new(core.clone(), 64)?;
         let aux2 = VkBuf::new(core.clone(), 64)?;
         let params = VkBuf::new(core.clone(), 64)?;
+        let q8_0 = VkBuf::new(core.clone(), 64)?;
+        let q8_k = VkBuf::new(core.clone(), 64)?;
         let k_buf = VkBuf::new(core.clone(), 16)?;
         let v_buf = VkBuf::new(core.clone(), 16)?;
         Ok(Self {
@@ -332,6 +360,8 @@ impl VkState {
             aux1,
             aux2,
             params,
+            q8_0,
+            q8_k,
             k_buf,
             v_buf,
             kv_layers: 0,
@@ -567,10 +597,92 @@ impl VulkanDevice {
         for (name, words) in compile_wgsl_entries(shaders::ATTENTION, &ATTENTION_ENTRY_POINTS)? {
             state.add_pipeline(&name, &words)?;
         }
+        for (name, words) in compile_wgsl_entries(shaders::QUANT, &QUANT_ENTRY_POINTS)? {
+            state.add_pipeline(&name, &words)?;
+        }
+        for (name, words) in compile_wgsl_entries(shaders::QUANTIZE, &QUANTIZE_ENTRY_POINTS)? {
+            state.add_pipeline(&name, &words)?;
+        }
+        for (name, words) in compile_wgsl_entries(shaders::KV, &KV_ENTRY_POINTS)? {
+            state.add_pipeline(&name, &words)?;
+        }
         Ok(Self {
             core,
             state: Mutex::new(state),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_gemm_handles(
+        &self,
+        st: &mut VkState,
+        ty: TensorType,
+        weight: vk::Buffer,
+        xs: vk::Buffer,
+        batch: usize,
+        ncols: usize,
+        nrows: usize,
+        out: vk::Buffer,
+    ) -> Result<(), CoreError> {
+        let (quant_entry, matmul_entry, quantized) = Self::gemm_path(ty)
+            .ok_or_else(|| err(format!("unsupported GPU GEMM type {}", ty.name())))?;
+        let dummy = st.dummy.handle;
+        let h_params = st.params.handle;
+        if let Some(qentry) = quant_entry {
+            let block = if ty == TensorType::Q4_K || ty == TensorType::Q6_K {
+                256usize
+            } else {
+                32usize
+            };
+            let bytes = if block == 256 {
+                batch * (ncols / 256) * 292
+            } else {
+                batch * (ncols / 32) * 34
+            };
+            let qbuf = if block == 256 {
+                ensure(&mut st.q8_k, &self.core, bytes.max(16))?.handle
+            } else {
+                ensure(&mut st.q8_0, &self.core, bytes.max(16))?.handle
+            };
+            let qparams = [check_u32(batch, "batch")?, check_u32(ncols, "ncols")?];
+            let qgroups = check_u32(
+                (batch * (ncols / block)).div_ceil(WORKGROUP as usize),
+                "quantize groups",
+            )?;
+            st.dispatch(
+                qentry,
+                [xs, qbuf, dummy, dummy, dummy, dummy, dummy, h_params],
+                &qparams,
+                qgroups,
+            )?;
+            let _ = quantized;
+            let params = [
+                check_u32(batch, "batch")?,
+                check_u32(nrows, "nrows")?,
+                check_u32(ncols, "ncols")?,
+            ];
+            let groups = check_u32((batch * nrows).div_ceil(WORKGROUP as usize), "gemm groups")?;
+            st.dispatch(
+                matmul_entry,
+                [weight, qbuf, out, dummy, dummy, dummy, dummy, h_params],
+                &params,
+                groups,
+            )?;
+        } else {
+            let params = [
+                check_u32(batch, "batch")?,
+                check_u32(nrows, "nrows")?,
+                check_u32(ncols, "ncols")?,
+            ];
+            let groups = check_u32((batch * nrows).div_ceil(WORKGROUP as usize), "gemm groups")?;
+            st.dispatch(
+                matmul_entry,
+                [weight, xs, out, dummy, dummy, dummy, dummy, h_params],
+                &params,
+                groups,
+            )?;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, VkState>, CoreError> {
@@ -579,14 +691,16 @@ impl VulkanDevice {
             .map_err(|_| err("device mutex poisoned"))
     }
 
-    fn entry_for(ty: TensorType) -> Option<&'static str> {
+    fn gemm_path(ty: TensorType) -> Option<(Option<&'static str>, &'static str, bool)> {
         match ty {
-            TensorType::F32 => Some(ENTRY_MATMUL_F32),
-            TensorType::Q4_K => Some(ENTRY_MATMUL_Q4_K),
-            TensorType::Q6_K => Some(ENTRY_MATMUL_Q6_K),
-            TensorType::Q8_0 => Some(ENTRY_MATMUL_Q8_0),
-            TensorType::TQ1_0 => Some(ENTRY_MATMUL_TQ1_0),
-            TensorType::TQ2_0 => Some(ENTRY_MATMUL_TQ2_0),
+            TensorType::F32 => Some((None, ENTRY_MATMUL_F32, false)),
+            TensorType::F16 => Some((None, ENTRY_MATMUL_F16, false)),
+            TensorType::Q4_K => Some((Some("quantize_q8_k"), "matmul_q4_k_q8", true)),
+            TensorType::Q6_K => Some((Some("quantize_q8_k"), "matmul_q6_k_q8", true)),
+            TensorType::Q5_0 => Some((Some("quantize_q8_0"), "matmul_q5_0_q8", true)),
+            TensorType::Q8_0 => Some((Some("quantize_q8_0"), "matmul_q8_0_q8", true)),
+            TensorType::TQ1_0 => Some((Some("quantize_q8_0"), "matmul_tq1_0_q8", true)),
+            TensorType::TQ2_0 => Some((Some("quantize_q8_0"), "matmul_tq2_0_q8", true)),
             _ => None,
         }
     }
@@ -652,6 +766,16 @@ impl GpuDevice for VulkanDevice {
         ensure(&mut st.aux1, &self.core, aux_bytes)?;
         ensure(&mut st.aux2, &self.core, aux_bytes)?;
         ensure(&mut st.params, &self.core, 256)?;
+        let q0_bytes = mb
+            .saturating_mul(max_cols.div_ceil(32))
+            .saturating_mul(34)
+            .max(16);
+        let qk_bytes = mb
+            .saturating_mul(max_cols.div_ceil(256))
+            .saturating_mul(292)
+            .max(16);
+        st.q8_0 = VkBuf::new(self.core.clone(), q0_bytes)?;
+        st.q8_k = VkBuf::new(self.core.clone(), qk_bytes)?;
         Ok(())
     }
 
@@ -671,39 +795,24 @@ impl GpuDevice for VulkanDevice {
         nrows: usize,
         out: &mut [f32],
     ) -> Result<(), CoreError> {
-        let entry = Self::entry_for(ty)
-            .ok_or_else(|| err(format!("unsupported GPU GEMM type {}", ty.name())))?;
         let total = batch.checked_mul(nrows).ok_or_else(|| err("gemm overflow"))?;
         if out.len() < total || xs.len() < batch.saturating_mul(ncols) {
             return Err(err("gemm buffer size mismatch"));
         }
         let mut st = self.lock()?;
-        let xbytes = xs.len() * 4;
-        let obytes = total * 4;
         {
-            let b = ensure(&mut st.xs, &self.core, xbytes)?;
-            b.write_f32(xs);
+            let b = ensure(&mut st.xs, &self.core, batch * ncols * 4)?;
+            b.write_f32(&xs[..batch * ncols]);
         }
         let h_out = {
-            let b = ensure(&mut st.out, &self.core, obytes)?;
+            let b = ensure(&mut st.out, &self.core, total * 4)?;
             b.handle
         };
         let h_xs = st.xs.handle;
-        let dummy = st.dummy.handle;
-        let h_params = st.params.handle;
-        let params = [check_u32(batch, "batch")?, check_u32(nrows, "nrows")?, check_u32(ncols, "ncols")?];
-        let buf_handles = [
-            weight.handle,
-            h_xs,
-            h_out,
-            dummy,
-            dummy,
-            dummy,
-            dummy,
-            h_params,
-        ];
-        let groups = check_u32(total.div_ceil(WORKGROUP as usize), "gemm groups")?;
-        st.dispatch(entry, buf_handles, &params, groups)?;
+        let weight_handle = weight.handle;
+        self.dispatch_gemm_handles(
+            &mut st, ty, weight_handle, h_xs, batch, ncols, nrows, h_out,
+        )?;
         st.out.read_f32(&mut out[..total]);
         Ok(())
     }
@@ -776,6 +885,7 @@ impl GpuDevice for VulkanDevice {
             RopeLayout::NeoX => 1u32,
         };
         let params = [
+            1u32,
             check_u32(n_heads, "n_heads")?,
             check_u32(head_dim, "head_dim")?,
             check_u32(rope_dim, "rope_dim")?,
@@ -1035,6 +1145,363 @@ impl GpuDevice for VulkanDevice {
     fn truncate_kv(&self, _new_len: usize) {
         // Position-addressed mirror: stale entries past new_len are never read
         // and are overwritten by subsequent copy_kv calls.
+    }
+}
+
+impl GpuResident for VulkanDevice {
+    type F32Tensor = VkBuf;
+
+    fn f32_alloc(&self, len: usize) -> Result<Self::F32Tensor, CoreError> {
+        VkBuf::new(self.core.clone(), len.max(1) * 4)
+    }
+
+    fn f32_upload(&self, data: &[f32]) -> Result<Self::F32Tensor, CoreError> {
+        let buf = VkBuf::new(self.core.clone(), data.len().max(1) * 4)?;
+        buf.write_f32(data);
+        Ok(buf)
+    }
+
+    fn f32_write(
+        &self,
+        dst: &Self::F32Tensor,
+        offset: usize,
+        data: &[f32],
+    ) -> Result<(), CoreError> {
+        if (offset + data.len()) * 4 > dst.size {
+            return Err(err("f32_write out of bounds"));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr() as *const u8,
+                (dst.ptr as *mut u8).add(offset * 4),
+                data.len() * 4,
+            );
+        }
+        Ok(())
+    }
+
+    fn f32_read(
+        &self,
+        src: &Self::F32Tensor,
+        offset: usize,
+        out: &mut [f32],
+    ) -> Result<(), CoreError> {
+        if (offset + out.len()) * 4 > src.size {
+            return Err(err("f32_read out of bounds"));
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (src.ptr as *const u8).add(offset * 4),
+                out.as_mut_ptr() as *mut u8,
+                out.len() * 4,
+            );
+        }
+        Ok(())
+    }
+
+    fn rmsnorm_rows_dev(
+        &self,
+        x: &Self::F32Tensor,
+        x_off: usize,
+        w: &Self::F32Tensor,
+        out: &Self::F32Tensor,
+        out_off: usize,
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<(), CoreError> {
+        if x_off != 0 || out_off != 0 {
+            return Err(err("rmsnorm_rows_dev non-zero offset unsupported"));
+        }
+        if rows * cols * 4 > x.size || cols * 4 > w.size || rows * cols * 4 > out.size {
+            return Err(err("rmsnorm_rows_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        let dummy = st.dummy.handle;
+        let h_params = st.params.handle;
+        let params = [
+            check_u32(rows, "rows")?,
+            check_u32(cols, "cols")?,
+            eps.to_bits(),
+        ];
+        st.dispatch(
+            "rmsnorm_rows",
+            [x.handle, w.handle, out.handle, dummy, dummy, dummy, dummy, h_params],
+            &params,
+            check_u32(rows, "rows")?,
+        )
+    }
+
+    fn gemm_dev(
+        &self,
+        ty: TensorType,
+        weight: &Self::Buffer,
+        xs: &Self::F32Tensor,
+        xs_off: usize,
+        batch: usize,
+        ncols: usize,
+        nrows: usize,
+        out: &Self::F32Tensor,
+        out_off: usize,
+    ) -> Result<(), CoreError> {
+        if xs_off != 0 || out_off != 0 {
+            return Err(err("gemm_dev non-zero offset unsupported"));
+        }
+        if batch * ncols * 4 > xs.size || batch * nrows * 4 > out.size {
+            return Err(err("gemm_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        let weight_handle = weight.handle;
+        let xs_handle = xs.handle;
+        let out_handle = out.handle;
+        self.dispatch_gemm_handles(
+            &mut st, ty, weight_handle, xs_handle, batch, ncols, nrows, out_handle,
+        )
+    }
+
+    fn rope_dev(
+        &self,
+        layout: RopeLayout,
+        x: &Self::F32Tensor,
+        n_tokens: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        cos: &Self::F32Tensor,
+        sin: &Self::F32Tensor,
+    ) -> Result<(), CoreError> {
+        let half = rope_dim / 2;
+        let need = n_tokens * n_heads * head_dim;
+        let rneed = n_tokens * half;
+        if need * 4 > x.size || rneed * 4 > cos.size || rneed * 4 > sin.size {
+            return Err(err("rope_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        let dummy = st.dummy.handle;
+        let h_params = st.params.handle;
+        let layout_u32 = match layout {
+            RopeLayout::Adjacent => 0u32,
+            RopeLayout::NeoX => 1u32,
+        };
+        let params = [
+            check_u32(n_tokens, "n_tokens")?,
+            check_u32(n_heads, "n_heads")?,
+            check_u32(head_dim, "head_dim")?,
+            check_u32(rope_dim, "rope_dim")?,
+            layout_u32,
+        ];
+        let bufs = [x.handle, cos.handle, sin.handle, dummy, dummy, dummy, dummy, h_params];
+        let total = n_tokens * n_heads * half;
+        st.dispatch(
+            "rope",
+            bufs,
+            &params,
+            check_u32(total.div_ceil(WORKGROUP as usize), "rope groups")?,
+        )
+    }
+
+    fn copy_kv_dev(
+        &self,
+        cfg: &ModelConfig,
+        layer: usize,
+        start_pos: usize,
+        k: &Self::F32Tensor,
+        v: &Self::F32Tensor,
+        n_tokens: usize,
+    ) -> Result<(), CoreError> {
+        let kvd = cfg.kv_dim;
+        let need = n_tokens * kvd;
+        if need * 4 > k.size || need * 4 > v.size {
+            return Err(err("copy_kv_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        if layer >= st.kv_layers {
+            return Err(err("copy_kv_dev layer not pinned on GPU"));
+        }
+        if start_pos + n_tokens > st.kv_max_seq {
+            return Err(err("copy_kv_dev exceeds planned GPU KV capacity"));
+        }
+        let dummy = st.dummy.handle;
+        let h_params = st.params.handle;
+        let layer_off = layer * st.kv_n_kv * st.kv_max_seq * st.kv_hd;
+        let params = [
+            check_u32(n_tokens, "n_tokens")?,
+            check_u32(start_pos, "start_pos")?,
+            check_u32(cfg.n_head_kv, "n_kv")?,
+            check_u32(cfg.head_dim, "hd")?,
+            check_u32(st.kv_max_seq, "max_seq")?,
+            check_u32(layer_off, "layer_off")?,
+        ];
+        let kbuf = st.k_buf.handle;
+        let vbuf = st.v_buf.handle;
+        let bufs = [k.handle, v.handle, kbuf, vbuf, dummy, dummy, dummy, h_params];
+        st.dispatch(
+            "copy_kv",
+            bufs,
+            &params,
+            check_u32(need.div_ceil(WORKGROUP as usize), "copy_kv groups")?,
+        )
+    }
+
+    fn attention_dev(
+        &self,
+        cfg: &ModelConfig,
+        layer: usize,
+        q: &Self::F32Tensor,
+        n_tokens: usize,
+        start_pos: usize,
+        out: &Self::F32Tensor,
+    ) -> Result<(), CoreError> {
+        let hd = cfg.head_dim;
+        if hd > 256 {
+            return Err(err("head_dim > 256 unsupported by FlashAttention shader"));
+        }
+        let need = n_tokens * cfg.q_dim;
+        if need * 4 > q.size || need * 4 > out.size {
+            return Err(err("attention_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        if layer >= st.kv_layers {
+            return Err(err("attention_dev layer not pinned on GPU"));
+        }
+        if start_pos + n_tokens > st.kv_max_seq {
+            return Err(err("attention_dev exceeds planned GPU KV capacity"));
+        }
+        let total_len = start_pos + n_tokens;
+        let dummy = st.dummy.handle;
+        let h_params = st.params.handle;
+        let layer_off = layer * st.kv_n_kv * st.kv_max_seq * hd;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let params = [
+            check_u32(cfg.n_head, "n_head")?,
+            check_u32(cfg.n_head_kv, "n_kv")?,
+            check_u32(hd, "hd")?,
+            check_u32(total_len, "total_len")?,
+            check_u32(start_pos, "start_pos")?,
+            check_u32(n_tokens, "n_tokens")?,
+            check_u32(cfg.q_dim, "qd")?,
+            check_u32(layer_off, "layer_off")?,
+            check_u32(st.kv_max_seq, "max_seq")?,
+            scale.to_bits(),
+        ];
+        let kbuf = st.k_buf.handle;
+        let vbuf = st.v_buf.handle;
+        let bufs = [q.handle, kbuf, vbuf, out.handle, dummy, dummy, dummy, h_params];
+        let groups = check_u32(n_tokens * cfg.n_head, "attention groups")?;
+        st.dispatch("flash_attn", bufs, &params, groups)
+    }
+
+    fn swiglu_dev(
+        &self,
+        gate: &Self::F32Tensor,
+        up: &Self::F32Tensor,
+        n: usize,
+    ) -> Result<(), CoreError> {
+        if n * 4 > gate.size || n * 4 > up.size {
+            return Err(err("swiglu_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        let dummy = st.dummy.handle;
+        let h_params = st.params.handle;
+        let params = [check_u32(n, "n")?];
+        let bufs = [gate.handle, up.handle, gate.handle, dummy, dummy, dummy, dummy, h_params];
+        st.dispatch(
+            "swiglu",
+            bufs,
+            &params,
+            check_u32(n.div_ceil(WORKGROUP as usize), "swiglu groups")?,
+        )
+    }
+
+    fn add_residual_dev(
+        &self,
+        dst: &Self::F32Tensor,
+        dst_off: usize,
+        src: &Self::F32Tensor,
+        src_off: usize,
+        n: usize,
+    ) -> Result<(), CoreError> {
+        if dst_off != 0 || src_off != 0 {
+            return Err(err("add_residual_dev non-zero offset unsupported"));
+        }
+        if n * 4 > dst.size || n * 4 > src.size {
+            return Err(err("add_residual_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        let dummy = st.dummy.handle;
+        let h_params = st.params.handle;
+        let params = [check_u32(n, "n")?];
+        let bufs = [dst.handle, src.handle, dummy, dummy, dummy, dummy, dummy, h_params];
+        st.dispatch(
+            "add_residual",
+            bufs,
+            &params,
+            check_u32(n.div_ceil(WORKGROUP as usize), "add groups")?,
+        )
+    }
+
+    fn bias_add_dev(
+        &self,
+        out: &Self::F32Tensor,
+        out_off: usize,
+        bias: &Self::F32Tensor,
+        batch: usize,
+        nrows: usize,
+    ) -> Result<(), CoreError> {
+        if out_off != 0 {
+            return Err(err("bias_add_dev non-zero offset unsupported"));
+        }
+        if batch * nrows * 4 > out.size || nrows * 4 > bias.size {
+            return Err(err("bias_add_dev bounds"));
+        }
+        let mut st = self.lock()?;
+        let dummy = st.dummy.handle;
+        let h_params = st.params.handle;
+        let params = [
+            check_u32(batch, "batch")?,
+            check_u32(nrows, "nrows")?,
+        ];
+        let bufs = [out.handle, bias.handle, dummy, dummy, dummy, dummy, dummy, h_params];
+        st.dispatch(
+            "bias_add",
+            bufs,
+            &params,
+            check_u32((batch * nrows).div_ceil(WORKGROUP as usize), "bias groups")?,
+        )
+    }
+
+    fn copy_f32_dev(
+        &self,
+        dst: &Self::F32Tensor,
+        dst_off: usize,
+        src: &Self::F32Tensor,
+        src_off: usize,
+        n: usize,
+    ) -> Result<(), CoreError> {
+        if (dst_off + n) * 4 > dst.size || (src_off + n) * 4 > src.size {
+            return Err(err("copy_f32_dev bounds"));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (src.ptr as *const u8).add(src_off * 4),
+                (dst.ptr as *mut u8).add(dst_off * 4),
+                n * 4,
+            );
+        }
+        Ok(())
+    }
+
+    fn sync_dev(&self) -> Result<(), CoreError> {
+        Ok(())
     }
 }
 

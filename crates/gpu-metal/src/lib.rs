@@ -23,12 +23,18 @@ pub mod shaders {
     pub const MATMUL: &str = include_str!("../shaders/matmul.metal");
     pub const OPS: &str = include_str!("../shaders/ops.metal");
     pub const ATTENTION: &str = include_str!("../shaders/attention.metal");
+    pub const QUANT: &str = include_str!("../shaders/quant.metal");
+    pub const QUANTIZE: &str = include_str!("../shaders/quantize.metal");
+    pub const KV: &str = include_str!("../shaders/kv.metal");
     /// Optional simdgroup_matrix 8x8 F32 tile micro-kernel (Apple7+ Metal 2.3+).
     pub const SIMDGROUP: &str = include_str!("../shaders/simdgroup.metal");
-    pub const ALL: [(&str, &str); 4] = [
+    pub const ALL: [(&str, &str); 7] = [
         ("matmul.metal", MATMUL),
         ("ops.metal", OPS),
         ("attention.metal", ATTENTION),
+        ("quant.metal", QUANT),
+        ("quantize.metal", QUANTIZE),
+        ("kv.metal", KV),
         ("simdgroup.metal", SIMDGROUP),
     ];
 }
@@ -69,6 +75,7 @@ mod structure_tests {
         }
         for entry in [
             "matmul_f32_",
+            "matmul_f16_",
             "matmul_q4_k",
             "matmul_q6_k",
             "matmul_q8_0_",
@@ -80,12 +87,42 @@ mod structure_tests {
                 "matmul.metal missing {entry}"
             );
         }
-        for entry in ["rmsnorm", "rope", "swiglu", "softmax", "add_residual", "axpy", "dot"] {
+        for entry in [
+            "rmsnorm",
+            "rmsnorm_rows",
+            "rope",
+            "swiglu",
+            "softmax",
+            "add_residual",
+            "axpy",
+            "dot",
+            "bias_add",
+        ] {
             assert!(
                 shaders::OPS.contains(&format!("kernel void {entry}(")),
                 "ops.metal missing {entry}"
             );
         }
+        for entry in [
+            "matmul_q4_k_q8_",
+            "matmul_q6_k_q8_",
+            "matmul_q5_0_q8_",
+            "matmul_q8_0_q8_",
+            "matmul_tq1_0_q8_",
+            "matmul_tq2_0_q8_",
+        ] {
+            assert!(
+                shaders::QUANT.contains(&format!("kernel void {entry}(")),
+                "quant.metal missing {entry}"
+            );
+        }
+        for entry in ["quantize_q8_0_", "quantize_q8_k"] {
+            assert!(
+                shaders::QUANTIZE.contains(&format!("kernel void {entry}(")),
+                "quantize.metal missing {entry}"
+            );
+        }
+        assert!(shaders::KV.contains("kernel void copy_kv("));
         assert!(shaders::ATTENTION.contains("kernel void flash_attn("));
         assert!(shaders::ATTENTION.contains("threadgroup_barrier"));
         assert!(shaders::MATMUL.contains("[[buffer(0)]]"));
@@ -97,19 +134,31 @@ mod structure_tests {
     fn msl_entry_points_and_bindings_match_host_setup() {
         let expected_host = [
             "matmul_f32_",
+            "matmul_f16_",
             "matmul_q4_k",
             "matmul_q6_k",
             "matmul_q8_0_",
             "matmul_tq1_0_",
             "matmul_tq2_0_",
             "rmsnorm",
+            "rmsnorm_rows",
             "rope",
             "swiglu",
             "softmax",
             "add_residual",
             "axpy",
             "dot",
+            "bias_add",
             "flash_attn",
+            "matmul_q4_k_q8_",
+            "matmul_q6_k_q8_",
+            "matmul_q5_0_q8_",
+            "matmul_q8_0_q8_",
+            "matmul_tq1_0_q8_",
+            "matmul_tq2_0_q8_",
+            "quantize_q8_0_",
+            "quantize_q8_k",
+            "copy_kv",
         ];
         let mut found = Vec::new();
         for (name, src) in shaders::ALL {
@@ -130,10 +179,13 @@ mod structure_tests {
         }
         assert!(found.iter().any(|f| f == "simdgroup_matmul_8x8_f32"));
         assert_eq!(found.len(), expected_host.len() + 1);
-        let cases: [(&str, &str, &[u32]); 3] = [
+        let cases: [(&str, &str, &[u32]); 6] = [
             ("matmul.metal", shaders::MATMUL, &[0, 1, 2, 7]),
             ("ops.metal", shaders::OPS, &[0, 1, 2, 7]),
             ("attention.metal", shaders::ATTENTION, &[0, 1, 2, 3, 7]),
+            ("quant.metal", shaders::QUANT, &[0, 1, 2, 7]),
+            ("quantize.metal", shaders::QUANTIZE, &[0, 1, 7]),
+            ("kv.metal", shaders::KV, &[0, 1, 2, 3, 7]),
         ];
         for (name, src, want) in cases {
             let mut bindings: Vec<u32> = Vec::new();

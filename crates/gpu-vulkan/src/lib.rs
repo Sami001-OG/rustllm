@@ -23,10 +23,16 @@ pub mod shaders {
     pub const MATMUL: &str = include_str!("../shaders/matmul.wgsl");
     pub const OPS: &str = include_str!("../shaders/ops.wgsl");
     pub const ATTENTION: &str = include_str!("../shaders/attention.wgsl");
-    pub const ALL: [(&str, &str); 3] = [
+    pub const QUANT: &str = include_str!("../shaders/quant.wgsl");
+    pub const QUANTIZE: &str = include_str!("../shaders/quantize.wgsl");
+    pub const KV: &str = include_str!("../shaders/kv.wgsl");
+    pub const ALL: [(&str, &str); 6] = [
         ("matmul.wgsl", MATMUL),
         ("ops.wgsl", OPS),
         ("attention.wgsl", ATTENTION),
+        ("quant.wgsl", QUANT),
+        ("quantize.wgsl", QUANTIZE),
+        ("kv.wgsl", KV),
     ];
 }
 
@@ -77,10 +83,17 @@ mod structure_tests {
             assert!(src.contains("@compute"), "{name}: missing compute entry point");
             assert!(src.contains("@workgroup_size(64)"), "{name}: missing workgroup size");
         }
-        for entry in ["matmul_f32", "matmul_q4_k", "matmul_q6_k", "matmul_q8_0", "matmul_tq1_0", "matmul_tq2_0"] {
+        for entry in ["matmul_f32", "matmul_f16", "matmul_q4_k", "matmul_q6_k", "matmul_q8_0", "matmul_tq1_0", "matmul_tq2_0"] {
             assert!(shaders::MATMUL.contains(entry));
         }
-        for entry in ["rmsnorm", "rope", "swiglu", "softmax", "add_residual", "axpy", "dot"] {
+        for entry in ["matmul_q4_k_q8", "matmul_q6_k_q8", "matmul_q5_0_q8", "matmul_q8_0_q8", "matmul_tq1_0_q8", "matmul_tq2_0_q8"] {
+            assert!(shaders::QUANT.contains(entry));
+        }
+        for entry in ["quantize_q8_0", "quantize_q8_k"] {
+            assert!(shaders::QUANTIZE.contains(entry));
+        }
+        assert!(shaders::KV.contains("copy_kv"));
+        for entry in ["rmsnorm", "rmsnorm_rows", "rope", "swiglu", "softmax", "add_residual", "axpy", "dot", "bias_add"] {
             assert!(shaders::OPS.contains(entry));
         }
         assert!(shaders::ATTENTION.contains("flash_attn"));
