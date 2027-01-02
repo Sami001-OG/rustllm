@@ -1,6 +1,6 @@
 # Persistent handoff
 
-NEXT: Official Qwen4 tokenizer/text-chat parity, CPU online-softmax attention + AArch64 low-bit NEON dots, batched GDN/QSA/PLE/HC/MoE prefill projections (including routed Q4_K experts) are DONE locally. Remaining local plan items: server continuous batching/structured output/grammar, DeepSeek tiny-random loader/kernels; full Qwen4 tool/multi-turn chat semantics remain. Real Qwen4 checkpoint/Transformers/hosted execution, M04/M05 real measurements, CUDA/Vulkan/Metal validation, native x86 MoE rerun and real GPU benchmarks remain BLOCKED: infrastructure/hardware.
+NEXT: DeepSeek tiny-random loader/kernels/forward and server JSON grammar automaton (standalone, unwired) are DONE locally and pushed; see GAPS.md (2027-01-02 section) for the full remaining-task list. Next local items: (1) wire grammar into server generation (`response_format` parsing + logit masking), (2) server continuous batching (`begin`/`step` scheduler), (3) DeepSeek Engram derivation (token map + PCG64 multipliers) in Rust. Real Qwen4/DeepSeek checkpoint execution, M04/M05 real measurements, CUDA/Vulkan/Metal validation and native x86 reruns remain BLOCKED: infrastructure/hardware (~10 GiB free disk, 5.5 GiB RAM measured 2027-01-02).
 
 Independent fallback: M01 — audit matched benchmark claims and exact generated-ID evidence.
 
@@ -696,4 +696,26 @@ Expected vs observed; first discrepancy if any:
 Remaining risk or blocker:
 - Batched matrices increase scratch by ~7.08 MiB but preserve zero allocation and memory priority; actual prefill speedup unmeasured without real weights. Output head still per-token; real Qwen4 I03/I04 parity/performance and GPU execution remain BLOCKED: infrastructure/hardware.
 NEXT: commit these Qwen4 prefill changes; continue with DeepSeek tiny-random loader/kernels and server continuous batching/grammar/structured output.
+```
+
+```text
+Task / status / date: DeepSeek tiny-random loader/kernels/forward + server JSON grammar automaton (unwired) / DONE locally, server wiring stopped per user instruction / 2027-01-02
+Base commit and branch: 6b5f79b (batched Qwen4 prefill) / qwen4-q01-checkpoint
+Files changed: crates/kernels/src/deepseek.rs, crates/core/src/deepseek.rs, crates/core/tests/deepseek_tiny.rs, crates/server/src/grammar.rs, crates/server/src/lib.rs (module wiring only), scripts/deepseek_tiny_fixture.py, docs/deepseek/{TINY.md,fixtures/tiny/*}, docs/PROGRESS.md, GAPS.md
+Reference revision, fixture, or benchmark run:
+- Pinned DeepSeek revision 1589ebaad349c28fa53ee02584ff0b48c1728522 small files re-fetched (config.json, inference/{config.json,convert.py,kernel.py,model.py,engram.py}); real tensor names/dtypes confirmed via Range header reads of shards 3/5 (metadata only).
+- Tiny fixture: 135,347-byte safetensors, 178 tensors, deterministic quantized weights; expected logits/hash IDs from independent pure-Python reference in the generator script.
+Commands actually run and outcomes (including skips):
+- cargo test --locked -p rustllm-kernels --release --features deepseek --lib deepseek -> 8 passed.
+- cargo test --locked -p rustllm-core --release --features deepseek --test deepseek_tiny -> 2 passed (logits vs Python reference max_abs<2e-3/cosine>0.9999 per token, Engram hash IDs exact, split run bit-identical, loader rejects truncated/bad headers).
+- cargo test --locked -p rustllm-server --release -> all passed (7 lib incl. 5 grammar tests, 3 integration).
+- cargo clippy kernels/core (deepseek) + server --all-targets -D warnings -> clean.
+- cargo build --locked --release -p rustllm-cli --bin rustllm -> 765,248 B AArch64 (limit 920,000); cargo tree -p rustllm-cli | grep serde_json -> 0 matches (default deps unchanged).
+- Skips: server grammar wiring into generation and continuous batching stopped per user instruction (automaton exists, unwired); no real DeepSeek/Qwen4 weights; no GPU/x86 runs.
+Expected vs observed; first discrepancy if any:
+- First tiny-parity failure traced to three real bugs, all fixed: E4M3 encode saturated 250->448 instead of rounding to exponent-15 value 256; softplus computed softplus(-x) (test had mirrored the bug); grammar Frame mode lost on whitespace (placeholder Done). After fixes Rust matches Python reference per token (layer-0 h identical to 1e-6 during bisect; final test green).
+Remaining risk or blocker:
+- DeepSeek: no fused quantized GEMM, per-token allocations remain, Engram token-map/multipliers are fixture-provided (derivation unported), vision/MTP/DSpark/sharded checkpoints unsupported; real validation BLOCKED: storage/infrastructure.
+- Server: response_format parsing, logit masking, begin/step continuous batching, tool calling all remain (see GAPS.md 2027-01-02 section).
+NEXT: (1) wire grammar into server generation, (2) continuous batching scheduler, (3) DeepSeek Engram derivation; hosted/GPU/x86 items blocked on infrastructure.
 ```

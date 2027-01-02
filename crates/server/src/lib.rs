@@ -16,9 +16,11 @@
 //! cache/scratch and a bounded waiting queue (`max_queue`). A worker is reset
 //! before and after every request (including cancelled/failed requests).
 
+mod grammar;
 mod http;
 mod worker;
 
+pub use grammar::{GrammarSpec, GrammarState, Schema as JsonSchema, schema_from_value};
 pub use worker::{
     ChatMessage, ChatOutcome, ChatRequest, FinishReason, RealSessionWorker, SessionWorker,
     WorkerError,

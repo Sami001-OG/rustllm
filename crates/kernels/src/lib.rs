@@ -28,6 +28,8 @@ pub mod quant;
 pub mod scalar;
 pub mod ternary;
 
+#[cfg(feature = "deepseek")]
+pub mod deepseek;
 #[cfg(feature = "gdn")]
 pub mod gdn;
 #[cfg(feature = "qwen4-hc")]

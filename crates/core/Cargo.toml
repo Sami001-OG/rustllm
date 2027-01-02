@@ -13,6 +13,10 @@ bytemuck = { workspace = true }
 [dev-dependencies]
 serde_json = "1"
 
+[dependencies.serde_json]
+version = "1"
+optional = true
+
 [features]
 default = []
 # Opt-in read-only split-GGUF access; kept off by default so the default CPU
@@ -24,6 +28,7 @@ moe-trace = []
 moe-page-policy = []
 # Opt-in Qwen4 experimental config/layout validation (split GGUF; generation
 # remains disabled until operators are wired).
+deepseek = ["rustllm-kernels/deepseek", "dep:serde_json"]
 qwen4 = ["split-gguf", "rustllm-kernels/gdn", "rustllm-kernels/qwen4-qsa", "rustllm-kernels/qwen4-hc", "rustllm-kernels/qwen4-ple", "rustllm-kernels/qwen4-moe"]
 
 [target.'cfg(unix)'.dependencies]
@@ -98,3 +103,7 @@ required-features = ["moe-page-policy"]
 name = "moe_page_policy_zero_alloc"
 harness = false
 required-features = ["moe-page-policy"]
+
+[[test]]
+name = "deepseek_tiny"
+required-features = ["deepseek"]

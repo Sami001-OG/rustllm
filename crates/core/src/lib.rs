@@ -29,6 +29,8 @@
 pub mod backend;
 pub mod budget;
 pub mod config;
+#[cfg(feature = "deepseek")]
+pub mod deepseek;
 pub mod engine;
 pub mod error;
 pub mod gguf;
@@ -68,6 +70,11 @@ pub use budget::{
 pub use config::{Architecture, ModelConfig, MoeGating, RopeYarn};
 #[cfg(feature = "qwen4")]
 pub use config::Qwen4Config;
+#[cfg(feature = "deepseek")]
+pub use deepseek::{
+    DeepSeekConfig, DeepSeekModel, DeepSeekState, LinearWeight as DeepSeekLinearWeight,
+    SafetensorsCheckpoint, SafetensorsShard,
+};
 #[cfg(feature = "qwen4")]
 pub use model::{validate_qwen4_layout, validate_qwen4_shapes, Qwen4LayoutSummary};
 pub use engine::{default_threads, Engine, EngineConfig, DEFAULT_MOE_CACHE_BYTES};
